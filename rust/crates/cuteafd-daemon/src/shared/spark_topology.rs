@@ -79,6 +79,23 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_v41_exl3_serves_the_exported_tp2_wire_only() -> Result<()> {
+        use cuteafd_loader::plan::testing::write_v41_exl3_snapshot;
+        let root = tempfile::tempdir()?;
+        write_v41_exl3_snapshot(root.path(), 3);
+        let catalog = cuteafd_loader::read_official_v41_spark_catalog(root.path(), 0, 2)?;
+        // The Mia hybrid's exported world: canonical TP2 on the k23 MUL1 package.
+        require_world(world(2)?, &catalog)?;
+        // No wider world is exported, so the same headers refuse TP3 at the
+        // recipe, before any worker starts.
+        let error = require_world(world(3)?, &catalog).unwrap_err();
+        assert!(error.downcast_ref::<cuteafd_loader::plan::experts::SparkRecipeRefusal>().is_some(),
+            "{error:#}");
+        assert!(format!("{error:#}").contains("v41:exl3-k23-mul1"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
     fn eight_rank_user_launch_chain_has_no_hidden_count_caps() -> Result<()> {
         use clap::Parser;
         use cuteafd_loader::plan::{testing, ExpertPlacement, PlanOptions,

@@ -220,6 +220,25 @@ fn safe_host(host: &str) -> String {
 
 fn enabled(value: Option<&str>) -> bool { value == Some("1") }
 
+/// The host name every expert timing record carries (`CUTEAFD_PROFILE_HOST`,
+/// else `HOSTNAME`), reduced to a file-name-safe token.
+pub(crate) fn profile_host() -> String {
+    let host = std::env::var("CUTEAFD_PROFILE_HOST").or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".into());
+    safe_host(&host)
+}
+
+/// The one expert timing file per host and rank under `CUTEAFD_PROFILE_DIR`,
+/// opened for append so independent diagnostics can share it, or `None` when
+/// no profile directory is set.
+pub(crate) fn profile_output(rank: usize) -> Result<Option<std::io::BufWriter<std::fs::File>>> {
+    let host = profile_host();
+    std::env::var_os("CUTEAFD_PROFILE_DIR").map(|directory| -> Result<_> {
+        let path = std::path::Path::new(&directory).join(format!("expert-timing-{host}-rank{rank}.jsonl"));
+        Ok(std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path)?))
+    }).transpose()
+}
+
 #[derive(serde::Serialize)]
 struct WorkerSample<'a> {
     event: &'static str,
@@ -267,13 +286,8 @@ impl<'a> WorkerTiming<'a> {
         if !enabled(std::env::var("CUTEAFD_EXPERT_TIMING").ok().as_deref()) {
             return Ok(None);
         }
-        let host = std::env::var("CUTEAFD_PROFILE_HOST").or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "unknown".into());
-        let host = safe_host(&host);
-        let output = std::env::var_os("CUTEAFD_PROFILE_DIR").map(|directory| {
-            let path = std::path::Path::new(&directory).join(format!("expert-timing-{host}-rank{rank}.jsonl"));
-            std::fs::OpenOptions::new().create(true).append(true).open(path).map(std::io::BufWriter::new)
-        }).transpose()?;
+        let host = profile_host();
+        let output = profile_output(rank)?;
         Ok(Some(Self::new(library, rank, host, output)?))
     }
 

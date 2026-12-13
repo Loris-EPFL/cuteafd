@@ -123,7 +123,7 @@ impl UnitPreparedLayer {
     pub async unsafe fn execute<'t>(self, lane: &mut BackboneLane<'_, '_>,
         transport: &'t mut NativeTp4Wave<'_>, placement: u64, image_mask: &[u8])
         -> Result<CompletedLayer<'t>> {
-        let mut ffn = lane.prepared_ffn(self.binding, self.cooperative)?;
+        let mut ffn = lane.prepared_ffn(self.binding, self.cooperative)?.without_merge();
         let routed_backend = if transport.has_tp2_layer(self.layer) { "rtx_tp2" }
             else if transport.has_local_layer(self.layer) { "rtx_local" } else { "spark_tp4" };
         let shared_tp = if transport.has_tp2_shared_layer(self.layer) { 2 } else { 1 };

@@ -54,9 +54,18 @@ Recorded by `shared::spark_waves::run_worker` on every landed wave (one layer's 
 
 | Field | Unit | Meaning | Families |
 |---|---|---|---|
-| `exchange.wave_ns_total.staging` | ns | Cumulative worker host time from wave enqueue until staged copies complete | All 15* |
-| `exchange.wave_ns_total.post` | ns | Cumulative worker host time building and posting the RDMA request | All 15* |
-| `exchange.wave_ns_total.wait` | ns | Cumulative worker host time from post until the last Spark rank's reply lands | All 15* |
+| `exchange.wave_ns_total.staging` | ns | Cumulative worker host time from wave enqueue until staged copies complete (`staging_gate + staging_copy + staging_observe`) | All 15* |
+| `exchange.wave_ns_total.staging_gate` | ns | Subset of `staging`: enqueue until the stream published the gate word. Includes any engine-stream work queued ahead of the copies (attention/router) as well as the slot's previous landing (`staging_reuse`), so it is not landing time alone | All 15* |
+| `exchange.wave_ns_total.staging_copy` | ns | Subset of `staging`: gate word until the route/input staging copies completed (the copy kernel) | All 15* |
+| `exchange.wave_ns_total.staging_observe` | ns | Subset of `staging`: copies complete until the worker observed the staged flag and began building the request (worker scheduling) | All 15* |
+| `exchange.wave_ns_total.post` | ns | Cumulative worker host time building and posting the RDMA request (`build + dispatch`) | All 15* |
+| `exchange.wave_ns_total.build` | ns | Subset of `post`: request construction from the slot's staged arena (route parse, reply-format selection, validation) | All 15* |
+| `exchange.wave_ns_total.dispatch` | ns | Subset of `post`: transport dispatch of the built request (verbs post and its tracing) | All 15* |
+| `exchange.wave_ns_total.wait` | ns | Cumulative worker host time from post until the last Spark rank's reply lands (`wait_first_reply + wait_landing`) | All 15* |
+| `exchange.wave_ns_total.wait_first_reply` | ns | Subset of `wait`: post until the first reply frame of any rank arrived. A rank replies only after its Spark expert unit's kernel completes, so this includes that rank's expert compute plus network/queue, not just request flight | All 15* |
+| `exchange.wave_ns_total.wait_landing` | ns | Subset of `wait`: first reply frame until every rank's rows arrived — the slower ranks' remaining unit time (rank skew) plus their reply transfer | All 15* |
+| `exchange.wave_ns_total.landing_to_reduce` | ns | Cumulative landing until the reduce that reads the planes was marked consumed (engine-stream reduce tail); sampled once per reduced wave, at the worker's first pass after the consume word (a step's last wave can include one idle-stretch delay) | All 15* |
+| `exchange.reduced_waves_total` | waves | Waves whose `landing_to_reduce` was observed (divide by this for the per-wave tail; lower than `waves_total` only for waves still in flight or never reduced) | All 15* |
 | `exchange.waves_total` | waves | Cumulative landed Spark exchange waves | All 15* |
 | `exchange.wave_rows_total` | rows | Cumulative rows carried by landed waves (counted once per wave, not per rank) | All 15* |
 | `exchange.reply_plane_bytes_total` | bytes | Cumulative single-rank reply-plane bytes across landed waves | All 15* |
@@ -71,7 +80,7 @@ Recorded by `shared::spark_waves::run_worker` on every landed wave (one layer's 
 Every recording point uses relaxed atomic `fetch_add` only — no allocation, no lock, and no log line:
 
 - `shared/decode_graph/bank.rs` (`CaptureTicket::complete_source`): 1 relaxed add on cold capture instantiation only; zero cost on steady-state graph replay.
-- `shared/spark_waves.rs` (`run_worker`): 6 relaxed adds per landed wave plus 3 per reporting Spark rank; reuses the worker's existing `WaveTimes` clocks (zero new clock reads).
+- `shared/spark_waves.rs` (`run_worker`): 13 relaxed adds per landed wave plus 3 per reporting Spark rank, and 2 per reduced wave; the split adds up to three queue-observation clock reads per staged wave (`Reusable`/`Staged` first sight) plus the first-reply instant. The previous three totals are unchanged and each equals its components (`staging_gate + staging_copy + staging_observe`, `build + dispatch`, `wait_first_reply + wait_landing`).
 - `shared/prefill_share.rs` (`PrefillQueue::round_*`): 3 relaxed adds per prefill round; reuses `started` / `started.elapsed()` already taken for `last_round` (zero new clock reads).
 - Single-lane serve loops (`shared/qwen/scheduler.rs`, `families/glm5/serve.rs`, `families/glm5_flash/serve.rs`, `families/mimo_v2/serve.rs`, `families/deepseek_v4/serve.rs`):
   - `record_decode_call`: 3–4 relaxed adds per decode call; reuses the existing `cycle = Instant::now()` and `cycle.elapsed()` passed to `prefills.stepped(...)` (zero new clock reads on the hot path).

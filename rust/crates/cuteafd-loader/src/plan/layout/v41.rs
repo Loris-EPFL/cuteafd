@@ -113,8 +113,27 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     }
     let mut owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
     let catalog = input.expert_catalog()?;
-    let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
-        decode_rows, lanes)?;
+    // Offline hot-expert cache: an RTX weight owner beside the Spark experts.
+    // Planner charge is exact for the compact arenas plus a documented lane
+    // workspace upper bound; startup re-checks the exact workspace against it.
+    let hot = crate::families::deepseek_v41::v41_hot_experts::configured()?;
+    let hot = hot.map(|set| -> Result<(u64, usize)> {
+        let manifest = catalog.exl3().context("HOT_EXPERTS requires an EXL3 routed checkpoint")?;
+        set.validate(manifest)?;
+        ensure!(ranks == 1, "V4.1 hot experts require one coordinator GPU");
+        set.planner_bytes(manifest, usize::from(lanes), u32::try_from(decode_rows)?)
+            .map(|bytes| (bytes, set.layers_selected.len()))
+    }).transpose()?;
+    let onboard = if spark_ranks == 0 { Onboard::Layers(40) }
+        else { options.resolve_onboard(40).unwrap_or(Onboard::Auto) };
+    // A Sparks-only EXL3 plan installs no local expert package: only an admitted
+    // RTX prefix (or automatic onboarding) prices its arena and workspace.
+    let (experts, workspace) = if catalog.exl3().is_some() && matches!(onboard.layers(40), Some(0)) {
+        (v41::exl3_expert_costs(catalog, ranks == 2)?, 0)
+    } else {
+        v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
+            decode_rows, lanes)?
+    };
     let draft = if dspark {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("V41_EXPERT_AOT.json"))
             .context("missing V4.1 dSpark coordinator allocation manifest")?)?;
@@ -167,6 +186,14 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     // Ready-resident owners and the two typed per-GPU reserves. The pool bytes
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
+    if let Some((bytes, layers)) = hot {
+        physical.push(Owner::charged(0, Category::Weights, "V4.1 hot expert cache", bytes));
+        notes.push(format!("hot expert cache: {layers} layers, {:.2} GiB resident on the coordinator (HOT_EXPERTS={})",
+            bytes as f64 / GIB as f64,
+            crate::families::deepseek_v41::v41_hot_experts::configured_directory().map_or_else(String::new,
+                |path| path.display().to_string())));
+        report.bytes_by_owner.insert("v41 hot experts".into(), bytes);
+    }
     let mut reserves = Vec::new();
     let draft_rows = dspark.then(|| v41::owners::draft_rows(shape.concurrency, u64::from(lanes)));
     let modules = programs.modules(decode_rows, rows, ranks, draft_rows)?;
@@ -189,8 +216,6 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
     }
-    let onboard = if spark_ranks == 0 { Onboard::Layers(40) }
-        else { options.resolve_onboard(40).unwrap_or(Onboard::Auto) };
     let onboard_minimum = usize::from(ranks == 2 && !matches!(onboard, Onboard::Layers(0)));
     // Encoders are enumerated against the pre-solve hardware; the shared solve
     // keeps the first candidate whose whole placement fits every phase.

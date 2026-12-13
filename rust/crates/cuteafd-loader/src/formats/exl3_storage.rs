@@ -668,7 +668,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
             "codebook" => matches!(value.as_str(), Some("mcg" | "mul1")),
             // Whether the quantizer folded output scales into svh; the
             // kernels apply svh per channel either way.
-            "out_scales" => matches!(value.as_str(), Some("auto" | "never")),
+            "out_scales" => matches!(value.as_str(), Some("auto" | "never" | "always")),
             "group_size" => value == -1,
             "desc_act" => value == false,
             "lm_head" => value.is_boolean(),

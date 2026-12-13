@@ -12,6 +12,7 @@ pub(crate) mod v41_config;
 pub(crate) mod v41_exl3;
 pub(crate) mod v41_exl3_residency;
 pub(crate) mod v41_exl3_staging;
+pub mod v41_hot_experts;
 pub(crate) mod v41_expert_staging;
 pub(crate) mod v41_image;
 pub(crate) mod v41_nvfp4;

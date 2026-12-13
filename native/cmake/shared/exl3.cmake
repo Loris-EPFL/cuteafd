@@ -13,7 +13,41 @@ else()
   message(FATAL_ERROR "EXL3 AOT requires a single native SM120 or SM121 target")
 endif()
 set(CUTEAFD_EXL3_CAPACITIES "1;16;80;256;1024;2048;2752;4096" CACHE STRING "EXL3 batch capacities to package")
+# Decode capacities (1..80) run the cooperative kernel, which computes a whole
+# K reduction per CTA and needs equal tiles only through one CTA thread count:
+# this width's decode exports resolve (64,128,64,128), so only equal-N tiles are
+# legal there and an FC2 N256 request is rejected at export. Prefill capacities
+# (>80) run the warp-specialized kernel and accept the profile's measured tile.
 set(CUTEAFD_EXL3_TILES "" CACHE STRING "Per-profile EXL3 tiles, for example tp3-width768=16+80:64,256,64,256 or tp3-width768=all:128,128,128,128")
+# Operator A/B of the Spark decode exports' memory schedule and residency. This
+# rule reads both at configure time and passes them to package_exl3_aot.py as
+# --decode-schedule/--decode-occupancy. Both are unset by default, both keep
+# the products, sums and loads (bit-identical output), and both are Spark-only
+# (a coordinator build refuses them: its tree compiles for 188 SMs and may run on
+# a smaller card). They are recorded on the config stamp AND passed on the export
+# command line, so a warm tree can never re-export a different recipe than the one
+# it recorded:
+#   CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first   every decode capacity stages its
+#     weight words L2 evict-first (GB10 measured 1.6-7.3% shorter calls at
+#     1-80 rows); a preset name or l2/pf1/pf2/pdl list also works, and
+#     `default` drops a hint a family packages by default.
+#   CUTEAFD_EXL3_DECODE_OCCUPANCY=1+80=2   those decode capacities run two CTAs
+#     per SM (48 SMs -> a 96-CTA cooperative grid); scope it, because a decode
+#     capacity whose tile needs 256 threads cannot hold two CTAs.
+#   CUTEAFD_EXL3_WS_INPUT_STAGES=4   prefill capacities (>80) keep four
+#     input-row ring stages instead of the resolved 3/2 (GB10 measured FC1 at
+#     m2752 7.75 -> 6.93 ms on GLM width 512, bit-identical).
+# CUTEAFD_EXL3_ROUTE_BLOCKS=CAP=BLOCKS[,..] (also passed as --route-blocks and
+# stamped, like the three above, so a warm tree cannot re-export a stale block)
+# retargets one capacity's packed-route M block at decode or prefill. Decode uses
+# it to fill the M16 MMA; prefill is already at its optimum at the default 64,
+# because each extra block re-reads that expert's weights and the WS kernel
+# issues no MMA work for a block's empty M16 fragments (`occupied = (valid+15)//16`).
+# The A/B builds two packages and compares them with the Spark replay
+# (third_party/sparkinfer/benchmarks/spark_expert_replay.py). Export the variables
+# before cmake configures this tree, not only before ninja runs.
+set(CUTEAFD_EXL3_RECIPE_ENVS
+  "$ENV{CUTEAFD_EXL3_DECODE_SCHEDULE}|$ENV{CUTEAFD_EXL3_DECODE_OCCUPANCY}|$ENV{CUTEAFD_EXL3_WS_INPUT_STAGES}|$ENV{CUTEAFD_EXL3_ROUTE_BLOCKS}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/spark-package-ranges.json")
 set(CUTEAFD_EXL3_TILE_ARGS)
@@ -47,8 +81,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT entry MATCHES ":exl3-k")
     continue()
   endif()
-  if(NOT entry MATCHES "^(dsv4p|glm|glmf|qwen4|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k([2-6][2-6])(-mul1)?$")
-    message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|glm|glmf|qwen4|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k<tiers>[-mul1], for example dsv4p:exl3-k23")
+  if(NOT entry MATCHES "^(dsv4p|v41|glm|glmf|qwen4|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k([2-6][2-6])(-mul1)?$")
+    message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|v41|glm|glmf|qwen4|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f):exl3-k<tiers>[-mul1], for example dsv4p:exl3-k23")
   endif()
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
   set(CUTEAFD_EXL3_FAMILY_TAG "${CMAKE_MATCH_2}")
@@ -149,7 +183,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   list(JOIN CUTEAFD_EXL3_GEOMETRY_CAPACITY_LIST "," CUTEAFD_EXL3_GEOMETRY_CAPACITIES_ARG)
   string(JOIN "|" CUTEAFD_EXL3_CONFIG_KEY "geometry=${CUTEAFD_EXL3_GEOMETRY}" "role=${CUTEAFD_EXL3_ROLE}"
     "layouts=${CUTEAFD_EXL3_GEOMETRY_REQUIRE}" "capacities=${CUTEAFD_EXL3_GEOMETRY_CAPACITY_LIST}"
-    "tiers=${CUTEAFD_EXL3_FAMILY_TIERS}" "compact=${CUTEAFD_EXL3_COMPACT_ARGS}" "tiles=${CUTEAFD_EXL3_TILES}")
+    "tiers=${CUTEAFD_EXL3_FAMILY_TIERS}" "compact=${CUTEAFD_EXL3_COMPACT_ARGS}"
+    "recipe=${CUTEAFD_EXL3_RECIPE_ENVS}" "tiles=${CUTEAFD_EXL3_TILES}")
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-mul1")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|codebook=mul1")
   endif()
@@ -164,6 +199,10 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
       --bits ${CUTEAFD_EXL3_FAMILY_TIERS} ${CUTEAFD_EXL3_CODEBOOK_ARGS}
       --require-layout "${CUTEAFD_EXL3_GEOMETRY_REQUIRE}" ${CUTEAFD_EXL3_PROFILE_ARGS}
       ${CUTEAFD_EXL3_COMPACT_ARGS} ${CUTEAFD_EXL3_TILE_ARGS}
+      --decode-schedule "$ENV{CUTEAFD_EXL3_DECODE_SCHEDULE}"
+      --decode-occupancy "$ENV{CUTEAFD_EXL3_DECODE_OCCUPANCY}"
+      --ws-input-stages "$ENV{CUTEAFD_EXL3_WS_INPUT_STAGES}"
+      --route-blocks "$ENV{CUTEAFD_EXL3_ROUTE_BLOCKS}"
       --build-dir "${CMAKE_CURRENT_BINARY_DIR}/exl3_exports/${CUTEAFD_EXL3_GEOMETRY}-k${CUTEAFD_EXL3_FAMILY_TAG}${CUTEAFD_EXL3_CODEBOOK_SUFFIX}"
       --output "${CUTEAFD_EXL3_PACKAGE}"
       --cxx "${CMAKE_CXX_COMPILER}" --cuda-include "${CUTEAFD_EXL3_CUDA_INCLUDE}"

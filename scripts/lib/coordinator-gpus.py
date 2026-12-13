@@ -55,6 +55,11 @@ DUAL_LAYER_BYTES_BY_FORMAT = {
     # plus E4M3 K16 scales) x 384 experts, as measured in the startup plan.
     # Placing with the native constant instead over-fills the card.
     "nvfp4": 3_822_059_520,
+    # Routed-EXL3 checkpoints (hybrid snapshots keep every other owner native):
+    # the planner derives the exact EXL3 arena and is the authority, so the
+    # one- or two-RTX fit model keeps the native per-layer constant instead of
+    # inventing a second measurement it does not own.
+    "exl3": DUAL_ROUTED_LAYER_BYTES,
 }
 
 

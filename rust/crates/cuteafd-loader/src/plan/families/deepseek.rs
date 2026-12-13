@@ -405,8 +405,8 @@ impl DeepSeekModel {
         let moe = self.spec.moe.as_ref().ok_or("no MoE geometry")?;
         let geometry = self.geometry().ok_or_else(|| format!("no expert kernels at hidden {} / intermediate {} / {} \
             experts / top-{} (cuteafd_core::ExpertGeometry)", self.spec.hidden, moe.intermediate, moe.experts, moe.top_k))?;
-        if operand.exl3_routed().is_some() && matches!(geometry, "v41" | "dsv4f") {
-            return Err("unsupported: EXL3 for DeepSeek V4/V4.1 Flash".into());
+        if operand.exl3_routed().is_some() && geometry == "dsv4f" {
+            return Err("unsupported: EXL3 for DeepSeek V4 Flash (V4.1 Flash only)".into());
         }
         let shape = routed_shape(stem, self.spec.hidden, moe.intermediate)
             .ok_or_else(|| format!("not a routed projection (w1/w2/w3 or gate/up/down_proj)"))?;

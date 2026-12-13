@@ -394,6 +394,13 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     pub(crate) fn install_expert_usage(&mut self, usage: Option<std::rc::Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         for lane in &mut self.resources.lanes { lane.get_mut().install_expert_usage(usage.clone()); }
     }
+    /// This decode lane's share of the cross-lane exchange turn
+    /// (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`), installed on every GPU lane the
+    /// pass executes layers on. Host-only: no device work is ordered here.
+    pub(crate) fn install_lane_exchange(&mut self,
+        exchange: std::rc::Rc<crate::families::deepseek_v41::v41_backbone_lane::LaneExchange>) {
+        for lane in &mut self.resources.lanes { lane.get_mut().install_lane_exchange(exchange.clone()); }
+    }
     pub fn set_attention_decode(&mut self, decode: bool) {
         for lane in &mut self.resources.lanes { lane.get_mut().set_attention_decode(decode); }
     }

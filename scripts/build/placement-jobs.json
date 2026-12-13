@@ -326,6 +326,22 @@
    ]
   ],
   [
+   "exl3/exl3-v41-k23-mul1",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "v41",
+    "--bits",
+    "2,3",
+    "--capacities",
+    "1,16,80,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "mul1"
+   ]
+  ],
+  [
    "v41-fp8",
    "export_b12x_v41_fp8_aot.py",
    [

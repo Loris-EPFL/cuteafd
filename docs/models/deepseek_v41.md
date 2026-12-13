@@ -38,6 +38,64 @@ Three row-range parts per layer form one shared mapped row space;
 only when the full payload fits the cap and available host memory; smaller caps leave them mapped.
 There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped table.
 
+## Routed-EXL3 hybrid snapshots (Mia-AiLab 2.9 bpw)
+
+A hybrid checkpoint keeps the official coordinator (`config.json`, attention,
+shared experts, router, head, Engram, dSpark and vision tensors) and replaces
+only the 40 backbone routed experts with Mia-AiLab's 2.9 bpw EXL3 pack (MUL1
+codebook: K3 on layers 0-17 and 23-39, K2 on layers 18-22, 384 experts, top-6).
+The loader reads each projection's K from the tensor headers; nothing else in
+the launch changes.
+
+Compose the snapshot with `python/tools/hf/compose_v41_exl3_hybrid.py` (one
+`--role coordinator` run on an RTX host, one `--role spark` run on every Spark
+that already holds Mia's shards). Each run prints the snapshot revision, which
+is the same on all hosts and is the value to pin as `MODEL_REVISION`:
+
+```bash
+python3 python/tools/hf/compose_v41_exl3_hybrid.py --role coordinator \
+  --hub-dir "$HF_HOME/hub" --mia-source /path/to/mia/snapshot \
+  --official-repo deepseek-ai/DeepSeek-V4.1-Flash-1017 \
+  --official-rev 1bae0e1088993b9b82de08f59de5be5a34e42170 --engram-dir /path/to/engram
+python3 python/tools/hf/compose_v41_exl3_hybrid.py --role spark \
+  --hub-dir "$HF_HOME/hub" --mia-source /path/to/mia/snapshot
+```
+
+The composed `model.safetensors.index.json` partitions the inventory: every
+official non-routed tensor and the two Engram tables in `model-dense-*` /
+`model-00047/48-of-00048.safetensors`, and the routed experts'
+`layers.L.ffn.experts.E.w{1,2,3}.{trellis,suh,svh,mul1}` in `mia-*` shards. The
+coordinator snapshot holds real dense files plus sparse `mia-*` stubs (real
+headers, `.mul1`/`.suh`/`.svh` payload, zeroed trellis) because it only plans
+from those headers; every Spark opens the real Mia shards.
+
+Serving layout: one RTX 5090 coordinator (attention, KV, dSpark, router, shared
+experts) and two Sparks holding the routed experts as TP2 halves (about 92 GiB
+resident each), package `exl3-v41-k23-mul1`, world 2 only. Whole-layer
+onboarding on the 5090 is `RTX_EXPERT_LAYERS=auto` (the `-rtx` card below).
+GPU-direct reply landing needs DMA-BUF support, which the RTX 5090 with the
+open driver does not provide; `SPARK_INTAKE=pinned` is the working mode there
+(`auto` caches one probe decision per process, from the first peer only).
+
+Decode kernel recipe (build-time, Spark role only, bit-identical): export
+`CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first CUTEAFD_EXL3_DECODE_OCCUPANCY=1+80=2`
+when building the WIP slot (`./wip.sh`, with the native cache cleared: its key
+does not include these values). On a GB10 replay the exports return identical
+digests at 0.85x (1 row) to 0.91-0.94x (8-80 rows) kernel time. Measured on the
+RTX 5090 + 2 Sparks (Mia `tools/bench.py`, random prompts, 512 tokens, two
+candidate runs against three earlier controls of the same code): aggregate decode
+174-181 / 229-242 / 324-331 tok/s at 8 / 16 / 32 streams against 159-163 /
+215-222 / 293-300. The generated-row `verdict()` is unchanged to the digit
+(top-1 0.95588, KL 0.019808). Other measured results on this layout: aggregate
+407 tok/s at 64 streams (`CONCURRENCY=64`); decode speed is flat from 1K to 97K
+context; fixed `DRAFT_LENGTH` 3/4, `DECODE_LANES=1`, `PREFILL_BATCH_TOKENS=4096`
+with 2 waves and `CUTEAFD_DIAG_V41_LANE_PHASE=alternate` were all slower or
+neutral.
+
+Starting configs (WIP qualification; replace the Spark hosts and lanes):
+[2 Sparks, all experts remote](../../examples/configs/deepseek-v41-exl3-mia-2spark.config) ·
+[2 Sparks + RTX layer onboarding](../../examples/configs/deepseek-v41-exl3-mia-2spark-rtx.config).
+
 ## Engineering summary
 
 - Attention: compressed MLA with a per-layer compression ratio schedule and

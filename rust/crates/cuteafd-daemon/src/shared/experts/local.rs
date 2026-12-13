@@ -102,10 +102,18 @@ impl<'a> LocalExpertWave<'a> {
         capacities.push(capacity);
         Ok(capacities)
     }
-    fn exl3_capacities(capacity: u32) -> Result<Vec<u64>> {
-        // Retain the local owner's exact prefill set and canonical wide decode.
-        let capacity = if capacity > 1 && capacity < cuteafd_core::V41_VERIFY_ROWS as u32 { cuteafd_core::V41_VERIFY_ROWS as u32 } else { capacity };
-        Ok(Self::capacities(capacity)?.into_iter().map(u64::from).collect())
+    fn exl3_capacities(capacity: u32, geometry: ExpertGeometry) -> Result<Vec<u64>> {
+        // The installed package's ladder (`EXL3_CAPACITIES`), never the native
+        // MXFP4 set: a coordinator EXL3 lane loads one module set per exported
+        // capacity, and the exporter writes m1..m4096 including the 80-row
+        // canonical decode floor even for narrow admission. Priced by this
+        // wave's geometry, not the process global, exactly as the loader's
+        // `rtx_onboard::exl3_workspace` prices the same package.
+        Ok(cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
+            .capacities(capacity as usize)?
+            .into_iter()
+            .map(u64::from)
+            .collect())
     }
     pub fn device_bytes(
         library: &NativeLibrary,
@@ -251,7 +259,7 @@ impl<'a> LocalExpertWave<'a> {
         epilogue: Exl3Epilogue,
     ) -> Result<usize> {
         Self::require_geometry(geometry)?;
-        let directories: Vec<_> = Self::exl3_capacities(capacity)?
+        let directories: Vec<_> = Self::exl3_capacities(capacity, geometry)?
             .into_iter()
             .map(|c| directory.join(format!("m{c}")))
             .collect();
@@ -303,7 +311,7 @@ impl<'a> LocalExpertWave<'a> {
             raw: library.cuda_stream_create()?,
         };
         let mut states = Vec::new();
-        let capacities = Self::exl3_capacities(capacity)?;
+        let capacities = Self::exl3_capacities(capacity, geometry)?;
         let directories: Vec<_> = capacities
             .iter()
             .map(|c| directory.join(format!("m{c}")))

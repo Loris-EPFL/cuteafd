@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+if str(TOOLS / "hf") not in sys.path:
+    sys.path.insert(0, str(TOOLS / "hf"))
+
+import v41_hot_experts as hot  # noqa: E402
+from compose_v41_exl3_hybrid import write_safetensors  # noqa: E402
+
+
+def entries(bits, marker=0x31):
+    """One layer of four experts x three projections of test tensors."""
+    out = []
+    for expert in range(4):
+        for stem in ("w1", "w3", "w2"):
+            name = f"layers.L.ffn.experts.{expert}.{stem}"
+            out.append((name + ".trellis", "I16", [4, 4, 16 * bits], 4 * 4 * 16 * bits * 2,
+                        ("trellis", expert, stem)))
+            out.append((name + ".suh", "F16", [8], 16, ("suh", expert, stem)))
+            out.append((name + ".svh", "F16", [8], 16, ("svh", expert, stem)))
+            out.append((name + ".mul1", "I32", [], 4, ("mul1", expert, stem, marker)))
+    return out
+
+
+def fixture(root: Path, bits=(3, 2), marker=0x31):
+    root.mkdir(parents=True, exist_ok=True)
+    weight_map = {}
+    for layer, layer_bits in enumerate(bits):
+        name = f"s-{layer:05d}.safetensors"
+        rows = []
+        for entry in entries(layer_bits, marker):
+            rows.append((entry[0].replace("layers.L", f"layers.{layer}"), entry[1], entry[2], entry[3], entry[4]))
+        def fetch(token, nbytes):
+            kind, expert, stem = token[0], token[1], token[2]
+            if kind == "mul1":
+                return struct.pack("<i", token[3])
+            return bytes([(hash((kind, expert, stem)) + i) % 251 for i in range(nbytes)])
+        write_safetensors(root / name, rows, fetch)
+        for row in rows:
+            weight_map[row[0]] = name
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    return root
+
+
+def counts_file(tmp_path: Path, matrix):
+    path = tmp_path / "counts.json"
+    path.write_text(json.dumps(matrix))
+    return path
+
+
+def run(tmp_path, monkeypatch, *args):
+    argv = [*map(str, args)]
+    if "--layers" not in argv:
+        argv += ["--layers", "2", "--experts", "4"]
+    monkeypatch.setattr(sys, "argv", ["v41_hot_experts.py", *argv])
+    return hot.main(argv)
+
+
+def test_k_selection_keeps_the_hottest_experts_per_layer(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src")
+    counts = counts_file(tmp_path, [[1, 9, 9, 0], [5, 0, 0, 1]])
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--counts", counts, "--source", source, "--k", 2,
+        "--out", out, "--select-only")
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert [(l["layer"], l["experts"]) for l in pack["layers_selected"]] == [(0, [1, 2]), (1, [0, 3])]
+    # Full-width K3/K2 trellis prices; TP2 halves the Spark bytes.
+    assert pack["layers_selected"][0]["expert_rtx_bytes"] == 3 * 4 * 4 * 48 * 2
+    assert pack["layers_selected"][0]["expert_spark_bytes"] == pack["layers_selected"][0]["expert_rtx_bytes"] // 2
+    assert pack["layers_selected"][1]["expert_rtx_bytes"] == 3 * 4 * 4 * 32 * 2
+    assert pack["totals"]["rtx_bytes"] == 4 * pack["layers_selected"][0]["expert_rtx_bytes"] // 2 + 2 * pack["layers_selected"][1]["expert_rtx_bytes"]
+
+
+def test_budget_greedy_prefers_the_cheaper_k2_layer(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src")
+    counts = counts_file(tmp_path, [[10, 0, 0, 0], [10, 0, 0, 0]])
+    out = tmp_path / "pack"
+    # Room for exactly one K2 expert and none of K3; equal routing weight.
+    k3, k2 = 3 * 4 * 4 * 48 * 2, 3 * 4 * 4 * 32 * 2
+    run(tmp_path, monkeypatch, "--counts", counts, "--source", source,
+        "--gib", k2 / (1 << 30), "--out", out, "--select-only")
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert [(l["layer"], l["experts"]) for l in pack["layers_selected"]] == [(1, [0])]
+    assert pack["totals"]["rtx_bytes"] == k2 > 0
+    assert k3 > k2
+
+
+def test_selection_rejects_bad_histograms_and_zero_budget(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src")
+    with pytest.raises(hot.SelectionError):
+        hot.load_counts(counts_file(tmp_path, [1, 2, 3]), 2, 4)
+    with pytest.raises(hot.SelectionError):
+        hot.load_counts(counts_file(tmp_path, [[1, -1, 0, 0], [0, 0, 0, 0]]), 2, 4)
+    counts = counts_file(tmp_path, [[1, 0, 0, 0], [1, 0, 0, 0]])
+    with pytest.raises(hot.SelectionError, match="budget admits no expert"):
+        run(tmp_path, monkeypatch, "--counts", counts, "--source", source,
+            "--gib", 1e-9, "--out", tmp_path / "pack", "--select-only")
+
+
+def test_fetch_writes_only_the_chosen_ranges_trellis_from_source_markers_from_marker(
+        tmp_path, monkeypatch):
+    bits = (3, 2)
+    source = fixture(tmp_path / "src", bits=bits, marker=0x31)
+    marker = fixture(tmp_path / "marker", bits=bits, marker=0x777)
+    counts = counts_file(tmp_path, [[5, 1, 0, 0], [5, 1, 0, 0]])
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--counts", counts, "--source", source, "--marker-source", marker,
+        "--k", 1, "--out", out)
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert pack["files"]
+    for layer in pack["layers_selected"]:
+        assert layer["codebook_marker_value"] == 0x777
+        data = (out / layer["file"]).read_bytes()
+        (hlen,) = struct.unpack("<Q", data[:8])
+        header = json.loads(data[8:8 + hlen])
+        names = set(header) - {"__metadata__"}
+        assert names == {f"layers.{layer['layer']}.ffn.experts.0.{stem}.{suffix}"
+                         for stem in ("w1", "w3", "w2") for suffix in hot.SUFFIXES}
+        base = 8 + hlen
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            payload = data[base + meta["data_offsets"][0]:base + meta["data_offsets"][1]]
+            if name.endswith(".trellis"):
+                nbytes = len(payload)
+                assert payload == bytes([(hash(("trellis", 0, name.split(".")[5])) + i) % 251
+                                         for i in range(nbytes)])
+            elif name.endswith(".mul1"):
+                assert struct.unpack("<i", payload)[0] == 0x777
+    assert (out / "hot-experts.json").read_text() == json.dumps(pack, indent=1, sort_keys=True) + "\n"
+
+
+def test_fetch_resolves_marker_shards_renamed_from_the_source_index(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src")
+    marker = fixture(tmp_path / "marker")
+    # The desktop hybrid snapshot renames model-NNNNN to mia-NNNNN.
+    for path in sorted(marker.glob("s-*.safetensors")):
+        path.rename(path.with_name(path.name.replace("s-", "mia-")))
+    index = json.loads((marker / "model.safetensors.index.json").read_text())
+    index["weight_map"] = {k: v.replace("s-", "mia-") for k, v in index["weight_map"].items()}
+    (marker / "model.safetensors.index.json").write_text(json.dumps(index))
+    counts = counts_file(tmp_path, [[5, 1, 0, 0], [5, 1, 0, 0]])
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--counts", counts, "--source", source, "--marker-source", marker,
+        "--k", 1, "--out", out)
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert pack["files"] and all(l["codebook_marker_value"] == 0x31 for l in pack["layers_selected"])

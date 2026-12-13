@@ -57,7 +57,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let slots = prefill_shape.waves;
     memory_checkpoint("before native preload")?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib,&[0,1], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
-        admission::preload(&lib,capacity,2,catalog.nvfp4().is_some())?;
+        admission::preload(&lib,capacity,2,catalog.nvfp4().is_some(),catalog.exl3().is_some())?;
         Ok(())
     })?;
     memory_checkpoint("after native preload")?;
@@ -259,6 +259,14 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         second.install_expert_usage(usage.clone());
     }
     pass.install_expert_usage(usage.clone());
+    // `CUTEAFD_DIAG_V41_LANE_PHASE=alternate`: the decode lanes pass one exchange turn,
+    // so one lane's Spark wave covers the other lane's RTX work (default off).
+    if let Some([first_phase, second_phase]) =
+        crate::families::deepseek_v41::v41_backbone_lane::lane_exchange_pairs(lanes)? {
+        pass.install_lane_exchange(first_phase);
+        second.as_mut().context("CUTEAFD_DIAG_V41_LANE_PHASE=alternate needs the second decode lane")?
+            .install_lane_exchange(second_phase);
+    }
     memory_checkpoint("decode lanes")?;
     // The prefill slots: one storage set per GPU (row planes at the reserve,
     // scratch at the unit cap), each slot's host objects on it.
@@ -367,7 +375,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // TP2 FFN arenas per GPU: the prefill slots' one shared arena (planes at
     // the reserve, scratch at the unit) and each decode lane's own.
     let ffn_bytes = |rows: u32, unit: u32| -> Result<usize> { match format {
-        crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => unreachable!("Flash EXL3 refused by the loader"),
+        crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => anyhow::bail!(
+            "V4.1 EXL3 routed experts serve on one RTX coordinator plus Spark workers; \
+             the dual-RTX TP2 expert path stays native"),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };

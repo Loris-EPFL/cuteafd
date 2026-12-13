@@ -78,6 +78,13 @@ impl OfficialV41Config {
         }
         let expected: Value =
             serde_json::from_str(OFFICIAL_CONFIG).expect("embedded official config");
+        // A hybrid EXL3 checkpoint swaps the routed experts only; its quantization block
+        // records the official native contract it replaces, which must be exact.
+        if actual["quantization_config"]["quant_method"] == "exl3" {
+            ensure!(actual["quantization_config"]["original_quantization_config"] == expected["quantization_config"],
+                "EXL3 quantization_config.original_quantization_config differs from the official V4.1 contract");
+            actual["quantization_config"] = expected["quantization_config"].clone();
+        }
         validate_fields("config", &expected, &actual)?;
         Ok(Self(
             serde_json::from_value(actual).context("decoding official V4.1 config")?, strided,

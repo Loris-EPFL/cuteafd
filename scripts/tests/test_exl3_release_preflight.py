@@ -21,7 +21,10 @@ if tool == 'ssh':
     while args[0] == '-o': args = args[2:]
     host, *command = args
     env = dict(os.environ, MOCK_HOST=host)
-    sys.exit(subprocess.run(command, input=sys.stdin.read(), text=True, env=env).returncode)
+    # One shell-word remote command (a package probe) or an argv list (bash -s).
+    single = len(command) == 1
+    sys.exit(subprocess.run(command[0] if single else command, input=sys.stdin.read(),
+                            text=True, env=env, shell=single).returncode)
 if tool == 'docker':
     if args == ['info']: sys.exit(0)
     if args[:2] == ['container', 'inspect']: sys.exit(1)
@@ -43,13 +46,21 @@ if tool == 'docker':
             version=1, family='deepseek_v41', executable=True, wip_launchable=True,
             launch=dict(family='deepseek_v41'),
             topology=dict(tp=ranks),
-            artifact_requirements=dict(spark_tp_role=None),
+            artifact_requirements=dict(spark_tp_role=None,
+                spark_packages=json.loads(os.environ.get('MOCK_SPARK_PACKAGES', '{}'))),
             speculator=value('--speculator', 'off'),
             admission=dict(kv_pool_size=value('--kv-pool-size'), memory_policy={}),
             peers=value('--deployment-peers', '').split(',')[:ranks],
             spark_admission='coordinator_authoritative',
             memory_layout=fake_deployment_memory_layout(gpus, ranks, value('--spark-memory-cap')))))
         sys.exit(0)
+    if args[:1] == ['run'] and '--entrypoint' in args and 'plan' not in args:
+        # The Spark package reader: run the script it feeds us on stdin with the
+        # fake root the launcher's preflight would find on that host.
+        tail = args[args.index('-'):] if '-' in args else []
+        if not tail: raise SystemExit('Unexpected docker run: ' + repr(args))
+        sys.exit(subprocess.run([sys.executable, *tail, os.environ['MOCK_SPARK_ROOT']],
+                                input=sys.stdin.read(), text=True).returncode)
 raise SystemExit('Unexpected external action: ' + tool + ' ' + repr(args))
 '''
 
@@ -57,7 +68,7 @@ raise SystemExit('Unexpected external action: ' + tool + ' ' + repr(args))
 class Exl3ReleasePreflightTest(unittest.TestCase):
     def launch(self, *, exl3=False, mismatch=False, spark_count=4,
                cap='', rtx_gpus='1', extra=(), gpu_mib=97887,
-               instance=''):
+               instance='', packages=None, spark_ok=True):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             binary = directory / 'bin'
@@ -73,8 +84,21 @@ class Exl3ReleasePreflightTest(unittest.TestCase):
             snapshot.mkdir(parents=True)
             (snapshot / 'config.json').write_text(json.dumps(
                 {'quantization_config': {'quant_method': 'exl3' if exl3 else 'fp4', 'bits': 2.0}}))
+            # The planner names these package roots; the launcher must prove the
+            # Spark has each required layout before it changes any service.
+            requirements = packages or {}
+            spark_root = directory / 'spark-lib'
+            for package, layouts in requirements.items():
+                for layout in layouts:
+                    library = spark_root / package / layout / (
+                        'libcuteafd_exl3.so' if package.startswith('exl3/') else 'libcuteafd_fp8moe.so')
+                    library.parent.mkdir(parents=True, exist_ok=True)
+                    if spark_ok:
+                        library.write_bytes(b'fixture')
             env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'],
                        HF_HOME=str(directory / 'hf'), MOCK_LOG=str(directory / 'calls.jsonl'),
+                       MOCK_SPARK_PACKAGES=json.dumps(requirements),
+                       MOCK_SPARK_ROOT=str(spark_root),
                        MOCK_REVISION=json.loads((ROOT / 'third_party/sparkinfer.lock.json').read_text())['revision'],
                        FAKE_GPUS=json.dumps(fake_gpus(1, gpu_mib, gpu_mib)))
             config = directory / 'release.config'
@@ -107,12 +131,29 @@ class Exl3ReleasePreflightTest(unittest.TestCase):
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertIn('coordinator container: cuteafd-coordinator\n', plain.stdout)
 
-    def test_flash_exl3_refused_before_remote_preflight_or_restart(self):
+    def test_flash_routed_exl3_plans_every_spark_world_with_its_package(self):
+        """A routed-EXL3 V4.1 snapshot is a supported checkpoint: TP2 is one of the
+        planner's worlds, and the launcher proves the MLP package before startup."""
         for ranks in (2, 3, 4, 6):
-            result, calls = self.launch(exl3=True, spark_count=ranks, mismatch=True)
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn('unsupported: EXL3 for DeepSeek V4/V4.1 Flash', result.stderr)
-            self.assertFalse(any(tool == 'ssh' for tool, _, _ in calls))
+            requirements = {'exl3/exl3-v41-k23-mul1': [f'tp{ranks}-rank{rank}/m1' for rank in range(ranks)]}
+            result, calls = self.launch(exl3=True, spark_count=ranks, packages=requirements)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('expert format: exl3\n', result.stdout)
+            self.assertIn('Spark packages: ' + json.dumps(requirements, separators=(',', ':')) + '\n',
+                          result.stdout)
+            self.assertIn(f'Spark ranks: {ranks};', result.stdout)
+            checked = [host for tool, host, args in calls
+                       if tool == 'ssh' and any('exl3/exl3-v41-k23-mul1' in str(arg) for arg in args)]
+            self.assertEqual(len(checked), ranks, result.stdout)
+
+    def test_flash_routed_exl3_missing_spark_package_refuses_before_startup(self):
+        requirements = {'exl3/exl3-v41-k23-mul1': ['tp2-rank0/m1', 'tp2-rank1/m1']}
+        result, calls = self.launch(exl3=True, spark_count=2, packages=requirements, spark_ok=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('missing Spark package exl3/exl3-v41-k23-mul1/tp2-rank0/m1', result.stderr)
+        self.assertIn('before startup', result.stderr)
+        self.assertFalse(any(tool == 'docker' and args[0] == 'run' and 'plan' not in args
+                             and '--entrypoint' not in args for tool, _, args in calls))
 
     def test_native_two_rank_dry_run_selects_only_two_hosts(self):
         result, calls = self.launch(spark_count=2, rtx_gpus='auto')

@@ -599,6 +599,75 @@ impl<'a> Exl3Weights<'a> {
             budget,
         })
     }
+
+    /// Admission pricing for one hot-expert layer: its compact arena plus the
+    /// largest single tensor staged during load. No catalog read: the pack
+    /// supplies the bytes.
+    pub(crate) fn hot_plan(layer: &cuteafd_loader::HotLayer,
+        manifest: &cuteafd_loader::V41Exl3Manifest) -> Result<(V41Exl3Residency, ExpertLoadBudget)> {
+        let layout = layer.residency(manifest)?;
+        let (_, resident_bytes) = layout.device_arena_layout()?;
+        let init_bytes = layout.buffers.iter().map(|b| b.initial_words.len() * 4).max().unwrap_or(0);
+        let budget = ExpertLoadBudget {
+            resident_bytes,
+            device_staging_bytes: 0,
+            pinned_host_bytes: layout.staging_bytes().max(init_bytes),
+            read_scratch_bytes: 0,
+        };
+        Ok((layout, budget))
+    }
+
+    /// Load one compact hot-expert layer from its pack file. Every upload is
+    /// synchronous: hot sets are small and this runs once at startup.
+    pub(crate) fn load_hot(
+        library: &'a NativeLibrary,
+        manifest: &cuteafd_loader::V41Exl3Manifest,
+        layer: &cuteafd_loader::HotLayer,
+        available_device_bytes: usize,
+    ) -> Result<Self> {
+        let (layout, budget) = Self::hot_plan(layer, manifest)?;
+        ensure!(budget.peak_device_bytes()? <= available_device_bytes,
+            "hot EXL3 layer {} needs {} device bytes, budget is {available_device_bytes}",
+            layer.layer, budget.resident_bytes);
+        let (offsets, bytes) = arena_layout(&layout)?;
+        ensure!(bytes == budget.resident_bytes, "hot EXL3 arena plan mismatch");
+        let arena = DeviceAllocation::new(library, bytes, Tag::weights("experts/exl3-hot"))?;
+        let buffers: Vec<_> = layout.buffers.iter().zip(offsets).map(|(spec, offset)| {
+            let mut buffer = arena.buffer;
+            // SAFETY: the checked arena layout reserves every aligned buffer.
+            buffer.ptr = unsafe { buffer.ptr.cast::<u8>().add(offset).cast() };
+            buffer.bytes = spec.bytes.max(16);
+            WeightBuffer { buffer }
+        }).collect();
+        for (spec, allocation) in layout.buffers.iter().zip(&buffers) {
+            if spec.initial_words.is_empty() { continue }
+            let mut host = vec![0u8; spec.initial_words.len() * 4];
+            for (dst, word) in host.chunks_exact_mut(4).zip(&spec.initial_words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            ensure!(host.len() <= allocation.buffer.bytes, "hot EXL3 initial table exceeds its buffer");
+            library.copy_h2d(allocation.buffer, &host)?;
+        }
+        for job in &layout.loads {
+            let data = layer.read_tensor(&job.tensor)?;
+            ensure!(data.len() == job.bytes, "hot EXL3 tensor {} extent differs", job.tensor);
+            for &(buffer, offset) in &job.destinations {
+                ensure!(offset.checked_add(job.bytes).is_some_and(|end| end <= buffers[buffer].buffer.bytes),
+                    "hot EXL3 upload exceeds destination");
+                let mut destination = buffers[buffer].buffer;
+                // SAFETY: checked span inside the retained arena buffer.
+                destination.ptr = unsafe { destination.ptr.cast::<u8>().add(offset).cast() };
+                destination.bytes = job.bytes;
+                library.copy_h2d(destination, &data)?;
+            }
+        }
+        Ok(Self {
+            buffers,
+            _arena: ArenaOwner::Mount(arena),
+            layout,
+            budget,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -767,11 +836,44 @@ mod tests {
         Ok(())
     }
 
+    /// The V4.1 hybrid's Spark workers: the loader role catalog opens the Mia
+    /// expert shards, and every rank's residency is the k23 MUL1 package's
+    /// `tp2-rank{rank}` half at the checkpoint's SiluClamp10 geometry.
+    #[test]
+    fn v41_hybrid_spark_residency_is_the_tp2_k23_mul1_rank_package() -> Result<()> {
+        use cuteafd_loader::plan::testing::write_v41_exl3_snapshot;
+        let root = tempfile::tempdir()?;
+        write_v41_exl3_snapshot(root.path(), 3);
+        let catalog = cuteafd_loader::read_official_v41_spark_catalog(root.path(), 0, 2)?;
+        let manifest = catalog.exl3().context("hybrid EXL3 manifest")?;
+        assert_eq!(manifest.decoder_tiers(), &[2, 3]);
+        assert_eq!(manifest.codebook(), cuteafd_loader::Exl3Codebook::Mul1);
+        let geometry = catalog.routed_experts().geometry()?;
+        assert_eq!((geometry.hidden, geometry.intermediate, geometry.experts, geometry.topk),
+            (5120, 2304, 384, 6));
+        assert_eq!((geometry.activation, geometry.swiglu_limit()),
+            (cuteafd_core::ExpertActivation::SiluClamp10, Some(10.0)));
+        for rank in 0..2 {
+            // A K2 layer: the checkpoint-wide pair still names the k23 package.
+            let layer = ExpertLayer::BackboneExl3Tp { layer: 18, rank, world: 2 };
+            let plan = planned_residency(&catalog, layer)?;
+            assert_eq!((plan.world, plan.rank, plan.intermediate), (2, rank, 1152));
+            assert_eq!(plan.tiers, vec![2, 3]);
+            assert_eq!(plan.codebook, cuteafd_loader::Exl3Codebook::Mul1);
+            assert_eq!(plan.aot_layout(), format!("tp2-rank{rank}"));
+            assert_eq!(package_name_for("v41", &plan.tiers, plan.codebook), "exl3-v41-k23-mul1");
+            assert_eq!(Exl3Weights::plan(&catalog, layer)?.resident_bytes, arena_layout(&plan)?.1);
+        }
+        Ok(())
+    }
+
     #[test]
     fn shared_exl3_exposes_only_explicit_codebook_package_resolvers() {
         use cuteafd_loader::Exl3Codebook;
         assert_eq!(package_name_for("glm", &[4, 5], Exl3Codebook::Mcg), "exl3-glm-k45");
         assert_eq!(package_name_for("glm", &[4, 5], Exl3Codebook::Mul1), "exl3-glm-k45-mul1");
+        // The V4.1 hybrid's SparkInfer package: family `v41`, K2/K3 pair, MUL1.
+        assert_eq!(package_name_for("v41", &[2, 3], Exl3Codebook::Mul1), "exl3-v41-k23-mul1");
         let source = include_str!("exl3.rs").split("\n#[cfg(test)]").next().unwrap();
         assert!(!source.contains("fn package_name("));
         assert!(!source.contains("fn aot_layout_directory("));

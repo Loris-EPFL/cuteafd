@@ -311,6 +311,20 @@ def test_kimi_k3_scopes_use_the_requested_world(count):
     assert result['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'kimik3={count}'
 
 
+def test_v41_routed_exl3_card_requests_the_tp2_mul1_package():
+    """The hybrid checkpoint (EXL3 routed experts + native coordinator) is a
+    routed-EXL3 card: one package at the card's Spark world, MUL1 codebook."""
+    model = 'test/DeepSeek-V4.1-Flash-1017-EXL3-MIA29-hybrid'
+    seed_exl3_index(os.environ['HF_HOME'], model, codebook='mul1')
+    values = dict(MODEL_ID=model, SPARK_COUNT='2', RTX_GPUS='1')
+    result = aot.family_scopes([dict(family='deepseek_v41', name='v41-hybrid', config=None)], lambda _: values)
+    assert result['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k23-mul1'
+    assert result['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'v41:exl3-k23-mul1'
+    assert result['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'v41=2'
+    assert result['CUTEAFD_WIP_SPARK_TP_ROLES'] == 'tp2'
+    assert result['CUTEAFD_WIP_V41_AOT'] == 'ON'
+
+
 def test_kimi_k3_routed_range_from_its_own_config():
     config = dict(model_type='kimi_k3', text_config=dict(num_hidden_layers=93, first_k_dense_replace=1, moe_layer_freq=1))
     assert aot.checkpoint_family.describe(config) == ('kimi_k3', 'kimi_k3', 1, 92)

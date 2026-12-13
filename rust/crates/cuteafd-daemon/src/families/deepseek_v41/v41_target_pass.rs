@@ -196,6 +196,15 @@ impl<'a, R> Pass<'a, R> {
     pub(crate) fn set_l2_prefetch(&mut self, on: bool) { self.l2_solo = on; }
 }
 impl<'w, 'a> TargetPass<'w, 'a> {
+    /// Install one decode lane's half of the merged same-layer Spark wave
+    /// (`CUTEAFD_DIAG_V41_LANE_MERGE`).
+    pub(crate) fn install_lane_merge(&mut self, merge: crate::families::deepseek_v41::v41_backbone_lane::LaneMerge<'a>) {
+        self.resources.lane.install_lane_merge(merge);
+    }
+    /// This lane's merge handle for the independent lane loop's round gate.
+    pub(crate) fn lane_merge_handle(&self) -> Option<crate::families::deepseek_v41::v41_backbone_lane::LaneMerge<'a>> {
+        self.resources.lane.lane_merge_handle()
+    }
     pub(crate) fn capture_startup_prefill(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup prefill requires idle target pass");
         self.select_window(crate::shared::memory::row_window::RowWindow::NONE)?;
@@ -257,6 +266,12 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     }
     pub(crate) fn install_expert_usage(&mut self, usage: Option<std::rc::Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         self.resources.lane.install_expert_usage(usage);
+    }
+    /// This decode lane's share of the cross-lane exchange turn
+    /// (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`). Host-only.
+    pub(crate) fn install_lane_exchange(&mut self,
+        exchange: std::rc::Rc<crate::families::deepseek_v41::v41_backbone_lane::LaneExchange>) {
+        self.resources.lane.install_lane_exchange(exchange);
     }
     pub fn set_attention_decode(&mut self, decode: bool) { self.resources.lane.set_attention_decode(decode); }
     pub fn reserve_sparse_decode_rows(&mut self, rows: usize) -> Result<()> {

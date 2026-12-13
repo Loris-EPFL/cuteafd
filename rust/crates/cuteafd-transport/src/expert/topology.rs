@@ -5,10 +5,11 @@
 //! rank planes in rank order. There are no replicated expert groups, so the
 //! topology is just the rank count.
 //!
-//! The 12-byte route entry carries the expert id in bits `0..8`; bits `9..31`
-//! are reserved, free for future use, and rejected by the canonical parser
-//! through its `expert_id < experts` check. Request flag bit `18` is reserved
-//! and rejected by the protocol flag validator.
+//! The 12-byte route entry carries a full `u32` expert id and an FP32 gate
+//! weight. The canonical parser requires `expert_id < experts` except for the
+//! coordinator's decode/verify/benchmark hot-expert mask (`u32::MAX` with an
+//! exact zero weight, decoded by the b12x route pack as an invalid route);
+//! prefill rows must carry complete distinct routes.
 //!
 //! Topology is bound into response identity: each rank count owns a disjoint
 //! executor-id namespace (see [`SparkTopology::executor_id`]), so a stale

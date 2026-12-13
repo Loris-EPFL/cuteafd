@@ -628,6 +628,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // independently of each connection's ordered request/reply ring storage.
     let mut holding = Vec::<std::collections::VecDeque<HeldUnit>>::with_capacity(16);
     let deferred_limit = usize::from(owners.prefill.buffered_units) + owners.decode.len();
+    // Opt-in host-phase trace: the only clock reads on this path, and none
+    // unless CUTEAFD_SPARK_UNIT_PHASES=1.
+    let mut phases = UnitPhases::from_env(config.rank, owners.decode.len())?;
     // Structured startup evidence: one line per rank naming the native role and
     // logical intermediate this worker actually loaded. A captured log can then
     // be hashed and checked against the declared topology, instead of trusting a
@@ -737,18 +740,23 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             let result = {
                 // Completion bookkeeping follows each owner's submission FIFO,
                 // independently of each connection's required reply order.
-                let finished = match holding[index].front().copied() {
-                    Some(unit) if queues.ready(unit) => connections[index].finish_deferred(|view, mapped, emit| {
+                // The first pass that finds the front unit's own fence complete
+                // is its detect instant; the reply leaves in this same pass.
+                let ready_front = holding[index].front().copied().filter(|&unit| queues.ready(unit));
+                if let Some(unit) = ready_front { phases.ready(unit); }
+                let finished = match ready_front {
+                    Some(unit) => connections[index].finish_deferred(|view, mapped, emit| {
                         let response = Serve::device_response(view, mapped, executor_id, &config)?
                             .with_pace(queues.pace(unit));
                         emit(ProtocolV2ExecutorResponseRef::Device(response))
                     }).and_then(|()| {
                         holding[index].pop_front();
                         queues.release(unit)?;
+                        phases.sent(unit);
                         executed = true;
                         Ok(true)
                     }),
-                    _ => Ok(false),
+                    None => Ok(false),
                 };
                 finished.and_then(|finished| {
                     if !intake_has_capacity(intake, executions.iter().any(Execution::has_staged),
@@ -762,8 +770,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     }
                     let mut launch_failed = false;
                     let mut input_address = 0;
+                    let mut unit_identity = (0u64, 0u32, 0u32);
                     let launched = connections[index].begin_deferred(wait, deferred_limit, |view, mapped| {
                         input_address = mapped.hidden_payload.ptr as usize;
+                        unit_identity = (view.header.request_id, view.header.layer_id, view.header.row_count);
                         let owner = execution_owner(&owners, view, mapped.execution_lane)?;
                         queues.admit(owner)?;
                         serve.launch(&mut executions[owner], view, mapped).map(|launched| {
@@ -777,7 +787,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         Ok(Some((owner, true))) => {
                             received = true;
                             intake_stats.received += 1;
-                            holding[index].push_back(queues.record_request(owner, input_address)?);
+                            let unit = queues.record_request(owner, input_address)?;
+                            holding[index].push_back(unit);
+                            phases.record(unit, unit_identity.0, unit_identity.1, unit_identity.2);
                             let queued = queues.pending[owner].len();
                             // Count overlap only while the oldest GPU fence is
                             // incomplete, not merely while replies retain storage.
@@ -803,12 +815,14 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                                 executions[earlier.owner].flush_staged()?;
                                 executions[earlier.owner].synchronize()?;
                                 queues.complete_ready(earlier.owner, &mut executions[earlier.owner])?;
+                                phases.ready(earlier);
                                 connections[index].finish_deferred(|view, mapped, emit| {
                                     let response = Serve::device_response(view, mapped, executor_id, &config)?;
                                     emit(ProtocolV2ExecutorResponseRef::Device(response))
                                 })?;
                                 holding[index].pop_front();
                                 queues.release(earlier)?;
+                                phases.sent(earlier);
                             }
                             connections[index].finish_deferred(|view, mapped, emit| {
                                 let served = serve.request(&mut executions[owner], view, mapped, emit);
@@ -902,6 +916,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         if executions[unit.owner].cancel_staged(unit.input_address)? {
                             queues.cancel_staged(unit)?;
                         } else { retained.push_back(unit); }
+                        phases.forget(unit);
                     }
                     holding[index] = retained;
                     for owner in 0..executions.len() {
@@ -911,7 +926,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             queues.complete_ready(owner, &mut executions[owner])?;
                         }
                     }
-                    for unit in holding[index].drain(..) { queues.release(unit)?; }
+                    for unit in holding[index].drain(..) { queues.release(unit)?; phases.forget(unit); }
                     tracing::warn!(%error, "native RoCE peer removed");
                     connections.swap_remove(index);
                     holding.swap_remove(index);
@@ -1006,6 +1021,193 @@ fn execution_owner(owners: &cuteafd_transport::worker_selection::SparkExecutions
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct HeldUnit { owner: usize, id: u64, input_address: usize }
+
+/// One deferred unit's host phases: when its GPU work was enqueued, when the
+/// serving loop first saw its own completion, and when its reply left.
+struct OpenUnit { owner: usize, request_id: u64, layer: u32, rows: u32,
+    launched: Instant, ready: Option<Instant> }
+
+    /// Per-unit host phase trace under `CUTEAFD_EXPERT_TIMING=1` (which
+    /// `PROFILE=expert-timing` forwards to every Spark worker), appended
+/// to the same `expert-timing-<host>-rank<N>.jsonl` as
+/// `CUTEAFD_EXPERT_TIMING=1` and joined to its `expert_compute` row by request
+/// id and layer: the kernel span and the GPU gap come from events, these three
+/// host instants give the Spark's own enqueue/detect/reply share of that gap.
+/// Off by default: a disabled trace reads no clock.
+struct UnitPhases {
+    enabled: bool,
+    host: String,
+    rank: usize,
+    decode: usize,
+    output: Option<std::io::BufWriter<std::fs::File>>,
+    open: std::collections::HashMap<u64, OpenUnit>,
+}
+
+#[derive(serde::Serialize)]
+struct SparkUnitSample<'a> {
+    event: &'static str,
+    host: &'a str,
+    rank: usize,
+    owner: usize,
+    kind: &'static str,
+    request_id: u64,
+    layer: u32,
+    rows: u32,
+    launched_unix_ns: u64,
+    ready_unix_ns: u64,
+    sent_unix_ns: u64,
+    launch_to_ready_us: f64,
+    ready_to_sent_us: f64,
+}
+
+/// Unix nanoseconds of `at`, reconstructed from one `Instant`/wall pair.
+fn unix_ns_at(now: Instant, now_unix_ns: u64, at: Instant) -> u64 {
+    let elapsed = now.saturating_duration_since(at).as_nanos().min(u128::from(u64::MAX));
+    now_unix_ns.saturating_sub(elapsed as u64)
+}
+
+fn unix_now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos().min(u128::from(u64::MAX)) as u64)
+}
+
+/// The trace row of one completed unit. `open.ready` is `None` only if the
+/// completion was never observed on the reply path (never for a released unit).
+fn spark_unit_sample<'a>(host: &'a str, rank: usize, decode: usize, open: &OpenUnit,
+    sent: Instant, now: Instant, now_unix_ns: u64) -> SparkUnitSample<'a> {
+    let ready = open.ready.unwrap_or(sent);
+    SparkUnitSample {
+        event: "spark_unit", host, rank, owner: open.owner,
+        kind: if open.owner < decode { "decode" } else { "prefill" },
+        request_id: open.request_id, layer: open.layer, rows: open.rows,
+        launched_unix_ns: unix_ns_at(now, now_unix_ns, open.launched),
+        ready_unix_ns: unix_ns_at(now, now_unix_ns, ready),
+        sent_unix_ns: unix_ns_at(now, now_unix_ns, sent),
+        launch_to_ready_us: ready.saturating_duration_since(open.launched).as_secs_f64() * 1e6,
+        ready_to_sent_us: sent.saturating_duration_since(ready).as_secs_f64() * 1e6,
+    }
+}
+
+impl UnitPhases {
+    fn from_env(rank: usize, decode: usize) -> Result<Self> {
+        // `PROFILE=expert-timing` forwards CUTEAFD_EXPERT_TIMING=1 to every Spark
+        // worker, so the trace rides that key; the private one overrides a hand-run
+        // worker either way (0 off, 1 on).
+        let enabled = match std::env::var("CUTEAFD_SPARK_UNIT_PHASES") {
+            Ok(value) => value == "1",
+            Err(_) => std::env::var("CUTEAFD_EXPERT_TIMING").is_ok_and(|value| value == "1"),
+        };
+        let output = if enabled {
+            let output = crate::shared::experts::execution::timing::profile_output(rank)?;
+            tracing::info!(target: "cuteafd::expert_timing", rank, to_file = output.is_some(),
+                "Spark unit phase trace");
+            output
+        } else {
+            None
+        };
+        Ok(Self { enabled, host: crate::shared::experts::execution::timing::profile_host(),
+            rank, decode, output, open: std::collections::HashMap::new() })
+    }
+
+    #[cfg(test)]
+    fn disabled(rank: usize, decode: usize) -> Self {
+        Self { enabled: false, host: "test".into(), rank, decode, output: None, open: Default::default() }
+    }
+
+    fn record(&mut self, unit: HeldUnit, request_id: u64, layer: u32, rows: u32) {
+        if !self.enabled { return; }
+        self.open.insert(unit.id, OpenUnit { owner: unit.owner, request_id, layer, rows,
+            launched: Instant::now(), ready: None });
+    }
+
+    /// The serving loop's first observation of the unit's own completion.
+    fn ready(&mut self, unit: HeldUnit) {
+        let Some(open) = self.open.get_mut(&unit.id) else { return };
+        open.ready.get_or_insert_with(Instant::now);
+    }
+
+    /// The unit's reply left: write its row.
+    fn sent(&mut self, unit: HeldUnit) {
+        let Some(open) = self.open.remove(&unit.id) else { return };
+        let sent = Instant::now();
+        let sample = spark_unit_sample(&self.host, self.rank, self.decode, &open, sent,
+            sent, unix_now_ns());
+        let Some(mut output) = self.output.take() else {
+            tracing::debug!(target: "cuteafd::expert_timing",
+                record = %serde_json::to_string(&sample).unwrap_or_default(), "Spark unit phases");
+            return;
+        };
+        use std::io::Write;
+        let written = serde_json::to_string(&sample)
+            .map_err(anyhow::Error::from)
+            .and_then(|line| output.write_all(line.as_bytes())
+                .and_then(|()| output.write_all(b"\n"))
+                .and_then(|()| output.flush()).map_err(anyhow::Error::from));
+        match written {
+            Ok(()) => self.output = Some(output),
+            Err(error) => tracing::warn!(%error, "writing the Spark unit phase trace"),
+        }
+    }
+
+    fn forget(&mut self, unit: HeldUnit) { self.open.remove(&unit.id); }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    fn open(launched: Instant, ready: Option<Instant>) -> OpenUnit {
+        OpenUnit { owner: 0, request_id: 7, layer: 12, rows: 20, launched, ready }
+    }
+
+    #[test]
+    fn spark_unit_sample_orders_host_phases_and_names_the_row() {
+        let launched = Instant::now();
+        let ready = launched + Duration::from_micros(2_500);
+        let sent = ready + Duration::from_micros(120);
+        let now_unix = 1_000_000_000_u64;
+        let sample = spark_unit_sample("spark-lan", 0, 2, &open(launched, Some(ready)), sent,
+            sent, now_unix);
+        let row = serde_json::to_value(&sample).unwrap();
+        assert_eq!(row["event"], "spark_unit");
+        assert_eq!(row["host"], "spark-lan");
+        assert_eq!(row["rank"], 0);
+        assert_eq!(row["owner"], 0);
+        assert_eq!(row["kind"], "decode");
+        assert_eq!(row["request_id"], 7);
+        assert_eq!(row["layer"], 12);
+        assert_eq!(row["rows"], 20);
+        assert_eq!(row["launched_unix_ns"], now_unix - 2_620_000);
+        assert_eq!(row["ready_unix_ns"], now_unix - 120_000);
+        assert_eq!(row["sent_unix_ns"], now_unix);
+        assert!((row["launch_to_ready_us"].as_f64().unwrap() - 2_500.0).abs() < 1.0);
+        assert!((row["ready_to_sent_us"].as_f64().unwrap() - 120.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn prefill_units_are_labelled_and_a_missing_detect_falls_back_to_send() {
+        let launched = Instant::now();
+        let sent = launched + Duration::from_micros(900);
+        let mut unit = open(launched, None);
+        unit.owner = 2;
+        let sample = spark_unit_sample("gx10", 1, 2, &unit, sent, sent, 5_000_000);
+        assert_eq!(sample.kind, "prefill");
+        assert_eq!(sample.ready_unix_ns, sample.sent_unix_ns);
+        assert!((sample.launch_to_ready_us - 900.0).abs() < 1.0);
+        assert_eq!(sample.ready_to_sent_us, 0.0);
+    }
+
+    #[test]
+    fn disabled_trace_records_nothing() {
+        let mut phases = UnitPhases::disabled(0, 2);
+        let unit = HeldUnit { owner: 0, id: 4, input_address: 0 };
+        phases.record(unit, 7, 12, 20);
+        phases.ready(unit);
+        phases.sent(unit);
+        assert!(phases.open.is_empty());
+        assert!(phases.output.is_none());
+    }
+}
 
 /// GPU publication follows owner FIFO; transport emission follows connection
 /// FIFO. A completed unit still retains its own I/O and admission credit, and

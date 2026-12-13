@@ -16,6 +16,8 @@ use crate::families::deepseek_v41::v41_backbone_cache::CachePlacement;
 use crate::shared::draft::clock::LayerClock;
 use crate::shared::memory::device::{Device, DeviceOwner};
 mod placement;
+pub(crate) mod merge;
+pub(crate) use merge::{Joined, LaneMerge};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::OfficialV41Catalog;
 
@@ -341,6 +343,9 @@ impl<'s, 'w, 'a> PendingLaneFfn<'s, 'w, 'a> {
             route_capture: if lane.capture_routes { Some(&mut lane.route_capture) } else { None },
             ffn_split: if lane.capture_timing { Some(&mut lane.ffn_split) } else { None },
             l2: lane.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            exchange: lane.exchange.clone(),
+            merge: lane.merge.clone(),
+            decode: true,
  })
     }
 }
@@ -358,6 +363,127 @@ impl Drop for PendingLaneFfn<'_, '_, '_> {
     }
 }
 
+/// One coordinator exchange turn shared by the two decode lanes
+/// (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`).
+///
+/// Both decode lanes share the coordinator RTX and one Spark link each. In
+/// lockstep they dispatch layer `L` together, the Sparks serve both waves, and
+/// both lanes then spend the turnaround on the RTX with no wave in flight: a
+/// measured 0.434 ms idle window per 3.38 ms layer at C16 and 0.324 ms of
+/// 2.31 ms at C8 (runs/e2, both ranks). Holding this turn across
+/// `[dispatch, reply]` lets one lane's wave
+/// cover the other lane's RTX work — attention, router, shared expert, the
+/// draft proposal and the next prepare — so the peer dispatches the instant the
+/// holder's reply lands and the gap closes.
+///
+/// The turn orders host dispatches only: every wave keeps its own rows, routes
+/// and reduction, so replies (and greedy token streams) are byte-identical to
+/// the ungated path.
+pub(crate) struct LaneExchange {
+    turn: std::rc::Rc<ExchangeTurn>,
+    lane: u8,
+    /// A wave below this many routed rows stays ungated: a wave that small is
+    /// latency bound, and overlapping the peer's wave is worth more than
+    /// covering the turnaround with it.
+    min_rows: usize,
+}
+
+#[derive(Default)]
+struct ExchangeTurn {
+    /// The lane whose wave is outstanding, if any.
+    owner: std::cell::Cell<Option<u8>>,
+    /// The lane that asks next, so a lane that keeps arriving cannot re-take
+    /// the turn while its peer waits (fair alternation). It also lets an idle
+    /// peer's absence fall through: a lane never waits for a baton nobody wants.
+    next: std::cell::Cell<u8>,
+    /// Which lanes are waiting for the turn (cancellation-safe: cleared by
+    /// [`Waiting`]'s drop, so a dropped lane cannot strand its peer).
+    waiting: [std::cell::Cell<bool>; 2],
+}
+
+/// A held turn; dropping it releases the peer's next dispatch.
+pub(crate) struct ExchangeGuard<'a> {
+    turn: &'a ExchangeTurn,
+    lane: u8,
+}
+
+/// One lane's wait registration; dropping it (including on cancellation)
+/// withdraws the lane from the baton hand-over.
+struct Waiting<'a> {
+    turn: &'a ExchangeTurn,
+    lane: usize,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) { self.turn.waiting[self.lane].set(false); }
+}
+
+/// The other decode lane.
+const fn peer(lane: u8) -> u8 { 1 - lane }
+
+impl LaneExchange {
+    /// Whether a wave of `rows` routed rows takes the turn. Pure so the policy
+    /// is testable without a device.
+    fn gated(&self, rows: usize) -> bool { rows >= self.min_rows }
+    pub(crate) fn min_rows(&self) -> usize { self.min_rows }
+    /// Wait for the peer's outstanding wave and this lane's turn, then own it.
+    pub(crate) async fn acquire(&self) -> ExchangeGuard<'_> {
+        debug_assert!(self.turn.owner.get() != Some(self.lane),
+            "a decode lane took the exchange turn twice");
+        let lane = self.lane as usize;
+        let _waiting = Waiting { turn: &self.turn, lane };
+        self.turn.waiting[lane].set(true);
+        while self.turn.owner.get().is_some()
+            || (self.turn.waiting[peer(self.lane) as usize].get() && self.turn.next.get() != self.lane) {
+            tokio::task::yield_now().await;
+        }
+        self.turn.owner.set(Some(self.lane));
+        ExchangeGuard { turn: &self.turn, lane: self.lane }
+    }
+}
+
+impl Drop for ExchangeGuard<'_> {
+    fn drop(&mut self) {
+        self.turn.owner.set(None);
+        self.turn.next.set(peer(self.lane));
+    }
+}
+
+/// `CUTEAFD_DIAG_V41_LANE_PHASE`: `off` (default) or `alternate`. A
+/// `CUTEAFD_DIAG_*` name because the launcher forwards exactly those to the
+/// coordinator unchanged (`scripts/launch/run-family.sh`); this is an A/B and
+/// diagnostic lever, not a launch key.
+pub(crate) const LANE_PHASE_ENV: &str = "CUTEAFD_DIAG_V41_LANE_PHASE";
+/// Routed rows a wave needs before it takes the shared turn (see [`LaneExchange`]).
+///
+/// The gate pays while the peer's wave is longer than this lane's coordinator
+/// turnaround (~0.46 ms RTX plus ~0.31 ms staging, runs/e1). A measured solo
+/// unit is 0.883 ms at 8 rows and 0.731 ms at 6 (runs/e2, spans co-occupied
+/// <20%), so 8 is the smallest wave that still covers the turnaround; smaller
+/// waves keep both lanes in lockstep, where their overlap is worth more.
+pub(crate) const LANE_PHASE_MIN_ROWS: usize = 8;
+
+/// The decode lanes' exchange turns, or `None` for the ungated (lockstep) path.
+pub(crate) fn lane_exchange_pairs(lanes: u8) -> Result<Option<[std::rc::Rc<LaneExchange>; 2]>> {
+    let mode = std::env::var(LANE_PHASE_ENV).unwrap_or_else(|_| "off".to_string());
+    lane_exchange_mode(&mode, lanes)
+}
+
+fn lane_exchange_mode(mode: &str, lanes: u8) -> Result<Option<[std::rc::Rc<LaneExchange>; 2]>> {
+    match mode {
+        "" | "off" => Ok(None),
+        "alternate" => {
+            ensure!(lanes == 2, "{LANE_PHASE_ENV}=alternate requires two decode lanes (DECODE_LANES=2)");
+            let turn = std::rc::Rc::new(ExchangeTurn::default());
+            tracing::info!(min_rows = LANE_PHASE_MIN_ROWS,
+                "V4.1 decode lanes alternate their Spark exchange turn");
+            Ok(Some([0u8, 1].map(|lane| std::rc::Rc::new(LaneExchange {
+                turn: turn.clone(), lane, min_rows: LANE_PHASE_MIN_ROWS }))))
+        }
+        other => anyhow::bail!("{LANE_PHASE_ENV} must be off or alternate, got {other:?}"),
+    }
+}
+
 /// Dispatch routed work from input before executing the shared contribution on
 /// RTX. Both consume the same preserved normalized rows and execution identity.
 pub(crate) struct LaneFfn<'s, 'w, 'a> {
@@ -372,6 +498,14 @@ pub(crate) struct LaneFfn<'s, 'w, 'a> {
     ffn_split: Option<&'s mut FfnSplit>,
     /// This pass prefetches the next layer during Spark exchanges (`--l2-prefetch`).
     l2: Option<&'s LaneL2<'a>>,
+    /// This lane's share of the cross-lane exchange turn
+    /// (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`); absent on the ungated path.
+    exchange: Option<std::rc::Rc<LaneExchange>>,
+    /// This lane's half of the merged same-layer Spark wave
+    /// (`CUTEAFD_DIAG_V41_LANE_MERGE`); absent when the lever is off.
+    merge: Option<LaneMerge<'a>>,
+    /// A decode lane's wave (false for prefill units, which reuse `execute_tp4`).
+    decode: bool,
 }
 
 /// A prefill unit's remote FFN between its send and land hooks (shared
@@ -420,6 +554,16 @@ impl FfnSplit {
         self.remote_collect_us += other.remote_collect_us;
     }
 }
+impl<'s, 'w, 'a> LaneFfn<'s, 'w, 'a> {
+    /// A prefill unit's FFN never merges with another lane's wave and never
+    /// arms the decode-only batch-routing hook.
+    pub(crate) fn without_merge(mut self) -> Self {
+        self.merge = None;
+        self.decode = false;
+        self
+    }
+}
+
 impl LaneFfn<'_, '_, '_> {
     #[cfg(test)]
     pub async unsafe fn check_queued_components(&mut self, image_mask: &[u8],
@@ -491,6 +635,9 @@ impl LaneFfn<'_, '_, '_> {
         let route_capture = &mut self.route_capture;
         let ffn_split = &mut self.ffn_split;
         let l2 = self.l2;
+        let exchange = self.exchange.clone();
+        let merge = self.merge.clone();
+        let decode = self.decode;
         if crate::shared::memory::chain::deferred() {
             // Attention preparation only enqueues its uploads. The pending
             // attention tail has now joined the chain, so this fence includes
@@ -499,10 +646,21 @@ impl LaneFfn<'_, '_, '_> {
         }
         let output = complete_ffn(self.phase, async {
             let timing = std::time::Instant::now();
+            // `CUTEAFD_DIAG_V41_BATCH_ROUTE` (OEA re-route): the router sees
+            // this decode wave's request identity; free when the rule is
+            // unset. The phase gate mirrors the router's own trigger, so the
+            // single-RTX prefill path (which reuses this FFN) never arms it
+            // and never errors in `WaveRows::of`.
+            if decode && usage_phase == cuteafd_ffi::expert_usage::UsagePhase::Decode {
+                router.set_wave_rows(rows)?;
+            }
             router.set_local_mode(transport.has_local_layer(input.layer))?;
             let ring = router.ring_capture();
             let routed = unsafe { if cooperative { router.execute_ffn_cooperative(input, image_mask, usage_phase).await? }
                 else { router.execute_ffn(input, image_mask, usage_phase)? } };
+            // Router-ready skew sample (`CUTEAFD_DIAG_V41_LANE_SKEW`): the
+            // dispatch join below is what the measurement explains.
+            if let Some(merge) = &merge { merge.observe(input.layer); }
             if transport.has_local_layer(input.layer) {
                 ensure!(!(ring && tracing::enabled!(target: "cuteafd::route_policy", tracing::Level::DEBUG)),
                     "route policy tracing reads host routes; device-ordered passes keep local routes in the ring");
@@ -560,6 +718,74 @@ impl LaneFfn<'_, '_, '_> {
                 unsafe { routed.capture_route_ids(library, output)?; }
             }
             let routed_us = timing.elapsed().as_micros() as u64;
+            // `CUTEAFD_DIAG_V41_LANE_MERGE=on`: when the peer lane is at this
+            // same layer of the same round, one union request serves both. The
+            // leader reduces both halves' replies; the follower carries its
+            // shared contribution and waits. Otherwise fall through to this
+            // lane's own wave (`Joined::Solo`).
+            if let Some(merge) = &merge {
+                if tp2_shared {
+                    // A two-RTX TP2 shared expert is outside merged mode.
+                    merge.disable();
+                } else {
+                    match unsafe { merge.arrive(&routed, rows, placement).await? } {
+                        Joined::Solo => {}
+                        Joined::Leader(leader) => {
+                            let merged = unsafe { merge.dispatch_merged(transport, leader, &routed, rows, placement)? };
+                            let dispatched_us = timing.elapsed().as_micros() as u64;
+                            if let Some(l2) = l2 { l2.issue(input.layer)?; }
+                            let shared = shared.as_mut().context("decoder shared TP2 execution required")?;
+                            let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
+                                else { shared.execute_ffn(input)? } };
+                            let shared_us = timing.elapsed().as_micros() as u64;
+                            let binding = contribution.binding()?;
+                            let result = unsafe { merge.finish_leader(transport, merged,
+                                contribution.values, binding).await }?;
+                            if let Some(split) = ffn_split.as_deref_mut() {
+                                split.remote_layers += 1;
+                                split.remote_routed_us += routed_us;
+                                split.remote_dispatch_us += dispatched_us - routed_us;
+                                split.remote_shared_us += shared_us - dispatched_us;
+                                split.remote_collect_us += timing.elapsed().as_micros() as u64 - shared_us;
+                            }
+                            tracing::debug!(target: "cuteafd::timing", layer=input.layer, rows=rows.len(),
+                                routed_us, dispatch_us=dispatched_us-routed_us, shared_us=shared_us-dispatched_us,
+                                collect_us=timing.elapsed().as_micros() as u64-shared_us, merged=true,
+                                "target experts (merged lane wave)");
+                            return Ok(result);
+                        }
+                        Joined::Follower(follower) => {
+                            let shared = shared.as_mut().context("decoder shared TP2 execution required")?;
+                            let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
+                                else { shared.execute_ffn(input)? } };
+                            let values = contribution.values;
+                            let binding = contribution.binding()?;
+                            drop(contribution);
+                            // The leader's reduce reads these values from its
+                            // own stream: complete them on the host first (the
+                            // wave is in flight meanwhile).
+                            shared.synchronize()?;
+                            let result = unsafe { merge.finish_follower(follower, values, binding,
+                                routed.rows).await }?;
+                            if let Some(split) = ffn_split.as_deref_mut() {
+                                split.remote_layers += 1;
+                                split.remote_routed_us += routed_us;
+                            }
+                            tracing::debug!(target: "cuteafd::timing", layer=input.layer, rows=rows.len(),
+                                routed_us, merged_peer=true, "target experts (merged lane wave follower)");
+                            return Ok(result);
+                        }
+                    }
+                }
+            }
+            // `CUTEAFD_DIAG_V41_LANE_PHASE=alternate`: hold the shared turn across
+            // [dispatch, reply] so the peer lane's RTX work and next proposal run
+            // while this layer's routed experts are on the Sparks. Released by
+            // the guard when this layer returns (or on any error below).
+            let _turn = match exchange.as_deref() {
+                Some(exchange) if exchange.gated(rows.len()) => Some(exchange.acquire().await),
+                _ => None,
+            };
             // SAFETY: the router outputs complete in its stream's order, which
             // the wave's staging copies follow; they stay unchanged until the
             // next layer's router runs, which follows this wave's staging.
@@ -791,6 +1017,13 @@ pub(crate) struct BackboneLane<'w, 'a> {
     layer_clock: LayerClock<'a>,
     /// `--l2-prefetch` ([`Self::enable_l2_prefetch`]); off by default.
     l2: Option<LaneL2<'a>>,
+    /// This lane's share of the cross-lane exchange turn
+    /// (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`); absent on the ungated path and
+    /// on prefill slots.
+    exchange: Option<std::rc::Rc<LaneExchange>>,
+    /// This lane's half of the merged same-layer Spark wave
+    /// (`CUTEAFD_DIAG_V41_LANE_MERGE`); absent when the lever is off.
+    merge: Option<LaneMerge<'a>>,
 }
 
 impl<'w, 'a> BackboneLane<'w, 'a> {
@@ -947,6 +1180,8 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             ffn_split: FfnSplit::default(),
             layer_clock: LayerClock::new(weights.library, 40)?,
             l2: None,
+            exchange: None,
+            merge: None,
         })
     }
     pub(crate) fn on_storage(weights: &'w BackboneLaneWeights<'a>, storage: std::rc::Rc<LaneStorage<'a>>) -> Result<Self> {
@@ -966,7 +1201,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             capacity: storage.unit as usize, router: first.router.on_storage(storage.router.clone())?,
             layer: storage.first_layer, phase: Phase::Idle, usage_phase: cuteafd_ffi::expert_usage::UsagePhase::Prefill, capture_routes: false, capture_timing: false,
             route_capture: Vec::new(), ffn_split: FfnSplit::default(),
-            layer_clock: LayerClock::new(weights.library, 40)?, l2: None,
+            layer_clock: LayerClock::new(weights.library, 40)?, l2: None, exchange: None, merge: None,
         })
     }
     pub(crate) fn on_storage_on_device(weights: &'w BackboneLaneWeights<'a>, storage: std::rc::Rc<LaneStorage<'a>>) -> Result<DeviceOwner<'a, Self>> {
@@ -1025,6 +1260,17 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     pub fn set_l2_prefetch(&mut self, on: bool) {
         if let Some(l2) = &mut self.l2 { l2.solo = on; }
     }
+    /// Take the shared cross-lane exchange turn (`CUTEAFD_DIAG_V41_LANE_PHASE=alternate`).
+    pub(crate) fn install_lane_exchange(&mut self, exchange: std::rc::Rc<LaneExchange>) {
+        self.exchange = Some(exchange);
+    }
+    /// Install this lane's half of the merged same-layer Spark wave
+    /// (`CUTEAFD_DIAG_V41_LANE_MERGE`).
+    pub(crate) fn install_lane_merge(&mut self, merge: LaneMerge<'a>) {
+        self.merge = Some(merge);
+    }
+    /// This lane's merge handle, for the round gate in the independent lane loop.
+    pub(crate) fn lane_merge_handle(&self) -> Option<LaneMerge<'a>> { self.merge.clone() }
     fn enter(&mut self, expected: Phase) -> Result<()> {
         let prior = std::mem::replace(&mut self.phase, Phase::Invalid);
         ensure!(
@@ -1208,6 +1454,9 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             route_capture: if self.capture_routes { Some(&mut self.route_capture) } else { None },
             ffn_split: if self.capture_timing { Some(&mut self.ffn_split) } else { None },
             l2: self.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            exchange: self.exchange.clone(),
+            merge: self.merge.clone(),
+            decode: true,
         })
     }
     /// Lands a prefill unit's wave and reduces it with the shared values the
@@ -1279,6 +1528,9 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             route_capture: if self.capture_routes { Some(&mut self.route_capture) } else { None },
             ffn_split: if self.capture_timing { Some(&mut self.ffn_split) } else { None },
             l2: self.l2.as_ref().filter(|l2| l2.decode && l2.solo),
+            exchange: self.exchange.clone(),
+            merge: self.merge.clone(),
+            decode: true,
         })
     }
     /// # Safety
@@ -1824,5 +2076,98 @@ mod storage_bytes_tests {
             emit("lane_unplaced",new,old);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lane_exchange_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    fn pairs() -> [std::rc::Rc<LaneExchange>; 2] {
+        lane_exchange_mode("alternate", 2).expect("alternate mode").expect("two lane turns")
+    }
+
+    #[test]
+    fn lane_phase_mode_parses_off_alternate_and_refuses_bad_values() {
+        assert!(lane_exchange_mode("off", 2).unwrap().is_none());
+        assert!(lane_exchange_mode("", 2).unwrap().is_none());
+        let turns = pairs();
+        assert_ne!(turns[0].lane, turns[1].lane);
+        assert!(std::rc::Rc::ptr_eq(&turns[0].turn, &turns[1].turn), "lanes share one turn");
+        assert_eq!(turns[0].min_rows(), LANE_PHASE_MIN_ROWS);
+        assert!(lane_exchange_mode("alternate", 1).is_err(), "alternation needs two lanes");
+        assert!(lane_exchange_mode("pingpong", 2).is_err());
+    }
+
+    #[test]
+    fn small_waves_stay_ungated_and_large_waves_take_the_turn() {
+        let turns = pairs();
+        assert!(!turns[0].gated(turns[0].min_rows() - 1));
+        assert!(turns[0].gated(turns[0].min_rows()));
+        assert!(turns[0].gated(turns[0].min_rows() + 40));
+    }
+
+    /// One wave per lane pair: neither lane can be inside [dispatch, reply]
+    /// while the other is, and the turn is handed over instead of re-taken.
+    #[test]
+    fn alternate_holds_one_exchange_per_lane_pair() {
+        async fn waves(exchange: &LaneExchange, inside: &RefCell<usize>, order: &RefCell<Vec<(u8, u32)>>) {
+            for round in 0..4u32 {
+                let _turn = exchange.acquire().await;
+                *inside.borrow_mut() += 1;
+                assert_eq!(*inside.borrow(), 1, "both lanes held the exchange turn at once");
+                order.borrow_mut().push((exchange.lane, round));
+                // The wave is outstanding across these host yields.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                *inside.borrow_mut() -= 1;
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let turns = pairs();
+        let inside = RefCell::new(0usize);
+        let order = RefCell::new(Vec::new());
+        runtime.block_on(async { tokio::join!(waves(&turns[0], &inside, &order), waves(&turns[1], &inside, &order)); });
+        let order = order.into_inner();
+        assert_eq!(order.len(), 8);
+        assert!(order.windows(2).all(|pair| pair[0].0 != pair[1].0),
+            "the turn alternated: {order:?}");
+    }
+
+    /// A lane alone is never blocked by the baton it handed to an idle peer.
+    #[test]
+    fn an_idle_peer_does_not_hold_the_baton() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let turns = pairs();
+        runtime.block_on(async {
+            for _ in 0..4 {
+                // Each guard is dropped before the next acquisition: the peer
+                // never asks, so the lane keeps the turn.
+                drop(turns[1].acquire().await);
+            }
+        });
+    }
+
+    /// A waiter dropped before it owns the turn withdraws, so its peer is not
+    /// left waiting for a hand-over nobody consumes.
+    #[test]
+    fn a_cancelled_waiter_does_not_strand_its_peer() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let turns = pairs();
+        runtime.block_on(async {
+            let held = turns[0].acquire().await;
+            let mut asking = Box::pin(turns[1].acquire());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(asking.as_mut().poll(&mut context), Poll::Pending),
+                "lane 1 must wait for lane 0's wave");
+            drop(asking);
+            drop(held);
+            // The peer withdrew: lane 0 takes the turn again and hands it on.
+            drop(turns[0].acquire().await);
+            drop(turns[1].acquire().await);
+        });
     }
 }

@@ -200,6 +200,7 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `GRAPH_DONOR_ALWAYS` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Qwen dense, Kimi K3, Step-5, Muse, Inkling, Inkling Mini, Hy4-flash, Hy4, MiniMax, ERNIE | `GRAPH_DONOR_ALWAYS=on` (default `off`) | Prefer a same-topology cold donor below the soft cap as well as above it. With prewarm off, V4.1 min C1/C16/post-C1 126.02/541.62/123.42 to 125.49/501.17/121.26 tok/s; 165,824 request-time updates/re-keys. GLM Flash min 109.41/393.98/87.17 to 109.02/397.93/87.10 tok/s; 1,270 updates/re-keys. One warmed matched launch/arm, RTX PRO 6000, no thermal slowdown, unchanged KL/top-1. | May replace a reusable cached shape and require a later update; no intended precision change. |
 | `GRAPH_DONOR_COLD_LAG` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Qwen dense, Kimi K3, Step-5, Muse, Inkling, Inkling Mini, Hy4-flash, Hy4, MiniMax, ERNIE | `GRAPH_DONOR_ALWAYS=on GRAPH_DONOR_COLD_LAG=16` (default `0`) | Require age > K + N below the soft cap; pressure keeps age > K. V4.1 min, 1 RTX PRO 6000 + 3 Sparks, DSpark, dev `0edd9b6c4` (2026-11-17), one warmed matched launch/arm: defaults / donor-always lag 0 / lag 16 C1 132.73/125.88/132.99, C16 556.17/499.76/527.38, post-C1 124.24/117.20/123.11 tok/s. Donor arms disable prewarm. Lag 16 cuts request-time updates/re-keys 164,366 to 47,057; physical graph charge 3.043/0.935/1.669 GB (admission reserve unchanged). Its C16/default ratio 0.948 meets the experiment's stop bar, not the 0.98 recovery goal; no further tuning. No thermal slowdown; C16 power-cap seconds 1.004/0/0, max temperatures 60/57/58 C, min T.Limit headroom 38/38/37 C; donor busy clocks unavailable (default 2805 MHz). Other families unmeasured. | Lag 16 retains more graph memory than lag 0; quality unchanged (baseline KL 0.01328, top-1 96.956%). Remains opt-in; no intended precision change. |
 | `L2_PREFETCH` | V4.1, MiMo, Qwen4 | `L2_PREFETCH=auto` or a MiB count (unset = off; GLM 5.3, GLM Flash, Hy4 and Hy4-flash already default it to `auto`) | Pulls the next layer's weights into L2 while a one-lane decode step waits on its Spark exchange. V4.1 1× RTX 5090 + 4 Sparks: every C1 cell +1.7–3.9%, C4/C8 and 8K prefill unchanged (#623); GLM 5.3 weighted +4.4%, GLM Flash C1 +6–15% (2026-09-30). | None in values (outputs byte-identical); only extra L2 traffic. |
+| `HOT_EXPERTS` | V4.1 | `HOT_EXPERTS=<pack directory>` (unset = off) | Keeps an offline-selected set of routed experts resident on the coordinator RTX at full EXL3 width and computes their routes locally during decode; the decoded Spark request masks exactly those routes (`id=-1`, weight 0) while the wave shape is unchanged, so the Sparks never read those weights. The local BF16 partial joins the final reduction as one extra plane. **Unmeasured**: from the natural-prompt routing histogram the modelled estimate is ~8–14% fewer Spark expert bytes per wave at 8–30 rows (4 GiB pack, ~3.99 GiB resident); no A/B has been run yet. Pack built by `python/tools/hf/v41_hot_experts.py`; the planner charges the compact arenas plus a per-lane workspace bound and refuses a plan that does not fit. | Extra coordinator VRAM (4 GiB selection ≈ 3.99 GiB resident) must come from the KV pool or prefill workspace; one extra BF16 rounding of the hot subset, so the fidelity gate must pass. Prefill still reads every expert on the Sparks. Requires EXL3, one coordinator GPU, BF16 decode replies, `RTX_EXPERT_LAYERS=0`. |
 | `QWEN_FP8_DECODE` | Qwen4 | `QWEN_FP8_DECODE=on` (unset = checkpoint BF16) | Holds the GDN/attention projections as one resident E4M3 copy; with `QWEN_FP8_HEAD=on`, 1× RTX code C1 222→247 tok/s, C4 441→489, 8K prefill 6100→6177 (2026-10-03). | Converts target projections to FP8 at load: golden KL 0.036→0.046, top-1 88.5%→86.7%; fails the KL gate, so opt-in only. |
 | `ATTENTION_PRECISION` | V4, GLM 5.3 / ML4, GLM Flash | `ATTENTION_PRECISION=fp8` (default `bf16`) | Faster, lower-quality attention tier, only where the family has a qualified path. Model-level speed is unmeasured for this shared key. Prior SM120 MG microbench (#2146, 2752 rows, synthetic medium-entropy keys): BF16 latency / FP8 is GLM 1.07x, GLM Flash 1.03x, Kimi h96 1.08x / h48 1.03x; these are MG-only, not the shipping GLM native prefill baseline. | The optional path can add QK/PV rounding independently of KV storage loss. Same microbench output RMS vs F32: FP8 3.53-3.98% vs BF16 0.21-0.23%; not a Standard model fidelity result. |
 | `CORE_VIEW` | GLM 5.3 / ML4, GLM Flash, Kimi K3, Step-5, Muse, Inkling, Hy4-flash, Hy4, MiniMax, ERNIE | `CORE_VIEW=k8-compact`, `k6-compact` or `fp8-compact` (unset = original) | Stored MC core or generic load-time block FP8 of exactly the original variant's `core_tensors`; BF16 index only. GLM Flash K4 MC, 2 RTX PRO 6000 / 0 Sparks, DFlash2, fixed 425/425 W (2026-11-12): FP8 vs original C1/C16/8K prefill 171.12/741.93/7837.57 to 196.74/772.56/7741.92 tok/s (+15.0%/+4.1%/-1.2%); pool 1628160 to 2097152. K6 is non-inferior on both measured Standard-v2 paths, with +22.8% C1 and -12.5% 8K prefill vs original. Muse K4 MC `fp8-compact` is measured below (+15.2% C1, C16 flat, -5.1% 8K prefill; larger pool). GLM/Step whole-core FP8, 2 RTX PRO 6000 + 6 Sparks, 425 W/card (2026-11-16): GLM C1/C16/8K 49.04/180.68/3392 to 53.52/191.81/3122 tok/s (+9.1%/+6.2%/-8.0%), onboarded layers 5 to 8; Step 59.87/216.73/2740 to 68.98/266.95/2562 (+15.2%/+23.2%/-6.5%), onboarded layers 13 to 19. Both keep the 2,097,152-token pool; one warmed launch per arm, strict lossless 10/10. Step FP8 replay matches all 106 saved original prompt hashes. No thermal slowdown; prefill power-cap windows differ. Requires v52e exports. Other checkpoints unmeasured. | K8/K6 and FP8 quantize target weights. FP8 uses E4M3 + FP32 128x128 block scales. GLM generated Standard decode/prefill KL 0.03686/0.03100 to 0.04530/0.03880, top-1 94.544%/95.177% to 94.091%/94.775%; Step KL 0.01337/0.01164 to 0.01597/0.01429, top-1 96.069%/96.008% to 95.166%/95.811%. Absolute family bars pass; no paired non-inferiority claim. Original stays default. Matched Standard-v2 generated positions: FP8-minus-original KL to official BF16 ancestry +0.00289 decode/+0.00325 prefill, top-1 -0.013/-0.526 percentage points; absolute ancestry gates pass, paired decode non-inferiority passes but prefill fails (0.005 margin). Those figures ran W8A8 prefill over every group; W8A16 prefill (`FP8_PREFILL=off`) also fails prefill non-inferiority (top-1 loss 0.00263, upper95 0.00614). FP8 stays opt-in. Unsupported executor roles refuse by tensor name, never skip. Plain checkpoints refuse every compact selector, including the former plain Flash FP8 path. |
@@ -297,6 +298,29 @@ The prefill cost is retained explicitly; no A8 speedup is claimed.
 MC `fp8-compact` converts the original variant's `core_tensors`, except unused GLM/GLM Flash native MTP stages. Step-5's qualified native FP8 MTP executor includes its selected non-routed MTP core; published
 Flash MCs include KDA and the target head. Explicit KDA/head conversion keys apply
 only beyond that metadata-selected scope. No precision lever changes KV defaults.
+
+### V4.1 hot-expert cache (`HOT_EXPERTS`)
+
+`HOT_EXPERTS=<pack directory>` keeps an offline-selected set of routed experts
+resident on the coordinator RTX at full EXL3 width and computes those routes
+locally during decode. Decode waves are split with a fixed-shape route mask:
+hot routes go to the local EXL3 kernel, and the Spark request carries `id = -1`
+with a zero gate weight for exactly those routes, so the Sparks never read their
+weights while the `(rows, top-k)` wave shape stays unchanged. The local BF16
+partial joins the final reduction as one extra plane before the single rounding.
+
+The pack is produced by `python/tools/hf/v41_hot_experts.py` (top-k per layer or
+a GiB budget greedily by marginal Spark bytes saved). The planner charges the
+compact arenas plus a per-lane workspace bound and refuses a plan that does not
+fit; `cuteafd plan` prints `total v41 hot experts` and a notes line with the
+exact pack path and GiB.
+
+Constraints and scope: an EXL3 checkpoint, one coordinator GPU, BF16 Spark
+decode replies, `RTX_EXPERT_LAYERS=0` (it cannot combine with a local layer
+prefix) and `DECODE_LANES` 1 or 2. Prefill is deliberately unchanged and still
+sends every route (and therefore reads every expert) on the Sparks. The key is
+coordinator-only; the Spark workers keep their identity expert map. Unset means
+off, with byte-identical greedy output.
 
 ## How options are set
 
@@ -954,6 +978,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `SPARK_<rank>_LANE_B` | unset | IPv4 | Rail B; all active ranks or none. |
 | `EXPERT_BACKEND` | `auto` | `auto`, `local`, `spark` | `local` requires `SPARK_COUNT=0`. Dense Qwen is local-only; the planner admits other families by fit. |
 | `RTX_EXPERT_LAYERS` | `auto` | `auto`, `all`, `N` | Pool-first onboarding of routed-expert layers on the RTX pair. |
+| `HOT_EXPERTS` | unset (= `off`) | pack directory | V4.1 decode-only offline hot-expert pack; charged as an RTX owner. |
 | `RTX_EXPERT_PEER` | `off` | `off` | `on` is refused; TP2 halves replaced it. |
 | `EMBEDDING` | `gpu` | `host`, `gpu` | Untied token-embedding placement. Kimi, Step-5 and Muse accept `gpu` only; plan and serve refuse `host`. |
 | `EXPERT_PORT` | `19441` | 1–65535 | Expert-worker port. |
@@ -962,7 +987,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `MAPPED_SCALE_PRELOAD_GIB` | `0` | GiB | Host-RAM cap for preloading mapped tables (V4.1 Engram); 0 keeps all mapped. |
 | `ENGRAM_WARM` | `off` | `on`, `off` | V4.1 only: read both Engram tables into page cache after readiness. |
 | `CUDA_MODULE_LOADING` | CUDA default (`LAZY`) | `LAZY`, `EAGER` | V4.1 and GLM Flash; `EAGER` costs startup time and memory, avoids first-shape hangs. |
-| `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. |
+| `SPARK_INTAKE` | `auto` | `auto`, `gpu`, `pinned`, `host` | How routed partials reach the coordinator GPU. `gpu` needs DMA-BUF on both the coordinator GPU and the landing path; a host whose fabric probe reports no DMA-BUF support (an RTX 5090 with the open driver, for example) must use `pinned`. `auto` caches one probe decision per process from the first peer only, so name the mode explicitly on mixed hosts. |
 | `SPARK_PREFILL_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Spark prefill replies; FP8/NVFP4 exported only in release builds. |
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4` | Same for decode replies. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
@@ -1342,6 +1367,20 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `PROFILE_SPARK`, `PROFILE_SPARK_RANKS` | unset | `nsys`, `ncu` / rank list | Profile Spark workers instead of the coordinator. |
 | `PROFILE_SPARK_NCU_*`, `PROFILE_SPARK_NSYS_GPU_METRICS` | unset | as above | Spark-side profiling. |
 
+Every deferred Spark expert unit also appends one `event:"spark_unit"` row to the
+`PROFILE_DIR/expert-timing-<host>-rank<N>.jsonl` written for
+`PROFILE=expert-timing`: that launch already forwards `CUTEAFD_EXPERT_TIMING=1` to
+every Spark worker, and the trace follows it (logged at `debug` under
+`cuteafd::expert_timing` when no profile directory is set). A hand-run worker can
+override with the private `CUTEAFD_SPARK_UNIT_PHASES` (`1` on without expert
+timing, `0` off). A row carries owner and decode/prefill kind, request id, layer,
+rows, and the host instants the unit was enqueued, first became its connection's
+front with a complete fence (earliest legal reply), and its reply was posted, with
+the two intervals. Joined by request id and layer to that file's `expert_compute`
+rows (`compute_us`, `gpu_gap_us`), the pair splits an inter-unit GPU gap into the
+Spark's own enqueue/detect/reply share and the kernel span. Two extra clock reads
+and one append per unit when `CUTEAFD_EXPERT_TIMING=1`; otherwise no clock, no row.
+
 The memory probe publishes measured per-logical-GPU sampler context bytes in
 `PROFILE_DIR/observer-context.json`. The launcher declares that file to the
 coordinator only; startup waits at most 30 seconds for the measurement and fails
@@ -1422,6 +1461,108 @@ and kernel wait channel, plus its return addresses as `module+offset`. Resolve t
 offline with `addr2line -f -C -e <module> <offset>` against the sealed slot binaries.
 Collection uses a `SIGUSR1` handler that writes into pre-allocated slots; no ptrace
 is involved. Unset or any value other than `1`: no thread, no handler, no counters.
+
+`CUTEAFD_DIAG_V41_LANE_PHASE=off|alternate` (default `off`, V4.1, A/B only) is a
+private coordinator-only diagnostic, not a launch configuration key; pass it
+through `wip-cards --arm-env ARM:CUTEAFD_DIAG_V41_LANE_PHASE=alternate` (the
+launcher forwards every `CUTEAFD_DIAG_*` variable to the coordinator unchanged, so
+it has no config key and no family-table row). `alternate` makes the two decode
+lanes pass one Spark exchange turn, taken after the layer router and released
+when the routed reply lands: one lane's wave covers the other lane's attention,
+router, shared expert, draft proposal and prepare instead of both lanes
+dispatching layer `L` in lockstep. It needs `DECODE_LANES=2`, orders host
+dispatches only (rows, routes, links and reductions stay per lane, so replies and
+greedy tokens are byte-identical), and gates only waves of at least 8 routed
+rows. **The effect is unmeasured and its sign is not established.** The runs/e2
+phase split bounds it between about -11% and +6.5% at C16 (and +9.5% at C8): the
+gain is the per-layer Spark idle window it closes (0.434 ms of 3.38 ms), and the
+loss is (a) the concurrency it gives up (solo units 1.583 ms versus an overlapped
+union of 2.95 ms) plus (b) the risk that the ~306 us per-wave post-send staging
+copy (e1) lands behind the turn instead of overlapping the peer's wave. Read the
+tell in both arms: if per-wave `exchange.wave_ns_total.staging` or the Spark
+inter-unit gap grows, the staging is serialized and the turn must gate between
+staging and post (an exchange-worker split) before the mechanism can pay; flat
+counters with a shorter Spark gap mean the pair gain stands. Never combine it
+with `CUTEAFD_DIAG_V41_LANE_MERGE=on` (the serve refuses both keys together):
+the merged wave targets the same window with fewer weight reads.
+
+`CUTEAFD_DIAG_V41_LANE_MERGE=off|on` (default `off`, V4.1, A/B only) is a private
+coordinator-only diagnostic like the phase key, forwarded through
+`wip-cards --arm-env ARM:CUTEAFD_DIAG_V41_LANE_MERGE=on`; it needs
+`DECODE_LANES=2`, one coordinator RTX, TP2-free decode layers and the BF16
+decode reply format (the serve refuses anything else). On, the two decode lanes
+enter each round at a shared
+gate and meet at each remote layer's dispatch; when both are there within 50 ms
+one protocol-v2 request on the leading lane's link carries the union of both
+lanes' rows (own rows first, one layer value, each row keeping its own request
+id), so each Spark reads each selected expert's weights once for both lanes. The
+leader lands that reply and reduces its own rows with its own shared contribution
+and the follower's rows with the follower's (offset reduction; one slot consume),
+while the follower runs its shared expert during the wave and returns the buffer
+the leader filled; both lanes then run their next layer. It is a yield-point
+interleave, not a serialising turn. Routes, gate weights, expert inputs and the
+per-row reduction order are unchanged, so greedy output is expected to be
+byte-identical and only wave composition and the request id differ (the lead's
+fidelity gate confirms the BF16 partials). Union rows must fit the leading link's
+admitted decode capacity (the `DECODE_ROWS` per-lane width, i.e. the m80 decode
+export at the default 64); a wider union, a missing peer, a two-RTX TP2 shared
+layer or any error falls back to that layer's per-lane waves, and a missed round
+gate or a lane returning disables the merge for the rest of the decode call.
+At the measured ~2.4 rows per request, two lanes carry ~19 rows per wave at C8
+and ~36-38 at C16 (both inside the 64-row cut), but ~67-77 at C32, so with
+`DECODE_ROWS=64` the lever is live at C8/C16 and mostly falls back per layer at
+C32/C64; merging wider needs a decode capacity of ~96-128 (a wider Spark decode
+export plus its planner charge, outside this key). Read `merged` and
+`fallback_capacity` in the coordinator log (`V4.1 decoded merged same-layer
+waves` every 512 merges, `V4.1 lane merge engagement` at teardown) or the
+`engagement` object of `<PROFILE_DIR>/lane-skew-<host>.json` to tell an inert
+lever from a neutral one.
+Measured basis: two 120-route waves select 81.5 distinct experts each and 123.8
+together (-24% expert-weight reads), and a merged 40-row Spark unit computes in
+2.57 ms against 2.95 ms for the overlapped pair (-13% of the Spark-bound critical
+path); the end-to-end effect is unmeasured until the A/B runs. It refuses
+`CUTEAFD_DIAG_V41_LANE_PHASE` (the two target the same idle window) and
+`HOT_EXPERTS` (the hot cache substitutes routes inside the per-lane dispatch a
+merged wave bypasses; combining them would read those experts on the Sparks
+again), so run those levers as separate arms. Its merged staging
+and two per-lane reduce planes are allocated lazily on the first merged layer
+(~2 MiB at `DECODE_ROWS=64`, outside the planner's startup charge).
+
+`CUTEAFD_DIAG_V41_LANE_SKEW=off|on` (default `off`, V4.1) measures how far apart
+the two decode lanes reach layer `L`'s router-ready point: with a
+`CUTEAFD_PROFILE_DIR` it rewrites `<dir>/lane-skew-<host>.json` every 256 samples
+with the same-layer interval (25/50/100/200/400/800/1600/3200 us+ buckets; only
+pairs within 10 ms count), the layer-distance magnitude at each sample and which
+lane is ahead. It queues no device work and only records host instants; it may
+run with or without the merge key.
+
+`CUTEAFD_DIAG_V41_BATCH_ROUTE=keep,pool,min_rows` (default unset = off, V4.1 A/B only)
+turns on batch-aware expert re-routing (OEA-style): a **lossy, opt-in** lever that
+shrinks the union of distinct experts a decode wave loads, which is what a Spark
+reads per layer and what bounds aggregate decode at high concurrency. It is a
+private coordinator-only diagnostic, not a launch configuration key (the
+launcher forwards every `CUTEAFD_DIAG_*` variable to the coordinator unchanged):
+pass it through
+`wip-cards --arm-env cand:CUTEAFD_DIAG_V41_BATCH_ROUTE=4,12,9`, where `cand` is
+the card's candidate arm. The shape is
+`keep,pool,min_rows` with `1 <= keep < 6`, `6 <= pool <= 12` and `min_rows >= 2`;
+pico-dgx-ds4's measured setting is `4,12,9` (its `DSGB10_OEA`). On a decode wave of
+at least `min_rows` rows that holds at least two requests, every row keeps its own
+top `keep` experts; the remaining slots of its top-6 prefer experts of the wave's
+core — the union of every row's top `keep` — among the row's top `pool` by
+(bias-corrected) router score, in the row's rank order, then fall back to its own
+ranks; routing weights are the activated scores renormalised exactly as the router
+does (rank-order sum times the `1.5` routed scaling factor). Single-request waves,
+prefill waves and local (5090) layers never re-route and stay bit-identical, so C1
+is untouched; with the key unset no kernel runs and outputs are byte-identical.
+The re-route runs on the coordinator after the router graph and before the request
+is staged, in place on the wave's route planes, so every consumer (Spark request,
+HotExperts-style route masks, a merged lane wave) sees the final ids/weights. It
+does not enter a captured graph, so graph shapes are unchanged. Because it moves
+experts, greedy text can differ from the unmodified build on multi-request steps
+(pico reports the same qeval and wording that varies); qualify it with the
+fidelity panel, and read the union (`expert_usage`, the Spark's per-unit
+`distinct` experts) and per-wave `exchange.wave_ns_total` between arms.
 
 ## Family support: option values
 
@@ -1729,6 +1870,7 @@ original core is already FP8, not an MC publication.
 | `V41_FP8_HEAD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FP8_SCALES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `L2_PREFETCH` | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
+| `HOT_EXPERTS` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `QWEN_FP8_DECODE` | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `QWEN_FP8_HEAD` | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MIMO_FP8_HEAD` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |

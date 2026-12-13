@@ -360,6 +360,9 @@ def seed_checkpoint_metadata(hf):
     checkpoints.update(copy.deepcopy(aliases))
     for name, config in checkpoints.items():
         config = copy.deepcopy(config)
+        # The checkpoint's own codebook survives the EXL3 stamp below: a hybrid
+        # snapshot declares MUL1, which its seeded index must mirror.
+        declared_codebook = (config.get("quantization_config") or {}).get("codebook")
         if "NVFP4" in name:
             config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
         if "EXL3" in name and config.get("model_type") != "ernie5_5_moe":
@@ -379,7 +382,8 @@ def seed_checkpoint_metadata(hf):
         (root / "refs/main").write_text("fixture")
         if "EXL3" in name or (config.get("quantization_config") or {}).get("quant_method") == "exl3":
             ernie = config.get("model_type") == "ernie5_5_moe"
-            codebook = "mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name or ernie) else "mcg"
+            codebook = "mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl")
+                                  or "MUL1" in name or ernie or declared_codebook == "mul1") else "mcg"
             if ernie:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook,
                                 stem="model.layers.1.block_sparse_moe.experts.0.w1")

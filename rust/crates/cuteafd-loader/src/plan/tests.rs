@@ -3514,7 +3514,7 @@ fn v4_actual_plan_preserves_exact_resident_weight_refusal_with_and_without_layou
         let options = PlanOptions { coordinator_budget_bytes: required,
             layout: full_layout.then(|| layout::LayoutOptions {
                 rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES], context_tokens: 32768, pool_tokens: Some(32768),
-                onboard: Some(OnboardSetting::Layers(0)), host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                onboard: Some(crate::placement::OnboardSetting::Layers(0)), host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
                 host_cache_bytes: Some(0), ..Default::default()
             }), ..sparks(4) };
         let accepted = plan(dir.path(), &options).unwrap();
@@ -3549,7 +3549,7 @@ fn glm5_actual_plan_preserves_exact_resident_weight_refusal_with_and_without_lay
         let options = PlanOptions { coordinator_budget_bytes: required,
             layout: full_layout.then(|| layout::LayoutOptions {
                 rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES], context_tokens: 32768, pool_tokens: Some(32768),
-                onboard: Some(OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
+                onboard: Some(crate::placement::OnboardSetting::Layers(0)), glm5_drafter_disabled: true,
                 host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), host_cache_bytes: Some(0),
                 ..Default::default()
             }), ..sparks(4) };
@@ -5810,15 +5810,119 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
     }
 }
 
+/// A hybrid EXL3 V4.1 checkpoint (the composite layout
+/// `python/tools/hf/compose_v41_exl3_hybrid.py` writes) plans with both Sparks
+/// holding every routed layer as TP2 halves and no RTX-resident expert layer.
 #[test]
-fn v41_exl3_is_unsupported_without_a_loader_crash() {
+fn v41_hybrid_exl3_plans_two_spark_tp2() {
     let dir = tempfile::tempdir().unwrap();
     write_v41_exl3_snapshot(dir.path(), 3);
-    let report = plan(dir.path(), &sparks(4)).unwrap();
-    assert!(!report.executable());
-    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"), "{}", render(&report));
-    assert!(crate::read_official_v41_catalog(dir.path()).unwrap_err().to_string()
-        .contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"));
+    write_v41_workspaces(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let budget = 120_259_084_288u64;
+    let options = PlanOptions { layout: Some(layout::LayoutOptions {
+        host_memory: Some(crate::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30),
+            ..crate::plan::testing::SimulatedHost::raptor() }.host_ram),
+        rtx_bytes: vec![31 << 30],
+        spark_allocation_budget_bytes: Some(budget),
+        workspace_manifest: v41_workspace(dir.path()),
+        onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+        context_tokens: 262_144,
+        ..Default::default() }), ..sparks(2) };
+    let report = input.plan_spark_count(&options, 2, Some(2)).unwrap();
+    assert!(report.executable(), "{}", render(&report));
+    assert_eq!(report.family.as_deref(), Some("deepseek_v41"));
+    assert_eq!(report.experts.as_ref().unwrap().package, "v41:exl3-k23-mul1 (expertd-native)");
+    assert_eq!(report.spark_expert_layers(), (0..40).collect::<Vec<u32>>());
+    assert_eq!(report.onboard_layers, Some(0));
+    // Each rank's routed arena is exactly the EXL3 manifest's per-rank arena sum.
+    let catalog = input.expert_catalog().unwrap();
+    assert_eq!(catalog.exl3().unwrap().decoder_tiers(), &[2, 3]);
+    let memory = report.memory_layout.as_ref().unwrap();
+    for rank in 0..2usize {
+        let expected: u64 = (0..40).map(|layer| catalog.exl3_spark_arena_bytes(layer, 2).unwrap()[rank]).sum();
+        assert!(expected <= budget, "Spark rank {rank}: {expected} bytes");
+        let device = memory.devices.iter().find(|device|
+            device.kind == cuteafd_core::memory_layout::DeviceKind::Spark && device.index == rank as u32)
+            .unwrap_or_else(|| panic!("missing Spark rank {rank}"));
+        let item = device.items.iter().find(|item| item.group == "routed_expert")
+            .unwrap_or_else(|| panic!("Spark rank {rank} has no routed expert item"));
+        assert_eq!(item.bytes, expected, "Spark rank {rank} routed arena");
+    }
+    // The deployment names the exported k23 MUL1 package for both TP2 ranks and
+    // asks for no native V4.1 Spark role.
+    use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
+    let options = DeploymentOptions { rtx_gpus: 1, ..Default::default() };
+    let deployment = DeploymentSpec::from_report(&report, &options).unwrap();
+    assert_eq!(deployment.spark_expert_world, 2);
+    assert_eq!(deployment.artifact_requirements.spark_packages["exl3/exl3-v41-k23-mul1"],
+        vec!["tp2-rank0/m1".to_string(), "tp2-rank1/m1".to_string()]);
+    assert!(deployment.artifact_requirements.spark_tp_role.is_none());
+    assert!(deployment.executable, "{}", render(&report));
+}
+
+/// RTX-resident EXL3 layers price from the same manifest arenas, and their
+/// workspace comes from the installed `exl3-v41-k23-mul1` package.
+#[test]
+fn v41_hybrid_exl3_prices_rtx_layers_from_manifest_arenas() {
+    let dir = tempfile::tempdir().unwrap();
+    write_v41_exl3_snapshot(dir.path(), 3);
+    write_v41_workspaces(dir.path());
+    let input = PlanInput::open(dir.path()).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    // Whole (TP1) and TP2-half residency are the manifest's arena extents.
+    for (layer, rank) in [(0usize, 0usize), (0, 1), (18, 1), (39, 0)] {
+        let cost = crate::placement::families::deepseek_v41::expert_cost(catalog, layer, 1, 0, 0).unwrap();
+        assert_eq!(cost.resident, catalog.exl3_spark_arena_bytes(layer, 1).unwrap()[0]);
+        assert_eq!(cost.staging, 0);
+        let half = crate::placement::families::deepseek_v41::expert_cost(catalog, layer, 2, rank, 0).unwrap();
+        assert_eq!(half.resident, catalog.exl3_spark_arena_bytes(layer, 2).unwrap()[rank]);
+        assert_eq!(half.staging, 0);
+    }
+    // Every layer carries the checkpoint-wide decoder pair, never its own tier:
+    // the k23 package is the exported unit the daemon installs.
+    let manifest = catalog.exl3().unwrap();
+    for (layer, header_tier) in [(0usize, 3usize), (18, 2)] {
+        let name = manifest.naming.projection(false, layer, 0, crate::V41Exl3ProjectionKind::Down).unwrap();
+        assert_eq!(manifest.projections[&name].bits, header_tier, "layer {layer} header tier");
+        let plan = manifest.residency(crate::V41Exl3Layer::Backbone(layer), 2, 0).unwrap();
+        assert_eq!(plan.tiers, vec![2, 3], "layer {layer} decoder tiers");
+    }
+    // Install the RTX package the exporter writes (SM120 SM121 share manifests).
+    let share = dir.path().join("share");
+    for (layout, width) in [("rtx-tp1", 2304u64), ("rtx-tp2", 1152)] {
+        for capacity in crate::placement::inventory::exl3_capacities(4096) {
+            let path = share.join(format!("exl3/exl3-v41-k23-mul1/{layout}/m{capacity}"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&json!({
+                "hidden": 5120, "intermediate": width, "experts": 384, "top_k": 6,
+                "capacity": capacity, "codebook": "mul1", "output_dtype": "fp32",
+                "tile": [64, 128, 64, 128], "trellis_lut": {"bytes": 32}, "buffers": {
+                    "scratch": {"allocation": "scratch", "dtype": "f16", "bytes": capacity * width,
+                        "zero_on_create": false}}
+            })).unwrap()).unwrap();
+        }
+    }
+    let programs = v41_workspace(dir.path()).unwrap();
+    let (experts, workspace) = crate::placement::families::deepseek_v41::expert_inventory(
+        catalog, &programs, 1024, 2, 170, 1, 1024, 64, 1).unwrap();
+    assert_eq!(experts.len(), 40);
+    assert_eq!(experts[18].half[0].resident, catalog.exl3_spark_arena_bytes(18, 2).unwrap()[0]);
+    assert_eq!(experts[18].half[1].resident, catalog.exl3_spark_arena_bytes(18, 2).unwrap()[1]);
+    assert!(experts.iter().all(|cost| cost.tp2 && cost.whole_supported && cost.spark_ok));
+    assert!(workspace > 0, "installed TP2 package prices its lane workspace");
+    // A TP1 local lane prices the engine's BF16 family-facing plane; the TP2
+    // halves keep the shared F32 plane.
+    use crate::placement::rtx_onboard;
+    let local = rtx_onboard::expert_workspace_requests(catalog, Some(&programs), 1024, 1, "v41").unwrap();
+    let local_owners: u64 = local[..local.len() - 1].iter().sum();
+    let (_, local_workspace) = crate::placement::families::deepseek_v41::expert_workspace(
+        catalog, &programs, 1024, 1024, 1, 170).unwrap();
+    assert_eq!(local_workspace, local_owners + 1024 * 5120 * 2);
+    let tp2 = rtx_onboard::expert_workspace_requests(catalog, Some(&programs), 1024, 2, "v41").unwrap();
+    let (_, tp2_workspace) = crate::placement::families::deepseek_v41::expert_workspace(
+        catalog, &programs, 1024, 1024, 2, 170).unwrap();
+    assert_eq!(tp2_workspace, tp2.iter().sum::<u64>());
 }
 
 #[test]
@@ -5831,7 +5935,7 @@ fn v4_flash_exl3_is_unsupported_without_a_loader_crash() {
     std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let report = plan(dir.path(), &sparks(4)).unwrap();
     assert!(!report.executable());
-    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"), "{}", render(&report));
+    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4 Flash (V4.1 Flash only)"), "{}", render(&report));
 }
 
 #[test]
@@ -6183,7 +6287,7 @@ fn mimo_local_media_weights_share_the_native_cap_without_charging_scratch() {
     let options = PlanOptions { vision: MediaMode::Rtx(Some(0)),
         layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
             pool_tokens: Some(32768), context_tokens: 32768, concurrency: 4,
-            onboard: Some(OnboardSetting::Layers(0)), ..Default::default() }), ..sparks(4) };
+            onboard: Some(crate::placement::OnboardSetting::Layers(0)), ..Default::default() }), ..sparks(4) };
     let roomy = plan(dir.path(), &options).unwrap();
     assert!(roomy.executable(), "{}", render(&roomy));
     let encoder = roomy.encoder.as_ref().unwrap();
@@ -7561,4 +7665,36 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     let zero_reserve_layout = run("zero_reserve", Some("0"));
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "V4.1 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
+}
+
+/// The real hybrid EXL3 checkpoint (`CUTEAFD_HYBRID_SNAPSHOT`, composed by
+/// python/tools/hf/compose_v41_exl3_hybrid.py): a coordinator plan whose two
+/// Sparks hold the routed experts as TP2 halves.
+#[test]
+#[ignore = "needs CUTEAFD_HYBRID_SNAPSHOT"]
+fn hybrid_exl3_snapshot_plans_two_spark_tp2() {
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_HYBRID_SNAPSHOT").unwrap());
+    // Both worker roles open the composite index with every routed projection.
+    for rank in 0..2 {
+        let spark = crate::read_official_v41_spark_catalog(&snapshot, rank, 2).unwrap();
+        assert_eq!(spark.exl3().expect("Spark catalog carries the EXL3 manifest").projections.len(),
+            40 * 384 * 3, "Spark rank {rank}");
+    }
+    let workspaces = tempfile::tempdir().unwrap();
+    write_v41_workspaces(workspaces.path());
+    let programs = workspaces.path().join("share/PROGRAMS.json");
+    let input = testing::BudgetedPlanInput::open(&snapshot).unwrap();
+    let mut options = sparks(2);
+    options.layout = Some(layout::LayoutOptions {
+        host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+        rtx_bytes: vec![31 << 30],
+        spark_allocation_budget_bytes: Some(120_259_084_288),
+        workspace_manifest: Some(programs),
+        onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+        context_tokens: 262_144,
+        ..Default::default()
+    });
+    let report = input.plan_spark_count(&options, 2, Some(2)).unwrap();
+    eprintln!("{}", render(&report));
+    assert!(report.executable(), "{}", render(&report));
 }

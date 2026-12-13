@@ -1359,18 +1359,20 @@ fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>
     }
     if let Some(bits) = exl3_bits {
         let native = config["quantization_config"].clone();
-        config["quantization_config"] = json!({"quant_method":"exl3","bits":bits,
-            "codebook":"mcg","mtp_experts":"source","mtp_experts_start_layer":40,
-            "weight_block_size":[32,32],"non_routed_quantization":{
-                "quant_method":"deepseek_v4_fp8","fmt":"e4m3",
-                "activation_scheme":native["activation_scheme"],"scale_fmt":native["scale_fmt"],
-                "weight_block_size":native["weight_block_size"],"expert_dtype":"fp4"}});
+        // The hybrid composite's compact block: Mia's routed-expert tiers over
+        // the official native contract they replace (v41_config checks equality).
+        config["quantization_config"] = json!({"quant_method":"exl3","bits":bits as f64,
+            "codebook":"mul1","out_scales":"always","head_bits":6,
+            "original_quantization_config":native});
     }
     let templates: Vec<Value> = serde_json::from_str(include_str!(
         "../families/deepseek_v41/official-v41-tensors.json")).unwrap();
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
     let mut shards: Vec<Vec<Tensor>> = vec![vec![]; 48];
+    // A hybrid composite keeps the routed EXL3 experts in their own shards, as
+    // the Mia publication does; the dense shards carry every other tensor.
+    let mut mia_shards: Vec<Vec<Tensor>> = vec![vec![]; 3];
     let mut weight_map = serde_json::Map::new();
     let mut index = 0;
     for template in templates {
@@ -1387,21 +1389,34 @@ fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>
         let shape = template["shape"].as_array().unwrap().iter()
             .map(|n| n.as_u64().unwrap() as usize).collect::<Vec<_>>();
         for name in names {
-            let tensors = if let Some(bits) = exl3_bits.filter(|_| name.starts_with("layers.") && name.contains(".ffn.experts.")) {
+            let expert_layer = exl3_bits.filter(|_| name.starts_with("layers.") && name.contains(".ffn.experts."))
+                .map(|_| name.strip_prefix("layers.").unwrap().split('.').next().unwrap()
+                    .parse::<usize>().unwrap());
+            let (tensors, hybrid) = if let Some(layer) = expert_layer {
                 if name.ends_with(".scale") { continue; }
                 let prefix = name.strip_suffix(".weight").expect("official expert weight");
                 let (n,k) = if prefix.ends_with(".w2") { (5120,2304) } else { (2304,5120) };
-                exl3(prefix,n,k,bits)
+                // Mia's tiers: K2 on layers 18-22, the publication width elsewhere.
+                let tier = if (18..=22).contains(&layer) { 2 } else { exl3_bits.unwrap() };
+                (exl3_mul1(prefix,n,k,tier), true)
             } else if nvfp4 && name.starts_with("layers.") && name.contains(".ffn.experts.") {
                 if name.ends_with(".scale") { continue; }
                 let prefix = name.strip_suffix(".weight").expect("official expert weight");
                 let (n,k) = if prefix.ends_with(".w2") { (5120,2304) } else { (2304,5120) };
-                self::nvfp4(prefix,n,k)
-            } else { vec![(name,dtype,shape.clone())] };
+                (self::nvfp4(prefix,n,k), false)
+            } else { (vec![(name,dtype,shape.clone())], false) };
             for tensor in tensors {
-                let shard = index % 48;
-                weight_map.insert(tensor.0.clone(), json!(format!("model-{:05}-of-00048.safetensors", shard + 1)));
-                shards[shard].push(tensor);
+                if hybrid {
+                    let shard = tensor.0.strip_prefix("layers.").unwrap().split('.').next().unwrap()
+                        .parse::<usize>().unwrap() % mia_shards.len();
+                    weight_map.insert(tensor.0.clone(),
+                        json!(format!("mia-{:05}-of-00039.safetensors", shard + 1)));
+                    mia_shards[shard].push(tensor);
+                } else {
+                    let shard = index % 48;
+                    weight_map.insert(tensor.0.clone(), json!(format!("model-{:05}-of-00048.safetensors", shard + 1)));
+                    shards[shard].push(tensor);
+                }
                 index += 1;
             }
         }
@@ -1409,6 +1424,11 @@ fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>
     assert_eq!(index, 96085 + if nvfp4 || exl3_bits.is_some() { 40*384*3*2 } else { 0 });
     for (shard, tensors) in shards.iter().enumerate() {
         write_safetensors(&dir.join(format!("model-{:05}-of-00048.safetensors", shard + 1)), tensors);
+    }
+    if exl3_bits.is_some() {
+        for (shard, tensors) in mia_shards.iter().enumerate() {
+            write_safetensors(&dir.join(format!("mia-{:05}-of-00039.safetensors", shard + 1)), tensors);
+        }
     }
     fs::write(dir.join("model.safetensors.index.json"),
         serde_json::to_vec(&json!({"weight_map":weight_map})).unwrap()).unwrap();

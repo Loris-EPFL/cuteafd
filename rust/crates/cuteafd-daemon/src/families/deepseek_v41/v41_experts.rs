@@ -4,6 +4,7 @@
 //! keep the family's paths for one step.
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 pub(crate) mod coordinator;
+pub(crate) mod hot;
 pub(crate) mod local;
 pub(crate) mod tp2;
 pub(crate) mod tp2_ffn;

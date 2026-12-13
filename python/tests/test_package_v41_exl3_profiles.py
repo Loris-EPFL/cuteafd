@@ -94,6 +94,43 @@ class PackageProfileTests(unittest.TestCase):
         profiles = package.profiles_for_role('coordinator', 'muse')
         self.assertIn(('rtx-tp2', 2048, 256, 8, 'fp32', ['rtx-tp2']), profiles)
 
+    def test_v41_hybrid_tp2_package_matches_the_spark_contract(self):
+        """The Mia 2.9 bpw hybrid ships one world: TP2, width 1152, K2/K3 MUL1.
+
+        The deployment planner names exl3/exl3-v41-k23-mul1 with
+        tp2-rank{0,1}/m<capacity> layouts, so the exporter must produce exactly
+        that shape from the registry entry (worlds [2], intermediate 2304)."""
+        tp2 = ('tp2-width1152', 1152, 384, 6, 'bf16', ['tp2-rank0', 'tp2-rank1'])
+        self.assertIn(tp2, package.profiles_for_role('spark', 'v41'))
+        # The registry names world 2 only, so no other world's profiles ship.
+        self.assertEqual(package.build_profiles('spark', 'v41'), [tp2])
+        self.assertEqual(package.package_name('v41', [2, 3], 'mul1'), 'exl3-v41-k23-mul1')
+        self.assertEqual(package.swiglu_limit('v41'), 10.0)
+        self.assertEqual(package.activation('v41'), 'silu')
+        capacities = (1, 16, 80, 256, 1024, 2048, 2752, 4096)
+        with tempfile.TemporaryDirectory() as temporary:
+            _, manifest, calls, _ = self.build_fixture(
+                Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
+                capacities=capacities, require=('tp2-rank0', 'tp2-rank1'),
+                profiles=('tp2-width1152',))
+            self.assertEqual(len(calls), len(capacities))
+            self.assertEqual((manifest['geometry'], manifest['codebook'], manifest['role']),
+                             ('v41', 'mul1', 'spark'))
+            self.assertEqual(manifest['requested_layouts'], ['tp2-rank0', 'tp2-rank1'])
+            self.assertEqual(sorted({variant['directory'] for variant in manifest['variants']}),
+                             sorted(f'tp2-rank{rank}/m{capacity}' for rank in range(2)
+                                    for capacity in capacities))
+            for variant in manifest['variants']:
+                self.assertEqual((variant['intermediate'], variant['experts'], variant['top_k'],
+                                  variant['output_dtype'], variant['bits']),
+                                 (1152, 384, 6, 'bf16', [2, 3]), variant['directory'])
+                self.assertEqual(variant['codebook'], 'mul1')
+                prefill = variant['capacity'] > 80
+                self.assertEqual(variant.get('warp_specialized', False), prefill)
+                self.assertEqual(variant.get('ws_dynamic_tiles', False), prefill)
+                if prefill:
+                    self.assertEqual(variant['tile'], [64, 192, 64, 256])
+
     def test_muse_spark_policy_only_changes_qualified_exact_cells(self):
         qualified = {(1024, 1024): (64, (64, 256, 64, 256)),
             (896, 256): (64, (64, 128, 64, 256)),
@@ -147,12 +184,15 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg', loopback=False):
+                      codebook='mcg', loopback=False, decode_schedule=None,
+                      decode_occupancy=None, ws_input_stages=None, route_blocks=None):
         args = argparse.Namespace(
             output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
+            decode_schedule=decode_schedule, decode_occupancy=decode_occupancy,
+            ws_input_stages=ws_input_stages, route_blocks=route_blocks,
             cxx='unused-cxx', cuda_include=root, cuda_libdir=root,
             cuda_driver=root / 'libcuda.so', runtime=root / 'libcute_dsl_runtime.so')
         args.runtime.write_bytes(b'runtime fixture')
@@ -776,6 +816,112 @@ class PackageProfileTests(unittest.TestCase):
                                 for capacity in capacities}
             self.assertEqual({v['directory'] for v in manifest['variants'] if 'schedule' not in v},
                              expected_layouts)
+
+    def test_decode_recipe_knobs_are_decode_only_and_unset_by_default(self):
+        """The operator A/B knobs never move a prefill export, and unset means control."""
+        self.assertIsNone(package.decode_schedule_override(None))
+        self.assertIsNone(package.decode_schedule_override('   '))
+        self.assertEqual(package.decode_schedule_override('evict-first'), package.PURE_EVICT_FIRST)
+        self.assertEqual(package.decode_schedule_override('gb10'), 'gb10')
+        self.assertEqual(package.decode_schedule_override('l2=2,pf1=4,pf2=4,pdl=2'),
+                         'l2=2,pf1=4,pf2=4,pdl=2')
+        self.assertEqual(package.decode_schedule_override('default'), 'default')
+        self.assertEqual(package.decode_occupancy(None, [1, 80]), {})
+        self.assertEqual(package.decode_occupancy('80=2', [1, 80]), {80: 2})
+        self.assertEqual(package.decode_occupancy('all=2', [1, 16, 80, 256]),
+                         {1: 2, 16: 2, 80: 2})
+        self.assertEqual(package.decode_occupancy('1+80=2', [1, 80, 256]), {1: 2, 80: 2})
+        for bad in ('80=3', '80', '256=2', '96=2', '1+1=2', '80=2,', '80=two'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.decode_occupancy(bad, [1, 80, 256])
+        options = {'tile': (64, 128, 64, 128)}
+        # A prefill capacity keeps the control even when both knobs are set.
+        self.assertEqual(package.decode_recipe(256, options, schedule='gb10', blocks=2),
+                         options)
+        self.assertEqual(package.decode_recipe(80, options, schedule='evict-first',
+                                               blocks=2),
+                         {**options, 'decode_schedule': package.PURE_EVICT_FIRST,
+                          'blocks_per_sm': 2})
+        # `default` is how a family that packages a hint is put back on the control.
+        hinted = {**options, 'decode_schedule': package.PURE_EVICT_FIRST}
+        self.assertEqual(package.decode_recipe(80, hinted, schedule='default'), options)
+
+    def test_decode_recipe_flags_change_only_the_default_decode_exports(self):
+        """The operator recipe reaches the default decode exports and nothing else."""
+        with tempfile.TemporaryDirectory() as temporary:
+            output, manifest, calls, capacities = self.build_fixture(
+                Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
+                capacities=(1, 80, 256), profiles=('tp2-width1152',),
+                decode_schedule='evict-first', decode_occupancy='1+80=2')
+            for call in calls:
+                if call.args[3] in (1, 80):
+                    self.assertEqual(call.kwargs['decode_schedule'], package.PURE_EVICT_FIRST)
+                    self.assertEqual(call.kwargs['blocks_per_sm'], 2)
+                else:
+                    self.assertNotIn('decode_schedule', call.kwargs)
+                    self.assertNotIn('blocks_per_sm', call.kwargs)
+            for variant in manifest['variants']:
+                self.assertNotIn('schedule', variant)
+                if variant['capacity'] in (1, 80):
+                    self.assertEqual(variant['decode_schedule'], package.PURE_EVICT_FIRST)
+                    self.assertEqual(variant['blocks_per_sm'], 2)
+                else:
+                    self.assertNotIn('decode_schedule', variant)
+                    self.assertEqual(variant['blocks_per_sm'], 1)
+            self.assertEqual(package.verify(output, 'fixture-revision'), manifest)
+
+    def test_prefill_recipe_flags_change_only_the_warp_specialized_exports(self):
+        """Prefill A/B: the WS input-ring depth and the route block of one unit move
+        only the prefill exports; decode keeps its packaged recipe and residency."""
+        # The CMake rule passes the table it stamped; the environment is the
+        # direct-CLI fallback and resolves through the same parser.
+        self.assertEqual(package.route_block_override(256, package.route_block_table('256=16')), 16)
+        self.assertEqual(package.route_block('v41', 256, 'spark',
+                                             table=package.route_block_table('256=16')), 16)
+        with tempfile.TemporaryDirectory() as temporary:
+            output, manifest, calls, capacities = self.build_fixture(
+                Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
+                capacities=(1, 80, 256, 2752), profiles=('tp2-width1152',),
+                ws_input_stages=4, route_blocks='256=16')
+            prefill = {variant['capacity']: variant for variant in manifest['variants']
+                       if variant['capacity'] > 80}
+            self.assertEqual(prefill[256]['ws_input_stages'], 4)
+            self.assertEqual(prefill[256]['route_block'], 16)
+            self.assertEqual(prefill[2752]['ws_input_stages'], 4)
+            self.assertEqual(prefill[2752]['route_block'], 64)
+            for variant in manifest['variants']:
+                if variant['capacity'] <= 80:
+                    self.assertNotIn('ws_input_stages', variant)
+            for call in calls:
+                if call.args[3] > 80:
+                    self.assertEqual(call.kwargs['ws_input_stages'], 4)
+                else:
+                    self.assertNotIn('ws_input_stages', call.kwargs)
+            self.assertEqual(package.verify(output, 'fixture-revision'), manifest)
+        with tempfile.TemporaryDirectory() as temporary:
+            # The warp-specialized kernel needs a 16+ row block; fail before compiling.
+            with self.assertRaisesRegex(ValueError, 'route block must be 16, 32 or 64'):
+                self.build_fixture(Path(temporary), 'spark', (2, 3), geometry='v41',
+                                   codebook='mul1', capacities=(256,),
+                                   profiles=('tp2-width1152',), route_blocks='256=8')
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+                'os.environ', {'CUTEAFD_EXL3_ROUTE_BLOCKS': '256=8'}):
+            # The documented fallback takes the same gate.
+            with self.assertRaisesRegex(ValueError, 'route block must be 16, 32 or 64'):
+                self.build_fixture(Path(temporary), 'spark', (2, 3), geometry='v41',
+                                   codebook='mul1', capacities=(256,),
+                                   profiles=('tp2-width1152',))
+
+    def test_decode_recipe_flags_fail_closed_outside_the_spark_role(self):
+        """The coordinator tree compiles for 188 SMs and may run on a smaller card,
+        so the GB10-measured recipe must not be accepted there."""
+        for kwargs in ({'decode_schedule': 'evict-first'},
+                       {'decode_occupancy': '1+80=2'},
+                       {'ws_input_stages': 4}):
+            with self.subTest(**kwargs), tempfile.TemporaryDirectory() as temporary:
+                with self.assertRaisesRegex(ValueError, 'Spark-only'):
+                    self.build_fixture(Path(temporary), 'coordinator', (2, 3), geometry='v41',
+                                       codebook='mul1', capacities=(1, 80), **kwargs)
 
     def test_verify_rejects_a_relabelled_decode_schedule(self):
         with tempfile.TemporaryDirectory() as temporary:

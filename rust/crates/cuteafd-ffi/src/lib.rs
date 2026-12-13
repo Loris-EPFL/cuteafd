@@ -27,6 +27,7 @@ pub use families::deepseek_v41::v41_grouped_output::{V41GroupedOutput, V41_GROUP
 pub use families::deepseek_v41::v41_attention_ops::V41AttentionOps;
 pub use families::deepseek_v41::v41_dspark_cache::{V41DsparkCache, V41KvWrite};
 pub use shared::v41_router::V41Router;
+pub use shared::v41_batch_route::V41BatchRoute;
 pub use families::deepseek_v41::v41_hc::V41Hc;
 pub use families::deepseek_v41::v41_dspark::{V41DraftStep, V41DsparkConfidence, V41VocabularyProjection};
 pub use families::deepseek_v41::v41_fp8::{V41Fp8Info, V41Fp8Kernel, V41SharedSwiGlu};
@@ -35,7 +36,7 @@ pub use shared::v41_exl3::{exl3_shard_widths, V41Exl3Info, V41Exl3Kernel, V41Exl
 pub use shared::v41_exl3_wire::V41Exl3Wire;
 pub use shared::v41_experts::{
     V41ExpertReduction, V41ExpertInfo, V41ExpertInputQuantizer, V41ExpertKernel, V41ExpertLaunchArgs, V41ExpertPacker, V41ExpertPointer, V41ExpertOutputKind,
-    V41CompactReducer, V41LocalExpertReducer, V41Tp2ExpertReducer, V41RouteReducer, V41_EXPERT_POINTER_COUNT,
+    V41CompactReducer, V41LocalExpertReducer, V41Tp2ExpertReducer, V41RouteReducer, V41HotRouteMask, V41_EXPERT_POINTER_COUNT,
     v41_pack_intermediate_supported, v41_rank_count_supported, V41ScaleCodeJob,
 };
 pub use shared::rtx_combine::{RtxPartialDtype, RtxTp2Combine};

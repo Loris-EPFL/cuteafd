@@ -3,7 +3,7 @@
 use crate::{
     EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM,
     ExpertProtocolV2RequestView, ExpertProtocolV2ResponseHeader, ExpertProtocolV2ResponseRef,
-    ExpertProtocolV2ResponseView, ExpertProtocolV2Status, ExpertV2Dtype,
+    ExpertProtocolV2ResponseView, ExpertProtocolV2Status, ExpertV2Dtype, ExpertV2SourceKind,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -133,16 +133,32 @@ fn validate_canonical_body(
         let mut ids = [u32::MAX; 16];
         for slot in 0..topk {
             let route = route_at(row_index as usize * topk + slot)?;
+            // A masked hot-expert route keeps the canonical (rows, top-k)
+            // shape: id u32::MAX with an exact zero gate weight. The b12x
+            // route pack and core treat a negative id as an invalid route, so
+            // masked slots contribute exactly zero and read no weights.
+            // Only the coordinator's decode/verify/benchmark split emits these;
+            // prefill rows must still carry complete distinct routes, and the
+            // native (non-EXL3) Spark kernels are not audited for this id.
+            let masked = route.expert_id == u32::MAX
+                && row.source_kind != ExpertV2SourceKind::Prefill;
             ensure!(
-                route.row_index == row_index && route.expert_id < geometry.experts,
+                route.row_index == row_index
+                    && (masked || route.expert_id < geometry.experts),
                 "invalid native expert route"
             );
             ensure!(
-                route.gate_weight.is_finite() && route.gate_weight >= 0.0,
+                if masked {
+                    route.gate_weight == 0.0
+                } else {
+                    route.gate_weight.is_finite() && route.gate_weight >= 0.0
+                },
                 "invalid native FP32 routing weight"
             );
+            // Distinct experts per row is a property of unmasked routes only;
+            // any number of hot routes may be masked (including all of them).
             ensure!(
-                !ids[..slot].contains(&route.expert_id),
+                masked || !ids[..slot].contains(&route.expert_id),
                 "duplicate native expert route in one row"
             );
             ids[slot] = route.expert_id;
@@ -564,6 +580,58 @@ mod tests {
         let muse = cuteafd_core::ExpertGeometry::MUSE_SPARK;
         assert_eq!(native_frame_budget(muse, 2752)?, 2752 * 8 * 8192 + 128);
         assert_eq!(native_frame_budget(muse, 64)?, 64 << 20);
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_routes_accept_masked_hot_slots_with_zero_weight() -> Result<()> {
+        let geometry = cuteafd_core::expert_geometry();
+        let topk = geometry.topk as usize;
+        let header = crate::ExpertProtocolV2RequestHeader {
+            request_id: 1, placement_version: 1, layer_id: 0, row_count: 1,
+            hidden_dim: geometry.hidden, hidden_dtype: ExpertV2Dtype::Bf16,
+            hidden_row_stride_bytes: geometry.hidden * 2, route_count: topk as u32,
+            row_descriptor_bytes: 0, route_bytes: 0, hidden_payload_bytes: 0,
+            flags: EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
+        };
+        let row = |kind: ExpertV2SourceKind| move |index: usize| Ok(crate::ExpertProtocolV2RowDescriptor {
+            row_id: index as u64, source_kind: kind,
+            source_request_id: 1, token_position: 0, route_offset: (index * topk) as u32,
+            route_count: topk as u32,
+        });
+        let routes = |ids: Vec<u32>, weights: Vec<f32>| {
+            let ids = std::cell::RefCell::new(ids);
+            let weights = std::cell::RefCell::new(weights);
+            move |index: usize| Ok(crate::ExpertProtocolV2RouteEntry {
+                row_index: (index / topk) as u32, expert_id: ids.borrow()[index],
+                gate_weight: weights.borrow()[index],
+            })
+        };
+        // All routes masked: duplicates are allowed and each weight is zero.
+        let all = vec![u32::MAX; topk];
+        let zero = vec![0.0f32; topk];
+        validate_canonical_body(&header, 1, row(ExpertV2SourceKind::Decode), routes(all.clone(), zero.clone()))?;
+        // Mixed: one real expert and masked duplicates.
+        let mut mixed = all.clone();
+        mixed[0] = geometry.experts - 1;
+        let mut weights = zero.clone();
+        weights[0] = 0.5;
+        validate_canonical_body(&header, 1, row(ExpertV2SourceKind::MtpVerify), routes(mixed, weights.clone()))?;
+        // A masked route whose weight is not exactly zero is refused.
+        let mut bad = zero.clone();
+        bad[2] = 1e-6;
+        assert!(validate_canonical_body(&header, 1, row(ExpertV2SourceKind::Decode), routes(all.clone(), bad)).is_err());
+        // Duplicate unmasked routes and out-of-range unmasked ids stay refused.
+        let mut duplicate = all.clone();
+        duplicate[0] = 3;
+        duplicate[1] = 3;
+        assert!(validate_canonical_body(&header, 1, row(ExpertV2SourceKind::Decode), routes(duplicate, weights.clone())).is_err());
+        let mut out_of_range = all.clone();
+        out_of_range[0] = geometry.experts;
+        assert!(validate_canonical_body(&header, 1, row(ExpertV2SourceKind::Decode), routes(out_of_range, weights)).is_err());
+        // Prefill never carries masked routes: the same all-masked row is refused.
+        assert!(validate_canonical_body(&header, 1, row(ExpertV2SourceKind::Prefill),
+            routes(all, zero)).is_err());
         Ok(())
     }
 

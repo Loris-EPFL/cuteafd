@@ -397,6 +397,9 @@ struct World {
     polls: AtomicUsize,
     /// This world's own exchange counters (never the process ones).
     stats: exchange_stats::ExchangeStats,
+    /// Landed waves whose frames are held until their reduce is consumed:
+    /// (slot, release, landed).
+    retained: Mutex<Vec<(usize, u32, Instant)>>,
     /// The unit pace every landed wave's replies carry, per rank.
     pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD],
 }
@@ -406,7 +409,8 @@ impl World {
         Arc::new(Self { words: (0..Counter::words(slots)).map(|_| AtomicU32::new(0)).collect(), slots,
             posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None,
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
-            stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD] })
+            stats: exchange_stats::ExchangeStats::new(), retained: Mutex::new(Vec::new()),
+            pace: [None; cuteafd_core::MAX_SPARK_WORLD] })
     }
     fn load(&self, counter: Counter) -> u32 { self.words[counter.index(self.slots)].load(Ordering::Acquire) }
     fn store(&self, counter: Counter, value: u32) { self.words[counter.index(self.slots)].store(value, Ordering::Release) }
@@ -418,7 +422,7 @@ struct FakeWave { sequence: u32, slot: usize, polls: usize }
 impl Backend for Fake {
     type Wave = FakeWave;
     fn counter(&self, counter: Counter) -> u32 { self.world.load(counter) }
-    fn post(&mut self, job: Job) -> Result<FakeWave> {
+    fn post(&mut self, job: Job) -> Result<(FakeWave, PostPhases)> {
         if self.world.fail_post == Some(job.sequence) { anyhow::bail!("injected post failure"); }
         let mut occupied = self.world.occupied.lock().unwrap();
         assert!(occupied[job.slot].is_none(), "slot {} reposted before its wave landed", job.slot);
@@ -431,16 +435,32 @@ impl Backend for Fake {
         if let Some(&(previous, _)) = posted.last() { assert_eq!(job.sequence, previous.wrapping_add(1), "posts out of order"); }
         posted.push((job.sequence, job.slot));
         occupied[job.slot] = Some(job.sequence);
-        Ok(FakeWave { sequence: job.sequence, slot: job.slot, polls: 0 })
+        Ok((FakeWave { sequence: job.sequence, slot: job.slot, polls: 0 }, PostPhases::default()))
     }
-    fn poll(&mut self, wave: &mut FakeWave, _info: &WaveInfo) -> Result<bool> {
+    fn poll(&mut self, wave: &mut FakeWave, info: &WaveInfo, first_reply: &mut Option<Instant>) -> Result<bool> {
         let slot = wave.slot;
         self.world.polls.fetch_add(1, Ordering::Relaxed);
         wave.polls += 1;
+        if wave.polls == 1 { first_reply.get_or_insert_with(Instant::now); }
         if self.world.fail_poll == Some(wave.sequence) && wave.polls == 2 { anyhow::bail!("injected receive failure"); }
         if wave.polls < 3 { return Ok(false); }
         self.world.occupied.lock().unwrap()[slot] = None;
+        self.world.retained.lock().unwrap().push((info.slot, info.release, Instant::now()));
         Ok(true)
+    }
+    fn release_consumed(&mut self) -> bool {
+        let mut retained = self.world.retained.lock().unwrap();
+        let before = retained.len();
+        let (mut ns, mut released) = (0u64, 0u64);
+        retained.retain(|&(slot, release, landed)| {
+            if !reached(self.world.load(Counter::Consumed(slot)), release) { return true; }
+            ns = ns.saturating_add(u64::try_from(landed.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            released += 1;
+            false
+        });
+        drop(retained);
+        if released != 0 { self.world.stats.record_reduce(ns, released); }
+        before != self.world.retained.lock().unwrap().len()
     }
     fn unit_pace(&self, _wave: &FakeWave) -> [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD] { self.world.pace }
     fn stats(&self) -> &exchange_stats::ExchangeStats { &self.world.stats }
@@ -464,8 +484,8 @@ fn worker_census_reports_actual_mock_views_without_post_poll_or_retry() -> Resul
                 unclassified: Vec::new(), pinned_frame_audits: Vec::new() }
         }
         fn counter(&self, _: Counter) -> u32 { 0 }
-        fn post(&mut self, _: Job) -> Result<()> { panic!("census must not post") }
-        fn poll(&mut self, _: &mut (), _: &WaveInfo) -> Result<bool> { panic!("census must not poll") }
+        fn post(&mut self, _: Job) -> Result<((), PostPhases)> { panic!("census must not post") }
+        fn poll(&mut self, _: &mut (), _: &WaveInfo, _: &mut Option<Instant>) -> Result<bool> { panic!("census must not poll") }
         fn publish(&mut self, _: u32) { panic!("census must not publish") }
     }
     let observed = Arc::new(AtomicUsize::new(0));
@@ -520,7 +540,7 @@ fn worker_census_marks_busy_and_missing_backend_unclassified() -> Result<()> {
 
 fn job(sequence: u32, slot: usize, consumed: u32) -> Job {
     Job { sequence, slot, rows: 1, payload_bytes: 64, consumed: vec![(slot, consumed)], slice: (slot * 64, 64),
-        release: consumed + 1, sent: Instant::now(),
+        release: consumed + 1, sent: Instant::now(), reuse_seen: None, staged_seen: None,
         source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false,
             build: Box::new(|_, _| anyhow::bail!("the fake posts without building")) } }
 }
@@ -1398,7 +1418,7 @@ fn built_job(sequence: u32, slot: usize, rows: usize, uses: &[u32], fences: Vec<
     // The fake ring sizes each reply by the request's rows.
     request.header.row_count = rows as u32;
     Job { sequence, slot, rows, payload_bytes: rows * 16, source: Source::Built(request), consumed: fences, slice: (0, rows * 16),
-        release: uses[slot] + 1, sent: Instant::now() }
+        release: uses[slot] + 1, sent: Instant::now(), reuse_seen: None, staged_seen: None }
 }
 
 #[test]
@@ -1421,8 +1441,8 @@ fn exchange_timing_posts_and_arrivals_are_opt_in() -> Result<()> {
         backend.timing = timing;
         let job = built_job(42, 0, 1, &[0], Vec::new());
         let info = WaveInfo { sequence: 42, slot: 0, rows: 1, payload_bytes: 16, slice: job.slice, release: 1 };
-        let mut wave = backend.post(job)?;
-        while !backend.poll(&mut wave, &info)? {}
+        let (mut wave, _) = backend.post(job)?;
+        while !backend.poll(&mut wave, &info, &mut None)? {}
         let output = String::from_utf8(bytes.lock().unwrap().clone())?;
         if timing {
             let posted = output.lines().find(|line| line.contains("spark exchange wave posted")).unwrap();
@@ -1523,8 +1543,8 @@ fn one_receive_fewer_than_the_admitted_slots_runs_the_ring_dry() {
         let job = built_job(sequence, slot, if sequence % 2 == 1 { 1 } else { rows }, &uses, vec![(slot, 0)]);
         let info = WaveInfo { sequence, slot, rows: job.rows, payload_bytes: job.payload_bytes, slice: job.slice, release: 1 };
         match backend.post(job) {
-            Ok(mut wave) => {
-                while backend.poll(&mut wave, &info).unwrap() == false {}
+            Ok((mut wave, _)) => {
+                while backend.poll(&mut wave, &info, &mut None).unwrap() == false {}
                 held.push(sequence);
             }
             Err(error) => {
@@ -1559,17 +1579,17 @@ fn each_pinned_rank_publishes_its_frames_before_the_wave_lands() {
     let (mut backend, _control, _pulls) = ring_backend(ring, 1);
     let job = built_job(1, 0, rows, &[0], vec![(0, 0)]);
     let info = WaveInfo { sequence: 1, slot: 0, rows, payload_bytes: rows * row_bytes, slice: (0, rows * row_bytes), release: 1 };
-    let mut wave = backend.post(job).unwrap();
+    let (mut wave, _) = backend.post(job).unwrap();
     // Pass 1: rank 0 only.
-    assert!(backend.poll(&mut wave, &info).unwrap() == false);
+    assert!(backend.poll(&mut wave, &info, &mut None).unwrap() == false);
     assert!(reached(backend.words.load(Counter::Arrived(0)), 1) && !reached(backend.words.load(Counter::Arrived(1)), 1));
     // SAFETY: the test's descriptor block.
     let published = unsafe { *backend.pulls.at(0, 0) };
     assert_eq!(published.count, 1);
     assert_eq!((published.frame[0].offset, published.frame[0].bytes), (0, (rows * row_bytes) as u64));
     assert_eq!(unsafe { *backend.pulls.at(0, 1) }.count, 0, "rank 1 not published before it arrived");
-    assert!(backend.poll(&mut wave, &info).unwrap() == false);
-    assert!(backend.poll(&mut wave, &info).unwrap(), "the third pass completes the wave");
+    assert!(backend.poll(&mut wave, &info, &mut None).unwrap() == false);
+    assert!(backend.poll(&mut wave, &info, &mut None).unwrap(), "the third pass completes the wave");
     assert_eq!(backend.retained.len(), 1);
     assert_eq!(backend.retained[0].frames.len(), ranks, "the frames stay until the reduce");
     assert!(!backend.release_consumed(), "not consumed yet");
@@ -1878,8 +1898,8 @@ fn wave_payload_is_independent_of_reserved_slot_stride() -> Result<()> {
         job.payload_bytes = payload_bytes;
         job.slice = (123456, 2752 * row_bytes);
         let info = WaveInfo { sequence: 1, slot: 0, rows, payload_bytes, slice: job.slice, release: 1 };
-        let mut wave = backend.post(job)?;
-        assert!(backend.poll(&mut wave, &info)?);
+        let (mut wave, _) = backend.post(job)?;
+        assert!(backend.poll(&mut wave, &info, &mut None)?);
         // SAFETY: ring_backend owns this mapped descriptor for the test's life.
         let descriptor = unsafe { *backend.pulls.at(0, 0) };
         assert_eq!((descriptor.frame[0].offset, descriptor.frame[0].bytes), (0, payload_bytes as u64));
@@ -1943,7 +1963,7 @@ fn native_post_selects_reply_wire_and_preserves_bf16_slot_geometry() -> Result<(
                 job.source = Source::Built(request);
                 job.payload_bytes = rows * row_bytes;
                 job.slice = slice;
-                let mut wave = backend.post(job)?;
+                let (mut wave, _) = backend.post(job)?;
                 let encoded = backend.transport.request_bytes.as_ref().unwrap();
                 let posted = ExpertProtocolV2Request::decode(encoded)?;
                 let (mode, flags) = match actual {
@@ -1960,7 +1980,7 @@ fn native_post_selects_reply_wire_and_preserves_bf16_slot_geometry() -> Result<(
                 } else {
                     assert!(backend.transport.landing_slices.is_empty());
                     let info = WaveInfo { sequence, slot, rows, payload_bytes, slice, release: sequence };
-                    for _ in 0..ranks { backend.poll(&mut wave, &info)?; }
+                    for _ in 0..ranks { backend.poll(&mut wave, &info, &mut None)?; }
                     for rank in 0..ranks {
                         // SAFETY: ring_backend retains the mapped descriptor block until the backend drops.
                         let descriptor = unsafe { *backend.pulls.at(slot, rank) };
@@ -1990,10 +2010,10 @@ fn native_compressed_poll_rejects_wrong_frame_extent() -> Result<()> {
             ring.payload_bytes = Some(actual);
             let (mut backend, _control, _pulls) = ring_backend(ring, 1);
             let job = built_job(1, 0, rows, &[0], vec![(0, 0)]);
-            let mut wave = backend.post(job)?;
+            let (mut wave, _) = backend.post(job)?;
             let info = WaveInfo { sequence: 1, slot: 0, rows, payload_bytes: expected,
                 slice: (0, rows * hidden * 2), release: 1 };
-            let error = backend.poll(&mut wave, &info).unwrap_err();
+            let error = backend.poll(&mut wave, &info, &mut None).unwrap_err();
             assert!(format!("{error:#}").contains("variable reply plane must arrive whole"), "{error:#}");
             assert!(!reached(backend.words.load(Counter::Arrived(0)), 1));
         }
@@ -2017,7 +2037,7 @@ fn compact_wave_keeps_wire_bytes_and_reserved_landing_offsets() -> Result<()> {
         let mut job = built_job(1, 0, rows, &[0], vec![(0, 0)]);
         job.source = Source::Built(request);
         job.slice = (8192, 4096);
-        backend.post(job)?;
+        let _ = backend.post(job)?;
         assert_eq!(backend.transport.request_bytes.as_deref(), Some(before.as_slice()));
         assert_eq!(backend.transport.landing_slices, vec![(8192, rows * 16)]);
     }
@@ -2065,6 +2085,7 @@ fn land_waves(waves: u32, pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WOR
         let mut backend = Fake { world: world.clone() };
         let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
         for sequence in 1..=waves {
+            world.store(Counter::Reusable(0), sequence);
             world.store(Counter::Staged(0), sequence);
             jobs.send(Command::Wave(Job { rows: 16, ..job(sequence, 0, sequence - 1) }))
                 .map_err(|_| anyhow::anyhow!("worker command channel closed"))?;
@@ -2091,8 +2112,89 @@ fn a_landed_wave_moves_the_exchange_counters() -> Result<()> {
     let times = &stats["wave_ns_total"];
     assert!(times["staging"].as_u64().unwrap() + times["post"].as_u64().unwrap() + times["wait"].as_u64().unwrap() > 0,
         "the waves' host times were recorded");
+    // Each total is exactly its components (a few ns of per-component rounding).
+    for (total, parts) in [("staging", &["staging_gate", "staging_copy", "staging_observe"][..]),
+        ("post", &["build", "dispatch"][..]), ("wait", &["wait_first_reply", "wait_landing"][..])] {
+        let whole = times[total].as_u64().unwrap();
+        let split: u64 = parts.iter().map(|part| times[*part].as_u64().unwrap()).sum();
+        assert!(whole.abs_diff(split) <= 3, "{total} {whole} != {parts:?} {split}");
+    }
+    assert_eq!(stats["reduced_waves_total"], 2, "each wave's landing-to-reduce was observed");
+    assert!(times["landing_to_reduce"].is_u64());
     assert!(stats["expert_prefill_units"]["units_total"].as_array().unwrap().iter().all(|units| units == 0),
         "no reply carried a pace");
+    Ok(())
+}
+
+/// The staging split attributes the previous wave's landing gate, the copies
+/// and the worker's own observation separately: the counters are published at
+/// the observed boundaries, so a fix can tell which one to move.
+#[test]
+fn staging_gate_copy_and_observation_split_the_staging_total() -> Result<()> {
+    let world = World::new(1);
+    let (jobs, inbox) = mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut backend = Fake { world: world.clone() };
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        jobs.send(Command::Wave(job(1, 0, 0))).map_err(|_| anyhow::anyhow!("worker command channel closed"))?;
+        // The slot's previous landing lands after the send: that is the gate.
+        std::thread::sleep(Duration::from_millis(2));
+        world.store(Counter::Reusable(0), 1);
+        // The copies then take a distinct stretch before `staged`.
+        std::thread::sleep(Duration::from_millis(4));
+        world.store(Counter::Staged(0), 1);
+        wait(&world, Counter::Landed, 1)?;
+        world.store(Counter::Consumed(0), 1);
+        drop(jobs);
+        worker.join().unwrap().0?;
+        Ok(())
+    })?;
+    let stats = world.stats.snapshot();
+    let times = &stats["wave_ns_total"];
+    let get = |key: &str| times[key].as_u64().unwrap();
+    assert!(get("staging_gate") >= 1_000_000, "gate {} ns", get("staging_gate"));
+    assert!(get("staging_copy") >= 2_000_000, "copy {} ns", get("staging_copy"));
+    assert!(times["staging"].as_u64().unwrap()
+            .abs_diff(get("staging_gate") + get("staging_copy") + get("staging_observe")) <= 3,
+        "the split preserves the staging total (within per-component ns truncation)");
+    assert_eq!(stats["reduced_waves_total"], 1);
+    Ok(())
+}
+
+#[test]
+fn reduction_plane_count_includes_one_optional_extra_plane() -> Result<()> {
+    let extra = 1u16;
+    for ranks in 1..=MAX_INTAKE_RANKS {
+        assert_eq!(reduction_plane_count(ranks, std::ptr::null::<u16>())?, ranks as u32);
+        if ranks < MAX_INTAKE_RANKS {
+            assert_eq!(reduction_plane_count(ranks, &extra)?, ranks as u32 + 1);
+        } else {
+            assert!(reduction_plane_count(ranks, &extra).is_err(), "no room for a ninth plane");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_reply_planes_reject_row_offsets_and_extra_planes() -> Result<()> {
+    require_bf16_planes(0)?;
+    for mode in [1, 2] {
+        let error = require_bf16_planes(mode).unwrap_err();
+        assert!(format!("{error:#}").contains("requires BF16 reply planes"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shifted_plane_advances_by_rows_and_checks_the_slot() -> Result<()> {
+    let base = [0u16; 32];
+    let plane = base.as_ptr();
+    let bytes = base.len() * 2;
+    assert_eq!(shifted_plane(plane, 4, 4, bytes)? as usize - plane as usize, 16);
+    assert_eq!(shifted_plane(plane, 16, 4, bytes)? as usize - plane as usize, bytes,
+        "a full-slot offset stays at the end");
+    assert!(shifted_plane(plane, 17, 4, bytes).is_err(), "past the slot extent");
+    assert!(shifted_plane(plane, usize::MAX, 4, bytes).is_err(), "offset overflow");
     Ok(())
 }
 

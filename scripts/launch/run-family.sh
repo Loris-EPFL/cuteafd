@@ -661,6 +661,17 @@ esac
 v41_l2_prefetch="$(get L2_PREFETCH)"
 [[ -z "$v41_l2_prefetch" || "$v41_l2_prefetch" =~ ^(off|auto|[0-9]+)$ ]] ||
   release_die "L2_PREFETCH must be off, auto or a MiB count"
+# HOT_EXPERTS (pack directory; unset: off): decode-only offline hot-expert
+# cache. Coordinator-only: the Sparks keep the identity expert map, so prefill
+# still reads every expert there. The pack is mounted read-only at the same
+# path so the daemon and `cuteafd plan` see it.
+v41_hot_experts_args=()
+v41_hot_experts="$(get HOT_EXPERTS)"
+if [[ -n "$v41_hot_experts" ]]; then
+  [[ -d "$v41_hot_experts" ]] ||
+    release_die "HOT_EXPERTS must name an existing hot-expert pack directory"
+  v41_hot_experts_args=(-v "$v41_hot_experts:$v41_hot_experts:ro" -e "HOT_EXPERTS=$v41_hot_experts")
+fi
 # ENGRAM_WARM (on|off; default off): after readiness, read both Engram tables once
 # into the page cache on a background thread (serve-native --engram-warm), for hosts
 # with RAM for the tables whose checkpoint store has slow random reads.
@@ -713,8 +724,6 @@ fi
 snapshot_rel="hub/models--${RELEASE_MODEL_ID//\//--}/snapshots/$RELEASE_MODEL_REVISION"
 release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"
 namespace_mount_args=("${RELEASE_HUB_MOUNTS[@]}")
-[[ "$(jq -r '.quantization_config.quant_method == "exl3"' "$hf_home/$snapshot_rel/config.json")" != true ]] ||
-  release_die "unsupported: EXL3 for DeepSeek V4/V4.1 Flash"
 coordinator="$RELEASE_COORDINATOR_CONTAINER_NAME"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 [[ "$TP2_DSPARK_EXPERTS" != on || "$SPECULATOR" == dspark ]] || release_die "TP2_DSPARK_EXPERTS requires dSpark"
@@ -726,6 +735,12 @@ minimum_expert_layers=1
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
+# A routed-EXL3 checkpoint (the hybrid snapshot keeps attention, shared
+# experts and the head native) is priced at the native per-layer constant in
+# the one- or two-RTX fit model: the planner derives the exact EXL3 arena and
+# remains the authority. This value reaches only coordinator-gpus.py.
+model_is_exl3="$(jq -r '.quantization_config.quant_method == "exl3"' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
+[[ "$model_is_exl3" != true ]] || expert_format=exl3
 gpu_selection_mode="$RTX_GPUS"
 # A 32 GB card serves V4.1 alone unless COORDINATOR_GPUS names the pair.
 if [[ "$gpu_selection_mode" == auto && "$COORDINATOR_GPUS" != *,* ]] &&
@@ -860,7 +875,7 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
-count_plan="$(docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+count_plan="$(docker run --rm --network none "${count_mounts[@]}" ${v41_hot_experts_args[@]+"${v41_hot_experts_args[@]}"} "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$(readlink -f "$hf_home/$snapshot_rel")" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
@@ -1046,8 +1061,16 @@ assert hashlib.sha256((root / "lib/libcuteafd_native.so").read_bytes()).hexdiges
   done
 fi
 
+# Recipe registration is not proof that the seal/image contains the package
+# roots the planner required: a routed-EXL3 V4.1 deployment names
+# exl3/exl3-v41-k23-mul1 with its tp<world>-rank<rank>/m<capacity> layouts.
+# Same CPU-only reader as every other family, before any service is changed.
+spark_package_requirements="$(jq -c '.artifact_requirements.spark_packages // {}' <<<"$count_plan")"
+release_preflight_spark_packages "$count_plan" deepseek_v41 "$SPARK_EXPERT_DOCKER_INFERENCE" \
+  "${spark_expert_ranks[@]}"
+
 peers="$(jq -er '.peers | join(",")' <<<"$count_plan")"
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "$RTX_EXPERT_LAYERS" "hot-experts=${v41_hot_experts:-}" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 # Launch features shared with every family, validated before a dry run returns
 # and before any service is stopped.
@@ -1069,6 +1092,8 @@ if ((dry_run)); then
   echo "  Spark peers: $peers"
   echo "  Spark owners: coordinator-authoritative typed admission"
   echo "  Spark TP: $spark_tp"
+  echo "  expert format: $expert_format"
+  [[ "$spark_package_requirements" == '{}' ]] || echo "  Spark packages: $spark_package_requirements"
   [[ -z "$spark_tp_roles_required" ]] ||
     echo "  Spark image must advertise V41 expert role: $spark_tp_roles_required (selected rank advertises: ${spark_advertised_roles:-<unreadable>})"
   echo "  graph node padding: ${GRAPH_NODE_PADDING:-2.5%} (independent of GPU_RESERVE)"
@@ -1123,7 +1148,7 @@ for switch_name in CUTEAFD_STAGE_CHAIN CUTEAFD_WINDOW_BATCH CUTEAFD_V41_FP8_HEAD
   [[ "$switch_name" != CUTEAFD_V41_FP8_HEAD || ${#v41_fp8_head_args[@]} == 0 ]] || continue
   [[ -z "${!switch_name:-}" ]] || rdma_env_args+=(-e "$switch_name=${!switch_name}")
 done
-rdma_env_args+=(${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} ${v41_module_loading_args[@]+"${v41_module_loading_args[@]}"})
+rdma_env_args+=(${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} ${v41_module_loading_args[@]+"${v41_module_loading_args[@]}"} ${v41_hot_experts_args[@]+"${v41_hot_experts_args[@]}"})
 # RDMA_BOND_BALANCE (off, labels or probe): the coordinator's RoCE flow labels on a
 # bonded port; see the generic launch below.
 case "${RDMA_BOND_BALANCE:-off}" in
@@ -3218,25 +3243,8 @@ done
 peers=()
 [[ -z "$deployment_peer_csv" ]] || IFS=, read -r -a peers <<<"$deployment_peer_csv"
 # Recipe registration is not proof that this seal/image contains its TP variants.
-package_requirements="$(jq -c '.artifact_requirements.spark_packages // {}' <<<"$deployment_json")"
-if [[ "$package_requirements" != '{}' ]]; then
-  for rank in "${spark_expert_ranks[@]}"; do
-    host="$(get "SPARK_${rank}_HOST")"
-    identity="$checkpoint_family $host image $spark_image"
-    if [[ -n "$wip_slot" ]]; then
-      # Each Spark resolves its own root: its container's /wip mount (running or
-      # stopped, so a slot sealed before the move still resolves), else WIP_ROOT or
-      # the default under its own cache root; the coordinator's HOME need not be the Spark's.
-      printf -v package_command 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - %q %q "${root:-%s}/slots/%s/spark-expert/workspace/.cuteafd-wip"' \
-        '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$wip_spark_container" \
-        "$package_requirements" "$identity slot $wip_slot" "$wip_remote_root_default" "$wip_slot"
-    else
-      printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$package_requirements" "$identity"
-    fi
-    timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$package_command" < "$repo_root/scripts/launch/preflight-spark-packages.py" ||
-      release_die "$host is missing deployment Spark packages (before startup)"
-  done
-fi
+release_preflight_spark_packages "$deployment_json" "$checkpoint_family" "$spark_image" \
+  "${spark_expert_ranks[@]}"
 # Check the exact owners selected by the CPU planner, including replicas.
 # WIP uses the sealed file; release probes run in the selected image without GPUs.
 media_check="$repo_root/scripts/launch/preflight-native-media.py"

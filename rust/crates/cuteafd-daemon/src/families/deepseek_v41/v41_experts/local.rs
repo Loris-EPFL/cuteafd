@@ -39,6 +39,41 @@ impl<'a> LocalExpertWave<'a> {
             cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
         )?))
     }
+    /// Whole-layer coordinator EXL3 lanes: the compressed package's shared
+    /// workspace plus the lane's BF16-row output plane.
+    pub fn exl3_device_bytes(directory: &std::path::Path, capacity: u32) -> Result<usize> {
+        Execution::exl3_device_bytes(
+            directory,
+            capacity,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
+        )
+    }
+    /// # Safety
+    /// The operator-selected package is trusted native code and the admitted
+    /// modules belong exclusively to this serialized lane.
+    pub unsafe fn new_exl3(
+        library: &'a NativeLibrary,
+        weights: Rc<Vec<super::exl3::Exl3Weights<'a>>>,
+        directory: &std::path::Path,
+        capacity: u32,
+        budget: usize,
+        modules: Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>,
+    ) -> Result<Self> {
+        // SAFETY: the adapter forwards the trusted-package contract unchanged.
+        Ok(Self(unsafe {
+            Execution::new_exl3_with_modules(
+                library,
+                weights,
+                directory,
+                capacity,
+                budget,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+                crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
+                Some(modules),
+            )?
+        }))
+    }
     pub fn contains(&self, layer: usize) -> bool {
         self.0.contains(layer)
     }

@@ -263,7 +263,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
-            || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
+            // V4.1 Flash's hybrid checkpoint ships MUL1 routed experts only.
+            || (matches!(family, "v41" | "hy4f" | "hy4") && format.ends_with("-mul1"))
             // K4 checkpoint uses the two-tier K4/K5 MUL1 AOT package.
             // This is placement-only, not a serving-readiness switch.
             || (family == "ernie55f" && format == "exl3-k45-mul1")
@@ -649,7 +650,13 @@ mod tests {
         for package in ["mimo:fp8", "glm:nvfp4", "glmf:exl3-k34", "qwen4:nvfp4"] {
             assert!(spark_recipe(package, 2048, 6).is_ok());
         }
-        assert!(spark_worlds("v41:exl3-k23", 2304).is_empty());
+        // V4.1 Flash's hybrid checkpoint registers the MUL1 K2/K3 package for TP2.
+        assert!(spark_recipe("v41:exl3-k23-mul1", 2304, 2).is_ok());
+        assert!(matches!(spark_recipe("v41:exl3-k23-mul1", 2304, 1),
+            Err(SparkRecipeRefusal::MissingPackage { .. })));
+        // The codebook suffix is part of the contract: no plain K2/K3 name exists.
+        assert!(spark_recipe("v41:exl3-k23", 2304, 2).is_err());
+        assert_eq!(spark_worlds("v41:exl3-k23-mul1", 2304), [2]);
         assert!(spark_worlds("dsv4f:exl3-k23", 2048).is_empty());
         assert_eq!(spark_worlds("v41:mxfp4", 2304), [2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(spark_worlds("v41:nvfp4", 2304), [2, 3, 4, 6]);

@@ -59,6 +59,8 @@ pub(crate) struct NativeTp4Wave<'a> {
     ready_rows: Option<u32>,
     local: Option<super::local::LocalExpertWave<'a>>,
     tp2: Option<Box<super::tp2_ffn::Wave<'a>>>,
+    /// Decode-only offline hot-expert cache (absent when `HOT_EXPERTS` is off).
+    hot: Option<super::hot::HotExpertCache<'a>>,
 }
 
 impl<'a> NativeTp4Wave<'a> {
@@ -66,6 +68,7 @@ impl<'a> NativeTp4Wave<'a> {
         self.link.as_mut().context("prefill-only slot has no Spark link of its own")
     }
     pub(crate) fn spark_world(&self) -> usize { self.link.as_ref().map_or(0, V41Link::world_size) }
+    pub(crate) fn link_present(&self) -> bool { self.link.is_some() }
 
     pub fn install_local(&mut self, wave: super::local::LocalExpertWave<'a>) -> Result<()> {
         ensure!(self.local.is_none() && self.tp2.is_none(), "local expert lane already installed");
@@ -74,6 +77,26 @@ impl<'a> NativeTp4Wave<'a> {
     }
     pub fn has_local_layer(&self, layer: usize) -> bool {
         self.local.as_ref().is_some_and(|wave| wave.contains(layer)) || self.has_tp2_layer(layer)
+    }
+    /// Installs the decode-only hot cache beside the Spark link. A layer's
+    /// routes then run locally when resident and are masked out of the remote wave.
+    pub fn install_hot(&mut self, cache: super::hot::HotExpertCache<'a>) -> Result<()> {
+        ensure!(self.hot.is_none(), "hot expert cache already installed");
+        ensure!(self.link.is_some(), "hot expert cache requires a Spark link");
+        self.hot = Some(cache);
+        Ok(())
+    }
+    pub(crate) fn has_hot_layer(&self, layer: usize) -> bool {
+        self.hot.as_ref().is_some_and(|cache| cache.contains(layer))
+    }
+    /// Merged-wave path: the link's exchange, the wave's reduce stream and the
+    /// transport device. Prefill-only slots own no link.
+    pub(crate) fn lane_exchange(&mut self)
+        -> Result<(&mut crate::shared::spark_waves::Waves<'a>, *mut std::ffi::c_void, i32)> {
+        let link = self.link.as_mut().context("prefill-only slot has no Spark link")?;
+        let device = link.link.device();
+        let stream = self.stream.raw;
+        Ok((link.link.exchange()?, stream, device))
     }
     pub fn install_tp2(&mut self, wave: super::tp2_ffn::Wave<'a>) -> Result<()> {
         ensure!(self.local.is_none() && self.tp2.is_none(), "local expert lane already installed");
@@ -202,6 +225,7 @@ impl<'a> NativeTp4Wave<'a> {
             ready_rows: None,
             local: None,
             tp2: None,
+            hot: None,
         })
     }
 
@@ -244,10 +268,21 @@ impl<'a> NativeTp4Wave<'a> {
         rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow]) -> Result<NativePendingFfn<'w, 'a>> {
         self.ready_rows = None;
         let link = self.link.as_mut().context("prefill-only slot has no Spark link of its own")?;
-        let ticket = unsafe { send_on(self.library, &self.stream, link, routed, router_stream, placement, rows)? };
+        let hot = self.hot.as_ref();
+        let ticket = unsafe { send_on(self.library, &self.stream, link, hot, routed, router_stream, placement, rows)? };
+        // The local hot wave follows the staging copies on this lane's stream,
+        // so it overlaps the Spark exchange (the worker posts while the GPU runs).
+        let hot_partial = match self.hot.as_mut() {
+            Some(cache) if cache.contains(routed.layer) => {
+                // SAFETY: the router outputs are ordered on this wave's stream by
+                // `send_on`'s chain join; the partial stays in this lane.
+                unsafe { cache.execute(routed.layer, routed, self.stream.raw)? }
+            }
+            _ => None,
+        };
         Ok(NativePendingFfn { ticket: ticket.0, binding: ticket.1, layer: routed.layer, rows: routed.rows,
             library: self.library, stream: &self.stream, link: &mut link.link, output: self.output.buffer,
-            ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut() })
+            ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut(), hot: hot_partial })
     }
     /// A prefill unit's wave on the shared prefill `link` (its return slots
     /// hold the in-flight units): the returned ticket owns nothing borrowed, so
@@ -261,7 +296,7 @@ impl<'a> NativeTp4Wave<'a> {
         router_stream: *mut std::ffi::c_void, placement: u64,
         rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow]) -> Result<NativeUnitFfn> {
         self.ready_rows = None;
-        let (ticket, binding) = unsafe { send_on(self.library, &self.stream, link, routed, router_stream, placement, rows)? };
+        let (ticket, binding) = unsafe { send_on(self.library, &self.stream, link, None, routed, router_stream, placement, rows)? };
         Ok(NativeUnitFfn { ticket, binding, layer: routed.layer, rows: routed.rows,
             owner: self.output.buffer.ptr as usize })
     }
@@ -281,7 +316,7 @@ impl<'a> NativeTp4Wave<'a> {
         values.bytes = unit.rows as usize * 10240;
         let pending = NativePendingFfn { ticket: unit.ticket, binding: unit.binding, layer: unit.layer, rows: unit.rows,
             library: self.library, stream: &self.stream, link: &mut link.link, output: self.output.buffer,
-            ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut() };
+            ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut(), hot: None };
         let destination = Some(destination).filter(|&device| device != self.output.buffer.device_id);
         if destination.is_some() {
             let device = crate::shared::memory::device::Device { library: self.library, id: self.output.buffer.device_id };
@@ -322,6 +357,7 @@ impl<'a> NativeTp4Wave<'a> {
 /// # Safety
 /// As [`NativeTp4Wave::dispatch_ffn`].
 unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link: &mut V41Link<'a>,
+    hot: Option<&super::hot::HotExpertCache<'a>>,
     routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
     router_stream: *mut std::ffi::c_void, placement: u64,
     rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow])
@@ -329,19 +365,32 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
     let capacity = link.link.capacity();
     ensure!(routed.rows > 0 && routed.rows <= capacity, "native dispatched FFN rows exceed capacity");
     let (binding, build) = routed.request_builder(placement, rows)?;
-    let (layout, sources) = routed.wave_sources()?;
+    let (layout, mut sources) = routed.wave_sources()?;
     // Stage on this wave's own stream when the router shares its GPU: the
     // lane's owners (the router among them) then carry nothing past their
     // per-layer host waits, which a host-ordered pass relies on when it
     // rebinds them (`LoadStream::require_complete`). A router on the other
     // GPU (TP2 shared, device-ordered passes) stages from its own stream.
     let stage = if sources[0].device_id == link.link.device() { stream.raw } else { router_stream };
+    let device = link.link.device();
     let exchange = link.link.exchange()?;
     // SAFETY: the sources are the router's live device outputs, complete in
     // chain order: `stage` joins the chain head, which the router's stage
     // finished (caller contract).
     let ticket = unsafe {
         crate::shared::memory::chain::join(library, stage)?;
+        // Decode-only hot split: mask hot routes out of the remote copy (the
+        // local wave reads the original ids/routing). The wave shape is fixed.
+        if let Some(hot) = hot.filter(|hot| hot.contains(routed.layer)) {
+            ensure!(stage == stream.raw && sources[0].device_id == device,
+                "hot decode waves require the router on the wave's own GPU");
+            // `wave_sources` order: ids, gate weights, expert input.
+            if let Some([ids, routing]) = hot.mask_remote(routed.layer, routed.rows,
+                sources[0], sources[1], stage)? {
+                sources[0] = ids;
+                sources[1] = routing;
+            }
+        }
         exchange.send(routed.rows as usize, exchange.compact_payload(routed.rows as usize), layout, sources, stage,
             crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(|row|
                 (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill))), build)?
@@ -365,6 +414,12 @@ pub(crate) struct NativeFfnOutput<'a> {
 impl NativeFfnOutput<'_> {
     pub fn binding(&self) -> crate::families::deepseek_v41::v41_attention_binding::QueryBinding {
         self.binding
+    }
+    /// A completed output assembled by a merge path outside the single-lane
+    /// wave (the fields stay private to this module).
+    pub(crate) fn from_parts(values: CuteafdDeviceBuffer,
+        binding: crate::families::deepseek_v41::v41_attention_binding::QueryBinding) -> Self {
+        Self { values, binding, _owner: std::marker::PhantomData }
     }
 }
 
@@ -393,6 +448,8 @@ pub(crate) struct NativePendingFfn<'w, 'a> {
     output: CuteafdDeviceBuffer,
     ready_rows: &'w mut Option<u32>,
     tp2: Option<&'w mut super::tp2_ffn::Wave<'a>>,
+    /// BF16 hot-route partial already queued on the wave stream (decode only).
+    hot: Option<CuteafdDeviceBuffer>,
 }
 impl<'w> NativePendingFfn<'w, '_> {
     /// # Safety
@@ -444,7 +501,11 @@ impl<'w> NativePendingFfn<'w, '_> {
         unsafe {
             crate::shared::memory::chain::join(self.library, self.stream.raw)?;
             exchange.land(self.ticket, self.stream.raw)?;
-            exchange.reduce(slot, values.ptr.cast(), self.output.ptr.cast(), rows as usize, self.stream.raw)?;
+            // The hot partial rides the same final reduction: ranks + hot, then
+            // shared, then the one BF16 rounding. Null when the cache is off.
+            exchange.reduce_with_extra(slot,
+                self.hot.as_ref().map_or(std::ptr::null(), |partial| partial.ptr.cast()),
+                values.ptr.cast(), self.output.ptr.cast(), rows as usize, self.stream.raw)?;
         }
         // Inside a chain this records the head; unchained (prefill) it yields
         // until the reduce completes instead of synchronizing the thread.

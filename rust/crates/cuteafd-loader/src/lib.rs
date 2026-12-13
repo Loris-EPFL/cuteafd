@@ -19,6 +19,9 @@ pub use families::deepseek_v41::v41_catalog::{
 };
 pub use families::deepseek_v41::v41_exl3_residency::{ExpertOutputNormDescriptor, V41Exl3Layer, V41Exl3Load, V41Exl3Residency, V41Exl3ResidentBuffer};
 pub use families::deepseek_v41::v41_exl3_staging::{V41Exl3TensorGather, V41Exl3TensorSlice};
+pub use families::deepseek_v41::v41_hot_experts;
+pub use families::deepseek_v41::v41_hot_experts::{HotExpertSet, HotLayer, HotProjection,
+    HOT_EXPERTS_KEY, HOT_EXPERTS_SCHEMA};
 pub use families::deepseek_v41::v41_exl3::{V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection,
     V41Exl3ProjectionKind};
 pub use formats::exl3_storage::Exl3Codebook;

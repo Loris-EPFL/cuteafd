@@ -589,6 +589,59 @@ impl V41RouteReducer<'_> {
     }
 }
 
+type HotRouteMaskFn = unsafe extern "C" fn(
+    *const i32,
+    *const f32,
+    *const i32,
+    *mut i32,
+    *mut f32,
+    i32,
+    i32,
+    *mut c_void,
+) -> i32;
+
+/// Decode-only split of hot routed experts out of a Spark wave
+/// (`native/shared/cuda/v41_route_mask.cu`). The remote copy keeps the wave's
+/// `(rows, top-k)` shape; hot ids become -1 with a zero gate weight.
+pub struct V41HotRouteMask<'a> {
+    _library: &'a NativeLibrary,
+    launch: HotRouteMaskFn,
+}
+impl NativeLibrary {
+    pub fn v41_hot_route_mask(&self) -> Result<V41HotRouteMask<'_>> {
+        Ok(V41HotRouteMask {
+            _library: self,
+            launch: unsafe { *self.lib.get::<HotRouteMaskFn>(b"cuteafd_v41_hot_route_mask")? },
+        })
+    }
+}
+impl V41HotRouteMask<'_> {
+    /// # Safety
+    /// `ids`/`routing` are CUDA INT32/FP32 `[routes]` on the current device;
+    /// `hot_map` is INT32 `[experts]` (non-negative for a resident expert);
+    /// `remote_ids`/`remote_routing` are disjoint CUDA outputs of `routes`
+    /// entries. All storage and the stream stay live through completion and
+    /// every captured graph replay, with the router's writes ordered first.
+    pub unsafe fn launch(
+        &self,
+        ids: *const i32,
+        routing: *const f32,
+        hot_map: *const i32,
+        remote_ids: *mut i32,
+        remote_routing: *mut f32,
+        routes: u32,
+        experts: u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let status = unsafe {
+            (self.launch)(ids, routing, hot_map, remote_ids, remote_routing,
+                i32::try_from(routes)?, i32::try_from(experts)?, stream)
+        };
+        ensure!(status == 0, "V4.1 hot route mask failed with CUDA status {status}");
+        Ok(())
+    }
+}
+
 pub struct V41ExpertKernel<'a> {
     // Keep all exported code and its CUDA modules loaded until this handle drops.
     _library: &'a NativeLibrary,

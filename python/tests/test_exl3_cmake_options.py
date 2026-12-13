@@ -158,6 +158,34 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 else:
                     self.assertNotIn('--compact-companions', rules)
 
+    def test_v41_exports_its_single_registered_tp2_world(self):
+        """The hybrid checkpoint's package range names only world 2, so the
+        Spark export must request both TP2 ranks and compile width 1152."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, root / 'build',
+                                ['-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k23-mul1'])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (root / 'build/build.ninja').read_text()
+            self.assertIn('--geometry v41', rules)
+            self.assertIn('--bits 2 3', rules)
+            self.assertIn('--codebook mul1', rules)
+            self.assertIn('--require-layout tp2-rank0,tp2-rank1', rules)
+            self.assertIn('--profile tp2-width1152', rules)
+            self.assertIn('--compact-companions', rules)
+            self.assertIn('exl3-v41-k23-mul1/manifest.json', rules)
+            stamp = (root / 'build/exl3_v41_k23_mul1_config.stamp').read_text()
+            self.assertIn('geometry=v41', stamp)
+            self.assertIn('layouts=tp2-rank0,tp2-rank1', stamp)
+            self.assertIn('tiers=2;3', stamp)
+            self.assertTrue(stamp.endswith('|codebook=mul1\n'))
+        result, rules = self.configure('-DCUTEAFD_CUDA_ARCHITECTURES=120',
+                                       '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k23-mul1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('--require-layout rtx-tp1,rtx-tp2', rules)
+        self.assertNotIn('--profile tp2-', rules)
+
     def test_kimi_only_declares_qualified_roles(self):
         for architecture, layouts in (('120', ['rtx-tp1', 'rtx-tp2']),
                                       ('121', [f'tp{world}-rank{rank}' for world in (6, 7, 8) for rank in range(world)])):
@@ -217,6 +245,62 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             self.assertEqual(narrowed.returncode, 0, narrowed.stdout + narrowed.stderr)
             self.assertNotEqual(stamps(), after)
 
+    def test_recipe_env_rewrites_the_config_stamp(self):
+        """The operator A/B knobs are build inputs: changing one must re-export.
+
+        Each rides an environment variable; the rule stamps it and repeats the
+        value on the export command line, so a warm tree re-exports exactly what
+        it recorded.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            root, build = Path(temporary), Path(temporary) / 'build'
+            (root / 'CMakeLists.txt').write_text(harness())
+
+            def stamps():
+                return {path.name: path.read_text() for path in build.rglob('exl3_dsv4p_k*_config.stamp')}
+
+            first = self.cmake(root, build, [])
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            before = stamps()
+            with patch.dict('os.environ', {'CUTEAFD_EXL3_DECODE_SCHEDULE': 'evict-first'}):
+                scheduled = self.cmake(root, build, [])
+                # The stamp is not the only record: the rule must re-export this
+                # exact value even when ninja runs without the variable.
+                self.assertIn('--decode-schedule evict-first',
+                              (build / 'build.ninja').read_text())
+            self.assertEqual(scheduled.returncode, 0, scheduled.stdout + scheduled.stderr)
+            self.assertNotEqual(stamps(), before, 'a schedule change must invalidate the export')
+            self.assertIn('recipe=evict-first|||',
+                          stamps()['exl3_dsv4p_k23_config.stamp'])
+            scheduled = stamps()
+            with patch.dict('os.environ', {'CUTEAFD_EXL3_DECODE_OCCUPANCY': '1+80=2'}):
+                occupied = self.cmake(root, build, [])
+                self.assertIn('--decode-occupancy 1+80=2',
+                              (build / 'build.ninja').read_text())
+            self.assertEqual(occupied.returncode, 0, occupied.stdout + occupied.stderr)
+            self.assertNotEqual(stamps(), scheduled,
+                                'an occupancy change must invalidate the export')
+            self.assertIn('recipe=|1+80=2||',
+                          stamps()['exl3_dsv4p_k23_config.stamp'])
+            scheduled = stamps()
+            with patch.dict('os.environ', {'CUTEAFD_EXL3_WS_INPUT_STAGES': '4'}):
+                staged = self.cmake(root, build, [])
+                self.assertIn('--ws-input-stages 4',
+                              (build / 'build.ninja').read_text())
+            self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+            self.assertNotEqual(stamps(), scheduled,
+                                'a WS stage change must invalidate the export')
+            self.assertIn('recipe=||4|', stamps()['exl3_dsv4p_k23_config.stamp'])
+            scheduled = stamps()
+            with patch.dict('os.environ', {'CUTEAFD_EXL3_ROUTE_BLOCKS': '256=16'}):
+                blocked = self.cmake(root, build, [])
+                self.assertIn('--route-blocks 256=16',
+                              (build / 'build.ninja').read_text())
+            self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
+            self.assertNotEqual(stamps(), scheduled,
+                                'a route-block change must invalidate the export')
+            self.assertIn('recipe=|||256=16', stamps()['exl3_dsv4p_k23_config.stamp'])
+
     def test_the_tile_examples_documented_in_cmake_configure(self):
         """Every tile example in the cache documentation must be a valid value.
 
@@ -253,7 +337,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
 
     def test_opt_in_mul1_suffixes_package_stamp_build_dir_and_passes_codebook_only_there(self):
         families = (
-            ('dsv4p', '23'), ('glm', '45'), ('glmf', '34'), ('qwen4', '45'),
+            ('dsv4p', '23'), ('v41', '23'), ('glm', '45'), ('glmf', '34'), ('qwen4', '45'),
             ('kimik3', '23'), ('step5', '46'), ('muse', '45'), ('ml4', '45'),
             ('inkling2', '45'),
         )

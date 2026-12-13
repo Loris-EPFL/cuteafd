@@ -14,7 +14,10 @@
 //!   stream writes the wave's sequence (`cuStreamWriteValue32`, fenced behind
 //!   the copies). The worker polls the word; once it reaches the wave, the
 //!   staging is complete. One word per slot: a slot's waves are ordered on
-//!   the GPU (below), so the word never goes backwards.
+//!   the GPU (below), so the word never goes backwards. `reusable[slot]` is
+//!   written between the slot's staging gate (`landed >= staging_reuse`) and
+//!   the copies; it schedules nothing and only splits the staging counters
+//!   into gate, copy and observation.
 //! - `arrived[rank]`: for a rank whose rows arrive in pinned host memory (no
 //!   GPU landing), once its reply is in, the worker writes the reply frames'
 //!   addresses into the slot's mapped pull descriptor for that rank and stores
@@ -130,6 +133,38 @@ pub(crate) struct ReplyReduction<'a> {
     capacity: usize,
     fused: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
     mode: *mut u32,
+    /// An extra BF16 plane (the hot-expert cache's partial) summed after the
+    /// rank planes; null for the per-lane path.
+    extra: *const u16,
+}
+
+/// Number of planes a reduction sums: the link's ranks plus one optional
+/// extra plane. Both the fused reply program and the native reducer take
+/// 1..=8 planes.
+fn reduction_plane_count(ranks: usize, extra: *const u16) -> Result<u32> {
+    let count = ranks + usize::from(!extra.is_null());
+    ensure!(count <= MAX_INTAKE_RANKS,
+        "Spark reduction sums {count} planes but its kernel takes at most {MAX_INTAKE_RANKS}");
+    u32::try_from(count).context("Spark reduction plane count overflow")
+}
+
+/// A row offset or an appended BF16 plane addresses rows at the compact BF16
+/// stride (`self.row_bytes`); a packed reply plane (FP8/NVFP4) has a different
+/// row stride and is decoded by the fused program, so both extensions require
+/// mode word 0. Graph-captured callers must keep the reply BF16 for the graph's
+/// life (the mode word is re-read only by the device at replay).
+fn require_bf16_planes(mode: u32) -> Result<()> {
+    ensure!(mode == 0, "Spark row-offset/extra reduction requires BF16 reply planes (slot mode {mode} is packed)");
+    Ok(())
+}
+
+/// Advances a rank plane by `skip_rows` rows, checking the slot extent and
+/// u16 alignment (a merged wave's follower reduces from a row offset).
+fn shifted_plane(plane: *const u16, skip_rows: usize, row_bytes: usize, plane_bytes: usize) -> Result<*const u16> {
+    let advance = skip_rows.checked_mul(row_bytes).context("Spark reduce row offset overflow")?;
+    ensure!(advance <= plane_bytes, "Spark reduce skips {skip_rows} rows past the slot's {plane_bytes} bytes");
+    ensure!(advance % std::mem::align_of::<u16>() == 0, "Spark reduce row offset is not u16-aligned");
+    Ok((plane as usize + advance) as *const u16)
 }
 
 impl ReplyReduction<'_> {
@@ -140,23 +175,30 @@ impl ReplyReduction<'_> {
     /// The owner and its unchanged slot cut outlive stream completion and all
     /// graph replays. `land` precedes every execution; shared/output are live
     /// BF16 [rows, hidden] views on this device, with no plane/output overlap.
+    /// An `extra` plane (when set) is a live [rows, hidden] BF16 view of the
+    /// same device, stable through every replay, disjoint from output; it is
+    /// only built when the slot's reply planes are BF16.
     pub(crate) unsafe fn launch(&self, library: &NativeLibrary, shared: *const u16,
         output: *mut u16, rows: usize, stream: *mut c_void) -> Result<()> {
         ensure!(rows <= self.capacity, "reply reduction rows exceed slot capacity");
+        let planes = reduction_plane_count(self.ranks as usize, self.extra)?;
         if let Some(program) = &self.fused {
             use cuteafd_ffi::programs::Scalar;
             let mut pointers = [std::ptr::null_mut(); MAX_INTAKE_RANKS + 3];
             for (pointer, plane) in pointers.iter_mut().zip(self.planes) { *pointer = plane.cast_mut().cast(); }
+            if !self.extra.is_null() { pointers[self.ranks as usize] = self.extra.cast_mut().cast(); }
             pointers[MAX_INTAKE_RANKS] = shared.cast_mut().cast();
             pointers[MAX_INTAKE_RANKS + 1] = output.cast();
             pointers[MAX_INTAKE_RANKS + 2] = self.mode.cast();
             // SAFETY: live slot planes/mode and disjoint output, retained through drainage.
             unsafe { program.launch(&pointers, &[Scalar::I32(i32::try_from(rows)?),
-                Scalar::I32(i32::try_from(self.hidden)?), Scalar::I32(i32::try_from(self.ranks)?),
+                Scalar::I32(i32::try_from(self.hidden)?), Scalar::I32(i32::try_from(planes)?),
                 Scalar::I32(i32::from(!shared.is_null())), Scalar::I32(-1)], stream) }
         } else {
+            let mut planes_of = self.planes;
+            if !self.extra.is_null() { planes_of[self.ranks as usize] = self.extra; }
             // SAFETY: this binding only selects the native reducer for BF16 units.
-            unsafe { library.v41_compact_reducer()?.reduce_planes(self.planes, self.ranks, shared,
+            unsafe { library.v41_compact_reducer()?.reduce_planes(planes_of, planes, shared,
                 output, u32::try_from(rows)?, stream) }
         }
     }
@@ -252,7 +294,7 @@ const PULL_PER_RANK_BYTES: usize = 1 << 20;
 
 /// A counter word of the control block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Counter { Landed, Staged(usize), Consumed(usize), Arrived(usize), ReplyFormat(usize) }
+pub(crate) enum Counter { Landed, Staged(usize), Reusable(usize), Consumed(usize), Arrived(usize), ReplyFormat(usize) }
 
 impl Counter {
     fn index(self, slots: usize) -> usize {
@@ -262,9 +304,12 @@ impl Counter {
             Self::Consumed(slot) => { assert!(slot < slots, "consumed counter of slot {slot} past {slots}"); 2 + 2 * slot }
             Self::ReplyFormat(slot) => { assert!(slot < slots); 1 + 2 * slots + MAX_INTAKE_RANKS + slot }
             Self::Arrived(rank) => { assert!(rank < MAX_INTAKE_RANKS, "arrived counter of rank {rank}"); 1 + 2 * slots + rank }
+            // Published by the stream after its staging gate (the previous
+            // wave's landing) and before the copies: the split's gate boundary.
+            Self::Reusable(slot) => { assert!(slot < slots); 1 + 3 * slots + MAX_INTAKE_RANKS + slot }
         }
     }
-    fn words(slots: usize) -> usize { 1 + 3 * slots + MAX_INTAKE_RANKS }
+    fn words(slots: usize) -> usize { 1 + 4 * slots + MAX_INTAKE_RANKS }
 }
 
 /// The control block's words as raw addresses: pinned, device-mapped host
@@ -312,6 +357,11 @@ pub(crate) struct Job {
     /// reaches it.
     release: u32,
     sent: Instant,
+    /// When the worker first observed the slot's staging gate satisfied (the
+    /// stream's `Reusable` word). `None` for a built request or before it.
+    reuse_seen: Option<Instant>,
+    /// When the worker first observed the staged copies complete.
+    staged_seen: Option<Instant>,
 }
 
 /// What the worker knows of a posted wave when it progresses it.
@@ -369,9 +419,21 @@ fn answer_census<B: Backend>(backend: &B, idle: bool,
 /// flag and no worker endpoint is needed for it to reach the coordinator.
 ///
 /// A wave is one layer's exchange (a decode step posts one wave per layer), so the cost is
-/// per layer: six relaxed adds per landed wave, and three more per rank that reported a
-/// pace. Nothing allocates, no lock is taken and no clock is read that the worker did not
-/// already read.
+/// per layer. [`record_wave`](ExchangeStats::record_wave) splits each host total into the
+/// stages a fix can move: staging into the previous wave's landing gate
+/// (`staging_reuse`), the copy itself and the worker's observation of the staged flag;
+/// post into request build and dispatch; wait into post-to-first-reply-byte and
+/// first-byte-to-landing. [`record_reduce`](ExchangeStats::record_reduce) adds the
+/// landing-to-reduce tail once the slot's reduce is marked consumed (two adds per
+/// reduced wave, recorded from the worker's existing poll pass).
+///
+/// The totals keep their old meaning and the components sum to them:
+/// `staging = staging_gate + staging_copy + staging_observe`,
+/// `post = build + dispatch`, `wait = wait_first_reply + wait_landing`.
+/// Thirteen relaxed adds per landed wave, two per reduced wave, and three more per rank
+/// that reported a pace. Nothing allocates and no lock is taken; the split needs the
+/// worker's queue-observation instants (up to three new clock reads per staged wave) and
+/// the first-reply frame instant.
 pub(crate) mod exchange_stats {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -382,10 +444,28 @@ pub(crate) mod exchange_stats {
     pub(crate) struct ExchangeStats {
         /// From the engine's send until the wave's staged copies completed.
         staging_ns: AtomicU64,
+        /// From the send until the slot's previous wave landed (the GPU staging gate).
+        staging_gate_ns: AtomicU64,
+        /// From the gate to the staged copies' completion (the copy kernel).
+        staging_copy_ns: AtomicU64,
+        /// From the copies' completion until the worker started building the request.
+        staging_observe_ns: AtomicU64,
         /// Request build and post.
         post_ns: AtomicU64,
+        /// Request construction from the staged arena (part of `post`).
+        build_ns: AtomicU64,
+        /// Transport dispatch of the built request (the rest of `post`).
+        dispatch_ns: AtomicU64,
         /// From the post until the last rank's rows arrived (and were copied).
         wait_ns: AtomicU64,
+        /// From the post until the first reply frame of any rank arrived.
+        wait_first_ns: AtomicU64,
+        /// From the first reply frame until every rank's rows arrived.
+        wait_land_ns: AtomicU64,
+        /// From the landing until the reduce that reads the planes was marked consumed.
+        reduce_ns: AtomicU64,
+        /// Waves whose landing-to-reduce was observed and added to `reduce_ns`.
+        reduced_waves: AtomicU64,
         /// One rank's reply plane per landed wave (every rank returns a plane this size).
         reply_plane_bytes: AtomicU64,
         /// Rows carried by landed waves (each wave's row count, counted once, not per rank).
@@ -407,17 +487,26 @@ pub(crate) mod exchange_stats {
     impl ExchangeStats {
         pub(crate) const fn new() -> Self {
             const ZERO: AtomicU64 = AtomicU64::new(0);
-            Self { staging_ns: ZERO, post_ns: ZERO, wait_ns: ZERO, reply_plane_bytes: ZERO, rows: ZERO, waves: ZERO,
+            Self { staging_ns: ZERO, staging_gate_ns: ZERO, staging_copy_ns: ZERO, staging_observe_ns: ZERO,
+                post_ns: ZERO, build_ns: ZERO, dispatch_ns: ZERO, wait_ns: ZERO, wait_first_ns: ZERO, wait_land_ns: ZERO,
+                reduce_ns: ZERO, reduced_waves: ZERO, reply_plane_bytes: ZERO, rows: ZERO, waves: ZERO,
                 unit_busy_ns: [ZERO; RANKS], unit_idle_ns: [ZERO; RANKS], units: [ZERO; RANKS] }
         }
 
-        /// One landed wave: its three host times, its rows, one rank's reply plane and the
-        /// pace each rank's reply header carried.
+        /// One landed wave: its host times and their components, its rows, one rank's reply
+        /// plane and the pace each rank's reply header carried.
         pub(crate) fn record_wave(&self, times: &super::WaveTimes, rows: u64, reply_plane_bytes: u64,
             pace: &[Option<(u32, u32)>; RANKS]) {
             self.staging_ns.fetch_add((times.staged.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.staging_gate_ns.fetch_add((times.staging_gate.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.staging_copy_ns.fetch_add((times.staging_copy.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.staging_observe_ns.fetch_add((times.staging_observe.max(0.0) * 1e9) as u64, Ordering::Relaxed);
             self.post_ns.fetch_add((times.posted.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.build_ns.fetch_add((times.build.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.dispatch_ns.fetch_add((times.dispatch.max(0.0) * 1e9) as u64, Ordering::Relaxed);
             self.wait_ns.fetch_add((times.received.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.wait_first_ns.fetch_add((times.wait_first.max(0.0) * 1e9) as u64, Ordering::Relaxed);
+            self.wait_land_ns.fetch_add((times.wait_land.max(0.0) * 1e9) as u64, Ordering::Relaxed);
             self.reply_plane_bytes.fetch_add(reply_plane_bytes, Ordering::Relaxed);
             self.rows.fetch_add(rows, Ordering::Relaxed);
             self.waves.fetch_add(1, Ordering::Relaxed);
@@ -429,11 +518,25 @@ pub(crate) mod exchange_stats {
             }
         }
 
+        /// One wave's landing-to-reduce tail, observed when its slot's reduce was consumed.
+        pub(crate) fn record_reduce(&self, ns: u64, waves: u64) {
+            self.reduce_ns.fetch_add(ns, Ordering::Relaxed);
+            self.reduced_waves.fetch_add(waves, Ordering::Relaxed);
+        }
+
         pub(crate) fn snapshot(&self) -> serde_json::Value {
             let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
             let ranks = |c: &[AtomicU64; RANKS]| c.iter().map(get).collect::<Vec<_>>();
             serde_json::json!({
-                "wave_ns_total": {"staging": get(&self.staging_ns), "post": get(&self.post_ns), "wait": get(&self.wait_ns)},
+                "wave_ns_total": {
+                    "staging": get(&self.staging_ns), "post": get(&self.post_ns), "wait": get(&self.wait_ns),
+                    "staging_gate": get(&self.staging_gate_ns), "staging_copy": get(&self.staging_copy_ns),
+                    "staging_observe": get(&self.staging_observe_ns),
+                    "build": get(&self.build_ns), "dispatch": get(&self.dispatch_ns),
+                    "wait_first_reply": get(&self.wait_first_ns), "wait_landing": get(&self.wait_land_ns),
+                    "landing_to_reduce": get(&self.reduce_ns),
+                },
+                "reduced_waves_total": get(&self.reduced_waves),
                 "waves_total": get(&self.waves),
                 "wave_rows_total": get(&self.rows),
                 "reply_plane_bytes_total": get(&self.reply_plane_bytes),
@@ -448,15 +551,47 @@ pub(crate) mod exchange_stats {
     }
 }
 
-/// Host seconds of one wave on the worker (the transport-timing profile).
+/// Host seconds of one wave on the worker (the transport-timing profile), with the
+/// components [`exchange_stats`] records. Each total is split, never extended:
+/// `staged = staging_gate + staging_copy + staging_observe`, `posted = build + dispatch`,
+/// `received = wait_first + wait_land`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct WaveTimes {
     /// From the engine's send until its staged copies completed.
     pub staged: f64,
+    /// From the send until the stream published the gate word: the slot's
+    /// previous landing plus any engine-stream work ahead of the copies
+    /// (attention, router) — not the landing alone.
+    pub staging_gate: f64,
+    /// From the gate word until the staged copies completed (the copy kernel).
+    pub staging_copy: f64,
+    /// From the copies' completion until the worker observed `staged` and
+    /// started building the request (worker scheduling).
+    pub staging_observe: f64,
     /// Request build and post.
     pub posted: f64,
+    /// Request construction from the staged arena.
+    pub build: f64,
+    /// Transport dispatch of the built request.
+    pub dispatch: f64,
     /// From the post until the last rank's rows arrived (and were copied).
     pub received: f64,
+    /// From the post until the first reply frame of any rank arrived. A rank
+    /// replies after its Spark unit's kernel completes, so this includes that
+    /// rank's expert compute plus the wire/queue, not just the request flight.
+    pub wait_first: f64,
+    /// From the first reply frame until every rank's rows arrived: the slower
+    /// ranks' remaining unit time (rank skew) plus their reply transfer.
+    pub wait_land: f64,
+}
+
+/// The two halves of a post, in host seconds: request construction from the
+/// slot's staged arena and the transport dispatch. The worker measures their
+/// total; a backend reports the build half (the fake reports zero).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PostPhases {
+    pub build: f64,
+    pub dispatch: f64,
 }
 
 /// What the worker needs from the GPU and the transport; [`Native`] in
@@ -469,12 +604,13 @@ pub(crate) trait Backend {
     /// The current value of `counter` (never blocks).
     fn counter(&self, counter: Counter) -> u32;
     /// Builds (from its slot's staging) and posts the job's request.
-    fn post(&mut self, job: Job) -> Result<Self::Wave>;
+    fn post(&mut self, job: Job) -> Result<(Self::Wave, PostPhases)>;
     /// One progress pass over the oldest wave: a pinned rank whose rows are
     /// all in gets its pull descriptor and `arrived` published (its frames
-    /// retained until the wave's `release`). `true` once every rank's rows
-    /// are in place.
-    fn poll(&mut self, wave: &mut Self::Wave, info: &WaveInfo) -> Result<bool>;
+    /// retained until the wave's `release`). Sets `first_reply` to the pass's
+    /// clock when this pass received the wave's first frame (any rank).
+    /// `true` once every rank's rows are in place.
+    fn poll(&mut self, wave: &mut Self::Wave, info: &WaveInfo, first_reply: &mut Option<Instant>) -> Result<bool>;
     fn payload_bytes(&self, _slot: usize, admitted: usize) -> usize { admitted }
     /// Per rank: the prefill unit pace (busy µs, idle µs) a landed wave's reply
     /// headers carried; `None` for a rank that reported none.
@@ -497,6 +633,8 @@ struct Inflight<W> {
     info: WaveInfo,
     wave: W,
     posted: Instant,
+    /// When this wave's first reply frame arrived (any rank).
+    first: Option<Instant>,
     times: WaveTimes,
 }
 
@@ -606,38 +744,79 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
             // Reply frames go back to the transport once their reduce ran
             // (before a post, which needs a free receive per rank).
             if backend.release_consumed() { progressed = true; }
+            // Observe every queued wave's staging gate as soon as its stream
+            // publishes it, so `staging_gate` is the GPU wait rather than this
+            // worker's queue order. One counter read per queued wave, and only
+            // until its gate is seen.
+            for job in queued.iter_mut() {
+                if matches!(job.source, Source::Staged { .. }) && job.reuse_seen.is_none()
+                    && reached(backend.counter(Counter::Reusable(job.slot)), job.sequence) {
+                    job.reuse_seen = Some(Instant::now());
+                }
+            }
             // Post the next job once its rows are staged and its slot's planes are free.
-            if let Some(job) = queued.front() {
+            let mut post = false;
+            if let Some(job) = queued.front_mut() {
                 let staged = match job.source {
                     Source::Staged { .. } => reached(backend.counter(Counter::Staged(job.slot)), job.sequence),
                     Source::Built(_) => true,
                 };
-                let free = job.consumed.iter().all(|&(slot, uses)| reached(backend.counter(Counter::Consumed(slot)), uses));
-                if staged && free {
-                    // After the fence check: the frames of every wave whose
-                    // reduce that check saw consumed go back first, so the
-                    // post finds their receives (counters only grow).
-                    backend.release_consumed();
-                    let job = queued.pop_front().expect("front job");
-                    let mut info = WaveInfo { sequence: job.sequence, slot: job.slot, rows: job.rows, payload_bytes: job.payload_bytes, slice: job.slice,
-                        release: job.release };
-                    let mut times = WaveTimes { staged: job.sent.elapsed().as_secs_f64(), ..Default::default() };
-                    Pace::add(&mut pace.staging, job.sent.max(last_landed).elapsed().as_secs_f64());
-                    let started = Instant::now();
-                    let wave = backend.post(job)?;
-                    info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
-                    times.posted = started.elapsed().as_secs_f64();
-                    inflight.push_back(Inflight { info, wave, posted: Instant::now(), times });
-                    progressed = true;
+                if staged {
+                    if matches!(job.source, Source::Staged { .. }) && job.staged_seen.is_none() {
+                        job.staged_seen = Some(Instant::now());
+                    }
+                    post = job.consumed.iter()
+                        .all(|&(slot, uses)| reached(backend.counter(Counter::Consumed(slot)), uses));
                 }
+            }
+            if post {
+                // After the fence check: the frames of every wave whose
+                // reduce that check saw consumed go back first, so the
+                // post finds their receives (counters only grow).
+                backend.release_consumed();
+                let job = queued.pop_front().expect("front job");
+                let mut info = WaveInfo { sequence: job.sequence, slot: job.slot, rows: job.rows, payload_bytes: job.payload_bytes, slice: job.slice,
+                    release: job.release };
+                let now = Instant::now();
+                let staged_total = now.saturating_duration_since(job.sent).as_secs_f64();
+                let gate = job.reuse_seen
+                    .map_or(0.0, |seen| seen.saturating_duration_since(job.sent).as_secs_f64())
+                    .min(staged_total);
+                let copy = job.staged_seen
+                    .map_or(0.0, |seen| seen.saturating_duration_since(job.reuse_seen.unwrap_or(job.sent)).as_secs_f64())
+                    .min(staged_total - gate);
+                let mut times = WaveTimes { staged: staged_total, staging_gate: gate, staging_copy: copy,
+                    staging_observe: staged_total - gate - copy, ..Default::default() };
+                Pace::add(&mut pace.staging, now.saturating_duration_since(job.sent.max(last_landed)).as_secs_f64());
+                let started = Instant::now();
+                let (wave, phases) = backend.post(job)?;
+                let posted = started.elapsed().as_secs_f64();
+                info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
+                // The backend reports the build and dispatch windows; anything
+                // outside them (entry, tracing) is dispatch-side, so the two
+                // components always sum to the measured post total.
+                let build = phases.build.clamp(0.0, posted);
+                let dispatch = phases.dispatch.clamp(0.0, posted - build);
+                times.build = build;
+                times.dispatch = dispatch + (posted - build - dispatch);
+                times.posted = posted;
+                inflight.push_back(Inflight { info, wave, posted: Instant::now(), first: None, times });
+                progressed = true;
             }
             // Progress the oldest wave.
             if let Some(front) = inflight.front_mut() {
-                if backend.poll(&mut front.wave, &front.info)? {
+                if backend.poll(&mut front.wave, &front.info, &mut front.first)? {
                     let mut done = inflight.pop_front().expect("front wave");
-                    done.times.received = done.posted.elapsed().as_secs_f64();
-                    Pace::add(&mut pace.round_trip, done.times.received);
-                    last_landed = Instant::now();
+                    let now = Instant::now();
+                    let received = now.saturating_duration_since(done.posted).as_secs_f64();
+                    let first = done.first
+                        .map_or(received, |first| first.saturating_duration_since(done.posted).as_secs_f64())
+                        .clamp(0.0, received);
+                    done.times.received = received;
+                    done.times.wait_first = first;
+                    done.times.wait_land = received - first;
+                    Pace::add(&mut pace.round_trip, received);
+                    last_landed = now;
                     backend.publish(done.info.sequence);
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
@@ -883,6 +1062,8 @@ struct Retained<F> {
     slot: usize,
     release: u32,
     frames: Vec<F>,
+    /// When every rank's rows had arrived (the reduce follows on the engine stream).
+    landed: Instant,
 }
 
 /// The worker's backend over a [`Transport`]: the slots' request staging,
@@ -944,7 +1125,8 @@ impl<T: Transport> Backend for Native<T> {
 
     fn counter(&self, counter: Counter) -> u32 { self.words.load(counter) }
 
-    fn post(&mut self, job: Job) -> Result<Self::Wave> {
+    fn post(&mut self, job: Job) -> Result<(Self::Wave, PostPhases)> {
+        let build_started = Instant::now();
         let expected_reply = match &job.source {
             Source::Staged { combined_reply, .. } => Some(*combined_reply),
             Source::Built(_) => None,
@@ -1009,15 +1191,18 @@ impl<T: Transport> Backend for Native<T> {
         self.reply_payloads[job.slot] = payload_bytes;
         validate_payload(payload_bytes, job.slice.1)?;
         ensure!(request.header.row_count as usize == job.rows, "wave request rows differ from admission");
+        let build = build_started.elapsed().as_secs_f64();
         let slices = (self.placed && self.landing != 0).then(|| vec![cuteafd_transport::LandingSlice {
             offset: job.slice.0, bytes: payload_bytes }; self.ranks]);
+        let dispatch_started = Instant::now();
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
+        let dispatch = dispatch_started.elapsed().as_secs_f64();
         if self.timing {
             tracing::info!(target: "cuteafd::timing", sequence = job.sequence, slot = job.slot,
                 rows = job.rows, request_id = request.header.request_id, layer_id = request.header.layer_id,
                 payload_bytes, "spark exchange wave posted");
         }
-        Ok(wave)
+        Ok((wave, PostPhases { build, dispatch }))
     }
 
     fn payload_bytes(&self, slot: usize, _admitted: usize) -> usize { self.reply_payloads[slot] }
@@ -1026,13 +1211,16 @@ impl<T: Transport> Backend for Native<T> {
         T::unit_pace(wave)
     }
 
-    fn poll(&mut self, wave: &mut Self::Wave, info: &WaveInfo) -> Result<bool> {
+    fn poll(&mut self, wave: &mut Self::Wave, info: &WaveInfo, first_reply: &mut Option<Instant>) -> Result<bool> {
         let (ranks, row_bytes, landing, words, pulls) = (self.ranks, self.row_bytes, self.landing, self.words, self.pulls);
         let plane_bytes = info.payload_bytes;
         validate_payload(plane_bytes, info.slice.1)?;
         let receiving = &mut self.receiving;
         let timing = self.timing;
+        let first_reply = &mut *first_reply;
         let done = self.transport.poll(wave, &mut |rank, first, frame| {
+            // The wave's first frame, whichever rank it belongs to.
+            first_reply.get_or_insert_with(Instant::now);
             ensure!(rank < ranks && landing & (1 << rank) == 0,
                 "rank {rank} arrived in host memory but its link lands it in device memory");
             let bytes = frame.len();
@@ -1073,7 +1261,7 @@ impl<T: Transport> Backend for Native<T> {
             entries.clear();
             frames.append(held);
         }
-        self.retained.push_back(Retained { slot: info.slot, release: info.release, frames });
+        self.retained.push_back(Retained { slot: info.slot, release: info.release, frames, landed: Instant::now() });
         Ok(true)
     }
 
@@ -1089,8 +1277,18 @@ impl<T: Transport> Backend for Native<T> {
     fn release_consumed(&mut self) -> bool {
         let words = self.words;
         let before = self.retained.len();
-        // A wave's frames go back once its reduce (and so its pulls) ran.
-        self.retained.retain(|retained| !reached(words.load(Counter::Consumed(retained.slot)), retained.release));
+        // A wave's frames go back once its reduce (and so its pulls) ran; that
+        // observation is also the landing-to-reduce tail.
+        let mut released_ns = 0u64;
+        let mut released = 0u64;
+        self.retained.retain(|retained| {
+            if !reached(words.load(Counter::Consumed(retained.slot)), retained.release) { return true; }
+            released_ns = released_ns.saturating_add(
+                u64::try_from(retained.landed.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            released += 1;
+            false
+        });
+        if released != 0 { self.stats().record_reduce(released_ns, released); }
         self.retained.len() != before
     }
 
@@ -1256,6 +1454,11 @@ pub(crate) struct Waves<'a> {
     geometry: SlotGeometry,
     /// Per slot: the layout of its last staged wave (route bytes for probes).
     layouts: Vec<Option<RouteStaging>>,
+    /// Per slot: the last submitted wave's reply is BF16 (not a compressed
+    /// combined reply and not a partial-reply wave). Host-known at submit time;
+    /// the worker's mode word is only written when it posts, so reductions
+    /// queued before the post cannot read it.
+    bf16_reply: Vec<bool>,
     /// Per slot: landed and not yet marked consumed.
     unread: Vec<bool>,
     /// Per slot: waves consumed from it (the worker posts the slot's next
@@ -1293,6 +1496,7 @@ impl<'a> Waves<'a> {
         inventory.host(&format!("{name}.arena_alias"), &self.arena_alias)?;
         inventory.host(&format!("{name}.ranges"), &self.ranges)?;
         inventory.host(&format!("{name}.layouts"), &self.layouts)?;
+        inventory.host(&format!("{name}.bf16_reply"), &self.bf16_reply)?;
         inventory.host(&format!("{name}.unread"), &self.unread)?;
         inventory.host(&format!("{name}.uses"), &self.uses)?;
         inventory.host(&format!("{name}.grouping"), &self.grouping)
@@ -1369,6 +1573,7 @@ impl<'a> Waves<'a> {
         })?;
         Ok(Self { library, jobs: Some(Arc::new(jobs)), worker: Some(worker), _storage: storage, words, arenas, arena_alias,
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
+            bf16_reply: vec![true; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
             outstanding: VecDeque::new(), grouping })
@@ -1402,6 +1607,12 @@ impl<'a> Waves<'a> {
         let slot = self.next_slot;
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
+        // The caller's combined-reply flag is the host-known reply policy for
+        // this wave: false means BF16 (or partial, which this reducer refuses).
+        self.bf16_reply[slot] = match &source {
+            Source::Staged { combined_reply, .. } => !*combined_reply,
+            Source::Built(_) => false,
+        };
         if let Some((stream, layout, sources)) = stage {
             let arena = &self.arenas[slot];
             ensure!(layout.bytes <= arena.bytes(), "wave staging of {} bytes exceeds its {}-byte arena",
@@ -1430,6 +1641,10 @@ impl<'a> Waves<'a> {
             unsafe {
                 let previous = staging_reuse(sequence, cut.waves);
                 self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), previous)?;
+                // The gate is satisfied: publish it before the copies so the
+                // worker can split the staging wait into gate, copy and its own
+                // observation latency (the wait and this write are stream-ordered).
+                self.library.cuda_stream_write_value32(stream, self.words.ptr(Counter::Reusable(slot)), sequence)?;
                 self.library.sm_copy_regions(&regions, stream)?;
                 self.library.cuda_stream_write_value32(stream, self.words.ptr(Counter::Staged(slot)), sequence)?;
             }
@@ -1441,7 +1656,8 @@ impl<'a> Waves<'a> {
         let consumed = vec![(slot, self.uses[slot])];
         let slice = self.geometry.slice(slot, self.row_bytes);
         let release = self.uses[slot].wrapping_add(1);
-        let job = Job { sequence, slot, rows, payload_bytes, source, consumed, slice, release, sent: Instant::now() };
+        let job = Job { sequence, slot, rows, payload_bytes, source, consumed, slice, release, sent: Instant::now(),
+            reuse_seen: None, staged_seen: None };
         self.jobs.as_ref().context("Spark exchange stopped")?.send(Command::Wave(job))
             .map_err(|_| WaveError::Lost(sequence))?;
         self.sequence = sequence;
@@ -1576,15 +1792,39 @@ impl<'a> Waves<'a> {
     /// the slot may carry packed wire bytes, decoded only inside the reduction.
     /// The owner must drain every graph using it before changing the slot cut.
     pub(crate) fn reduction(&self, slot: usize) -> Result<ReplyReduction<'a>> {
+        self.reduction_at_with(slot, 0, std::ptr::null())
+    }
+
+    /// [`Self::reduction`] that also sums `extra` (a stable BF16 plane of this
+    /// device, e.g. the hot-expert cache's partial) after the rank planes.
+    /// A null `extra` is exactly [`Self::reduction`].
+    pub(crate) fn reduction_with_extra(&self, slot: usize, extra: *const u16) -> Result<ReplyReduction<'a>> {
+        self.reduction_at_with(slot, 0, extra)
+    }
+
+    /// The slot binding for rows `[skip_rows, skip_rows + rows)`: every rank
+    /// plane is advanced by `skip_rows` rows and the row capacity shrinks to
+    /// match (a merged wave's follower half). A row offset or an extra plane
+    /// requires BF16 reply planes (packed rows have their own stride).
+    fn reduction_at_with(&self, slot: usize, skip_rows: usize, extra: *const u16) -> Result<ReplyReduction<'a>> {
         ensure!(!cuteafd_core::expert_geometry().fp32_combined_reply(), "BF16 reducer cannot consume native FP32 planes");
+        let cut = self.geometry.cut();
+        ensure!(skip_rows <= cut.rows, "Spark reduce row offset {skip_rows} past its {}-row slot", cut.rows);
+        if skip_rows != 0 || !extra.is_null() {
+            ensure!(!cuteafd_core::expert_geometry().partial_replies(),
+                "Spark row-offset/extra reduction needs one combined BF16 reply, not partial replies");
+            require_bf16_planes(u32::from(!self.bf16_reply[slot]))?;
+        }
         let mut planes = [std::ptr::null::<u16>(); MAX_INTAKE_RANKS];
-        for (pointer, plane) in planes.iter_mut().zip(self.slot_planes(slot)) { *pointer = plane.ptr.cast(); }
+        for (pointer, plane) in planes.iter_mut().zip(self.slot_planes(slot)) {
+            *pointer = shifted_plane(plane.ptr.cast(), skip_rows, self.row_bytes, plane.bytes)?;
+        }
         Ok(ReplyReduction { planes, ranks: self.ranks as u32,
-            hidden: cuteafd_core::expert_geometry().hidden as usize, capacity: self.geometry.cut().rows,
+            hidden: cuteafd_core::expert_geometry().hidden as usize, capacity: cut.rows - skip_rows,
             // Bind from immutable launch capability, not the last host-observed
             // wave: graph replays read each wave's device-visible mode word.
             fused: self._storage.reply_reduce.clone(),
-            mode: self.words.ptr(Counter::ReplyFormat(slot)) })
+            mode: self.words.ptr(Counter::ReplyFormat(slot)), extra })
     }
 
     /// Sum one landed FP32 rank plane per Spark in canonical rank order.
@@ -1648,9 +1888,51 @@ impl<'a> Waves<'a> {
     pub(crate) unsafe fn reduce(&mut self, slot: usize, shared: *const u16, output: *mut u16, rows: usize,
         stream: *mut c_void) -> Result<()> {
         // SAFETY: forwarded from this function's contract.
-        unsafe {
-            self.reduction(slot)?.launch(self.library, shared, output, rows, stream)?;
-        }
+        unsafe { self.reduce_from(slot, 0, shared, output, rows, stream)?; }
+        self.consumed(slot, stream)
+    }
+
+    /// Reduces `rows` rows of `slot`'s planes starting at row `skip_rows` on
+    /// `stream`, without consuming the slot. A merged wave (one request
+    /// carrying two lanes' rows) reduces its leader's rows and then its
+    /// follower's rows from one landed plane and marks the slot consumed once
+    /// ([`Self::consumed`]) after both.
+    ///
+    /// # Safety
+    /// As [`Self::reduce`]; `skip_rows + rows` fit the slot's landed rows and
+    /// the wave landed on `stream`.
+    pub(crate) unsafe fn reduce_from(&mut self, slot: usize, skip_rows: usize, shared: *const u16,
+        output: *mut u16, rows: usize, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.reduce_from_with_extra(slot, skip_rows, std::ptr::null(), shared, output, rows, stream) }
+    }
+
+    /// [`Self::reduce_from`] that also sums `extra` (a stable BF16 plane of
+    /// this device) after the rank planes, before the single final rounding.
+    /// A null `extra` is exactly [`Self::reduce_from`]. Does not consume.
+    ///
+    /// # Safety
+    /// As [`Self::reduce_from`]; `extra` (when not null) is a live
+    /// `[rows, hidden]` BF16 view of this device, disjoint from `output` and
+    /// stable through completion.
+    pub(crate) unsafe fn reduce_from_with_extra(&mut self, slot: usize, skip_rows: usize, extra: *const u16,
+        shared: *const u16, output: *mut u16, rows: usize, stream: *mut c_void) -> Result<()> {
+        ensure!(slot < self.geometry.cut().waves && self.unread[slot],
+            "return slot {slot} has no landed wave to reduce");
+        let reduction = self.reduction_at_with(slot, skip_rows, extra)?;
+        // SAFETY: forwarded from this function's contract.
+        unsafe { reduction.launch(self.library, shared, output, rows, stream) }
+    }
+
+    /// [`Self::reduce`] that also sums `extra` after the rank planes and
+    /// consumes the slot; a null `extra` is exactly [`Self::reduce`].
+    ///
+    /// # Safety
+    /// As [`Self::reduce_from_with_extra`].
+    pub(crate) unsafe fn reduce_with_extra(&mut self, slot: usize, extra: *const u16, shared: *const u16,
+        output: *mut u16, rows: usize, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { self.reduce_from_with_extra(slot, 0, extra, shared, output, rows, stream)?; }
         self.consumed(slot, stream)
     }
 

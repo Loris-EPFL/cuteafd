@@ -825,8 +825,7 @@ pub fn read_ergo_spark_catalog_view(
 pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool)
     -> Result<OfficialV41Catalog> {
     let raw_config: serde_json::Value = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)?;
-    ensure!(raw_config["quantization_config"]["quant_method"] != "exl3",
-        "unsupported: EXL3 for DeepSeek V4/V4.1 Flash");
+    let exl3_hybrid = raw_config["quantization_config"]["quant_method"] == "exl3";
     let nvfp4 = crate::read_v41_nvfp4_contract(snapshot)?;
     let config = match &nvfp4 {
         Some(contract) => contract.config.clone(),
@@ -844,7 +843,7 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
         bytes.len() <= 64 * 1024 * 1024,
         "checkpoint index exceeds sixty-four MiB"
     );
-    let index: Index = serde_json::from_slice(&bytes)?;
+    let mut index: Index = serde_json::from_slice(&bytes)?;
     let mut expected = expected_tensors()?;
     if config.strided_engram() {
         ensure!(nvfp4.is_none(), "strided FP8 engram requires native official quantization");
@@ -869,15 +868,39 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
         // native FP4 contract.
         apply_nvfp4_expert_contract(&mut expected, contract, config.text())?;
     }
+    let mut exl3_index = BTreeMap::new();
+    if exl3_hybrid {
+        ensure!(nvfp4.is_none(), "EXL3 routed experts cannot combine with ModelOpt NVFP4");
+        let text = config.text();
+        index.weight_map.retain(|name, shard| {
+            if exl3_backbone_tensor(name, text.num_hidden_layers) {
+                exl3_index.insert(name.clone(), shard.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for layer in 0..text.num_hidden_layers {
+            for expert in 0..text.n_routed_experts {
+                for stem in ["w1", "w2", "w3"] {
+                    expected.remove(&format!("layers.{layer}.ffn.experts.{expert}.{stem}.weight"));
+                    expected.remove(&format!("layers.{layer}.ffn.experts.{expert}.{stem}.scale"));
+                }
+            }
+        }
+        ensure!(!exl3_index.is_empty(), "EXL3 checkpoint index lists no backbone routed experts");
+    }
     ensure!(
         index.weight_map.len() == expected.len(),
         "official tensor inventory count mismatch: expected {}, got {}",
         expected.len(),
         index.weight_map.len()
     );
-    let mut allowed_shards: BTreeSet<String> = (1..=48u32)
-        .map(|i| format!("model-{i:05}-of-00048.safetensors"))
-        .collect();
+    let mut allowed_shards: BTreeSet<String> = if exl3_hybrid {
+        index.weight_map.values().cloned().collect()
+    } else {
+        (1..=48u32).map(|i| format!("model-{i:05}-of-00048.safetensors")).collect()
+    };
     if config.strided_engram() {
         for layer in &config.text().engram_layer_ids {
             for (number, part) in config.engram_parts(*layer).iter().enumerate() {
@@ -971,15 +994,77 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
         );
     }
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let mut exl3 = None;
+    if exl3_hybrid {
+        let (manifest, exl3_tensors) = read_hybrid_exl3_tensors(snapshot, &config, &exl3_index)?;
+        tensors.extend(exl3_tensors);
+        tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+        exl3 = Some(manifest);
+    }
     Ok(OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
         experts: RoutedExpertShape::of_v41(&config),
         config: Some(config),
         snapshot: snapshot.to_path_buf(),
         tensors,
-        exl3: None,
+        exl3,
         nvfp4,
         fp8: None,
     })
+}
+
+/// `layers.L.ffn.experts.E.w1|w2|w3.trellis|suh|svh|mul1` of a backbone layer: the routed
+/// experts a hybrid EXL3 checkpoint stores in its expert shards.
+fn exl3_backbone_tensor(name: &str, layers: usize) -> bool {
+    let Some(rest) = name.strip_prefix("layers.") else { return false };
+    let mut parts = rest.split('.');
+    parts.next().and_then(|layer| layer.parse::<usize>().ok()).is_some_and(|layer| layer < layers)
+        && parts.next() == Some("ffn")
+        && parts.next() == Some("experts")
+        && parts.next().is_some_and(|expert| expert.parse::<usize>().is_ok())
+        && matches!(parts.next(), Some("w1" | "w2" | "w3"))
+        && matches!(parts.next(), Some("trellis" | "suh" | "svh" | "mul1"))
+        && parts.next().is_none()
+}
+
+/// Headers of a hybrid checkpoint's EXL3 routed experts and their `BackboneExl3` tensors.
+/// The expert shards may carry tensors outside the index, so only indexed names are read and
+/// the usual contiguous-shard check is replaced by the manifest's per-projection validation.
+fn read_hybrid_exl3_tensors(snapshot: &Path, config: &OfficialV41Config, index: &BTreeMap<String, String>)
+    -> Result<(crate::V41Exl3Manifest, Vec<V41Tensor>)> {
+    let mut by_shard: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (name, shard) in index {
+        by_shard.entry(shard).or_default().insert(name);
+    }
+    let mut headers = Vec::with_capacity(index.len());
+    for (shard, names) in by_shard {
+        let path = snapshot.join(shard);
+        let mut found = 0usize;
+        for tensor in read_safetensors_metadata(&path).with_context(|| format!("reading EXL3 expert shard {}", path.display()))? {
+            if names.contains(tensor.name.as_str()) {
+                found += 1;
+                headers.push((shard.to_string(), tensor));
+            }
+        }
+        ensure!(found == names.len(), "EXL3 expert shard {shard} lacks indexed tensors");
+    }
+    let mut shape = RoutedExpertShape::of_v41(config);
+    // The native dSpark/MTP draft experts stay on the coordinator.
+    shape.draft_stages = 0;
+    shape.draft_experts = 0;
+    let view = crate::plan::checkpoint::CheckpointView::select(snapshot, crate::plan::checkpoint::CoreView::Original)?;
+    let manifest = crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_spark_manifest_view(
+        &view, shape, headers.iter().map(|(_, tensor)| tensor), &[2, 3])?;
+    let mut tensors = Vec::with_capacity(headers.len());
+    for (shard, tensor) in headers {
+        let projection = tensor.name.rsplit_once('.').and_then(|(prefix, _)| manifest.projections.get(prefix))
+            .with_context(|| format!("EXL3 tensor {} is not in the storage map", tensor.name))?;
+        projection.validate_tensor(&tensor)?;
+        tensors.push(V41Tensor { shard, metadata: tensor, placement: V41TensorPlacement::BackboneExl3 });
+    }
+    ensure!(tensors.len() == 4 * manifest.projections.len(),
+        "checkpoint has {} EXL3 expert tensors, the storage map declares {} projections x 4",
+        tensors.len(), manifest.projections.len());
+    Ok((manifest, tensors))
 }
 
 /// Opens the routed experts of any supported checkpoint: the strict V4.1
@@ -1567,7 +1652,7 @@ fn read_deepseek_v4_expert_catalog(snapshot: &Path,
     };
     let raw_config = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)?;
     if raw_config["quantization_config"]["quant_method"] == "exl3" {
-        ensure!(hidden != 4096, "unsupported: EXL3 for DeepSeek V4/V4.1 Flash");
+        ensure!(hidden != 4096, "unsupported: EXL3 for DeepSeek V4 Flash (V4.1 Flash only)");
         // dsv4p:exl3-k23.
         return exl3_catalog_or_read(snapshot, backbone, &[2, 3], checkpoint);
     }
@@ -2981,5 +3066,25 @@ mod expert_staging_tests {
         file.set_len(0).unwrap();
         assert!(full.read_into(&mut full_staging, &mut []).is_err());
         assert!(plan.read_into(&mut staging, &mut []).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hybrid_exl3_tests {
+    use super::*;
+
+    /// Opens a composed hybrid snapshot (`CUTEAFD_HYBRID_SNAPSHOT`, see
+    /// python/tools/hf/compose_v41_exl3_hybrid.py) as the coordinator and as a TP2 Spark.
+    #[test]
+    #[ignore = "needs CUTEAFD_HYBRID_SNAPSHOT"]
+    fn hybrid_snapshot_opens_for_coordinator_and_spark() {
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_HYBRID_SNAPSHOT").unwrap());
+        let coordinator = read_official_v41_role_catalog(&snapshot, "coordinator", |name| !name.contains(".ffn.experts.")).unwrap();
+        let manifest = coordinator.exl3().expect("hybrid catalog carries the EXL3 manifest");
+        assert_eq!(manifest.codebook(), crate::Exl3Codebook::Mul1);
+        assert_eq!(manifest.projections.len(), 40 * 384 * 3);
+        assert!(coordinator.tensors.iter().any(|t| matches!(t.placement, V41TensorPlacement::BackboneExl3)));
+        let spark = read_official_v41_spark_catalog(&snapshot, 0, 2).unwrap();
+        assert_eq!(spark.exl3().unwrap().projections.len(), 40 * 384 * 3);
     }
 }

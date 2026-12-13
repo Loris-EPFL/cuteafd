@@ -27,6 +27,9 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
     if let Some(draft) = draft.as_deref_mut() {
         for lane in 0..lanes { draft.visit_lane_graphs(lane, &mut |_, _, _, bank| { bank.lane_owner(lane); Ok(()) })?; }
     }
+    // `CUTEAFD_DIAG_V41_LANE_MERGE=on`: both lane loops are present for this
+    // call and the round gate starts from a clean hand-over.
+    if let Some(merge) = first.lane_merge() { merge.call_start(second.is_some()); }
     let requests = RefCell::new(requests);
     let active = RefCell::new(active);
     let draft = RefCell::new(draft);
@@ -152,6 +155,9 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
     prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
 ) -> Result<()> {
     let lane = lease.index();
+    let merge = pass.lane_merge();
+    // A returned lane releases the peer's gate and same-layer joins.
+    let _participant = merge.as_ref().map(|merge| merge.participant());
     // K=2 bounds our two simultaneously in-flight decode/prefill operations.
     // Their live cycles protect all possible launches: no free before kernels
     // finish, and no donor update can change an executable a live lane may use.
@@ -216,6 +222,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 }
                 if short { lease.stop(); return Ok(()); }
             }
+            // Enter this round together with the peer lane, so both reach the
+            // same layer with the same round key and their waves can merge
+            // (`CUTEAFD_DIAG_V41_LANE_MERGE`). A no-op without the lever.
+            if let Some(merge) = &merge { merge.round_enter(round_id).await; }
             // SAFETY: the previous round's target/drafter commit has drained;
             // this visitor contains only this lane's persistent-storage banks.
             unsafe { graph_cycles.begin(|visit| {

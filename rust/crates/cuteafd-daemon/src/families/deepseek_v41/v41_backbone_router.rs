@@ -6,7 +6,9 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41ExpertInputQuantizer, V41Router};
+use cuteafd_ffi::{
+    CuteafdDeviceBuffer, NativeLibrary, V41BatchRoute, V41ExpertInputQuantizer, V41Router,
+};
 use cuteafd_loader::OfficialV41Catalog;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -16,6 +18,133 @@ thread_local! {
     static PRIVATE_ALIAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 const ROW_BYTES: [usize; 6] = [10240, 1, 1536, 24, 24, 5280];
+/// The routed scaling factor the V4.1 router kernels write (`1.5`).
+const ROUTED_SCALE: f32 = 1.5;
+/// `CUTEAFD_DIAG_V41_BATCH_ROUTE=keep,pool,min_rows` turns on batch-aware expert
+/// re-routing (OEA-style) for decode waves: lossy, off by default. `keep` is
+/// the number of a row's own top picks that never move (1..5), `pool` the
+/// depth of its ranked candidate list for the remaining slots (6..12), and
+/// `min_rows` the smallest wave that re-routes (>= 2). pico-dgx-ds4 serves
+/// `4,12,9`. pico: `DSGB10_OEA`.
+pub(crate) const BATCH_ROUTE_ENV: &str = "CUTEAFD_DIAG_V41_BATCH_ROUTE";
+
+/// The batch-aware re-routing rule and the wave width that arms it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchRoute {
+    pub keep: usize,
+    pub pool: usize,
+    pub min_rows: u32,
+}
+impl BatchRoute {
+    /// `None` when the key is unset, empty, `off` or `0`; an invalid value is
+    /// an error (never a silent fallback to the untuned default).
+    pub(crate) fn parse(raw: &str) -> Result<Option<Self>> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "off" || raw == "0" {
+            return Ok(None);
+        }
+        let mut fields = raw.split(',');
+        let (Some(keep), Some(pool), Some(min_rows), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            anyhow::bail!(
+                "{BATCH_ROUTE_ENV}={raw:?} must be keep,pool,min_rows (e.g. 4,12,9) or unset"
+            );
+        };
+        let parse = |field: &str, name: &str| -> Result<u32> {
+            field.trim().parse().with_context(|| {
+                format!("{BATCH_ROUTE_ENV}={raw:?}: {name} must be a non-negative integer")
+            })
+        };
+        let (keep, pool, min_rows) = (
+            parse(keep, "keep")?,
+            parse(pool, "pool")?,
+            parse(min_rows, "min_rows")?,
+        );
+        ensure!(
+            (1..6).contains(&keep) && (6..=12).contains(&pool) && min_rows >= 2,
+            "{BATCH_ROUTE_ENV}={raw:?} needs 1 <= keep < 6, 6 <= pool <= 12 and min_rows >= 2"
+        );
+        Ok(Some(Self {
+            keep: keep as usize,
+            pool: pool as usize,
+            min_rows,
+        }))
+    }
+    fn from_env() -> Result<Option<Self>> {
+        match std::env::var(BATCH_ROUTE_ENV) {
+            Ok(raw) => Self::parse(&raw),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("{BATCH_ROUTE_ENV} is not valid unicode")
+            }
+        }
+    }
+}
+
+/// Whether a launch re-routes, as a pure function of the armed rule, the pass
+/// phase, the layer's placement, the wave width and the wave descriptor (the
+/// router method reads those from its own state). `None` keeps the router's
+/// own selection bit-exactly.
+pub(crate) fn batch_route_gate(
+    rule: Option<BatchRoute>,
+    phase: Option<cuteafd_ffi::expert_usage::UsagePhase>,
+    full_request: bool,
+    rows: u32,
+    wave: Option<WaveRows>,
+) -> Option<BatchRoute> {
+    let rule = rule?;
+    if !batch_route_required(rule, phase, full_request, rows) {
+        return None;
+    }
+    let wave = wave?;
+    (wave.rows == rows && wave.requests >= 2).then_some(rule)
+}
+
+/// The gate's preconditions before the wave descriptor: an armed rule, a
+/// decode pass, a remote layer and a wide enough wave. A launch that satisfies
+/// these must carry its descriptor; one that does not never re-routes.
+fn batch_route_required(
+    rule: BatchRoute,
+    phase: Option<cuteafd_ffi::expert_usage::UsagePhase>,
+    full_request: bool,
+    rows: u32,
+) -> bool {
+    phase == Some(cuteafd_ffi::expert_usage::UsagePhase::Decode)
+        && full_request
+        && rows >= rule.min_rows
+}
+
+/// One launch's routed rows: their count and how many requests they belong to.
+/// A wave is one request's rows only when `requests == 1`, which never
+/// re-routes (single-request and prefill waves stay bit-exact).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WaveRows {
+    pub rows: u32,
+    pub requests: u32,
+}
+impl WaveRows {
+    pub(crate) fn of(rows: &[ExpertRow]) -> Result<Self> {
+        use cuteafd_transport::ExpertV2SourceKind;
+        ensure!(
+            !rows.is_empty() && rows.len() <= 4096,
+            "invalid batch-route wave width"
+        );
+        // Prefill is the only kind that never re-routes: it is the phase the
+        // caller gates on, and its rows must never join a decode wave's core.
+        ensure!(
+            rows.iter().all(|row| row.kind != ExpertV2SourceKind::Prefill),
+            "batch-route wave carries prefill rows"
+        );
+        let mut requests: Vec<u64> = rows.iter().map(|row| row.request_id).collect();
+        requests.sort_unstable();
+        requests.dedup();
+        Ok(Self {
+            rows: rows.len() as u32,
+            requests: requests.len() as u32,
+        })
+    }
+}
 
 unsafe fn record_v41_routes(usage: Option<&cuteafd_ffi::expert_usage::ExpertUsage<'_>>,
     device: i32, layer: usize, ids: *const std::ffi::c_void, rows: usize,
@@ -71,7 +200,7 @@ pub(crate) struct BackboneRouterWeights<'a> {
     nvfp4: bool,
 }
 
-fn request_hidden_format(nvfp4: bool) -> (cuteafd_transport::ExpertV2Dtype, usize) {
+pub(crate) fn request_hidden_format(nvfp4: bool) -> (cuteafd_transport::ExpertV2Dtype, usize) {
     if nvfp4 {
         (cuteafd_transport::ExpertV2Dtype::Bf16, 10240)
     } else {
@@ -137,6 +266,16 @@ impl<'a> BackboneRouterWeights<'a> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.buffers[0].buffer.device_id == self.library.cuda_get_device()?, "router storage device/library differs");
         let capacity = storage.unit;
+        let batch_route = BatchRoute::from_env()?;
+        let batch_route_kernel = match batch_route {
+            Some(rule) => {
+                tracing::info!(keep = rule.keep, pool = rule.pool, min_rows = rule.min_rows,
+                    "V4.1 batch-aware expert re-routing armed (opt-in, lossy: decode waves of \
+                     >= 2 requests only)");
+                Some(self.library.v41_batch_route()?)
+            }
+            None => None,
+        };
         Ok(BackboneRouterWave {
             #[cfg(test)]
             private_stream: if PRIVATE_ALIAS.with(|flag| flag.get()) {
@@ -161,6 +300,9 @@ impl<'a> BackboneRouterWeights<'a> {
             graphs: LayerGraphs::new(self.library, super::graph_policy::max_decode_rows(), "deepseek_v41"),
             other_graphs: LayerGraphs::new(self.library, super::graph_policy::max_decode_rows(), "deepseek_v41"),
             full_request: true,
+            batch_route,
+            batch_route_kernel,
+            wave_rows: None,
             ready: None,
             origin: None,
             wait: std::cell::RefCell::new(crate::shared::memory::BlockingWait::new(self.library)),
@@ -445,6 +587,12 @@ pub(crate) struct BackboneRouterWave<'w, 'a> {
     graphs: LayerGraphs<'w, 'a, BackboneRouterWeights<'a>>,
     other_graphs: LayerGraphs<'w, 'a, BackboneRouterWeights<'a>>,
     full_request: bool,
+    /// Armed batch-aware re-routing rule (`CUTEAFD_DIAG_V41_BATCH_ROUTE`), else off.
+    batch_route: Option<BatchRoute>,
+    batch_route_kernel: Option<V41BatchRoute<'a>>,
+    /// The current launch's rows (request count and phase kinds), set by the
+    /// block path before `execute_ffn*`; never read when the rule is off.
+    wave_rows: Option<WaveRows>,
     ready: Option<u32>,
     origin: Option<QueryBinding>,
     /// The per-layer host wait (`--host-wait`: block spins briefly, then sleeps).
@@ -559,6 +707,70 @@ impl<'a> BackboneRouterWave<'_, 'a> {
     pub(crate) fn install_expert_usage(&mut self, usage: Option<Rc<cuteafd_ffi::expert_usage::ExpertUsage<'a>>>) {
         self.expert_usage = usage;
     }
+    /// Record which requests the next `execute_ffn*` covers, in row order. The
+    /// block path calls this for every layer with the same rows it passes to
+    /// the router; the rule needs the phase kinds and the request count for
+    /// its `>= 2 requests` trigger. Unused (and free) when the rule is off.
+    pub fn set_wave_rows(&mut self, rows: &[ExpertRow]) -> Result<()> {
+        self.wave_rows = if self.batch_route.is_some() {
+            Some(WaveRows::of(rows)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+    /// Whether this launch re-routes: the rule is armed, the wave is a decode
+    /// wave of remote layers (the only ones whose union costs Spark bytes), it
+    /// is at least `min_rows` wide and it holds two or more requests. Waves of
+    /// one request, prefill waves and local layers keep the router's own
+    /// selection bit-exactly.
+    fn batch_route_spec(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Option<BatchRoute> {
+        batch_route_gate(self.batch_route, phase, self.full_request, rows, self.wave_rows)
+    }
+    /// Require this launch's rows when the armed rule would apply to it: a
+    /// missing hook would silently disable the lever, so it is an error.
+    fn require_wave_rows(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
+        let Some(rule) = self.batch_route else { return Ok(()) };
+        if !batch_route_required(rule, phase, self.full_request, rows) {
+            return Ok(());
+        }
+        let wave = self.wave_rows.context(
+            "V4.1 batch route needs the wave's rows (set_wave_rows) before the router executes",
+        )?;
+        ensure!(wave.rows == rows, "batch-route wave rows differ from the block");
+        Ok(())
+    }
+    /// Apply the armed rule to this launch's selection, on the router's stream,
+    /// after the router graph (or eager launch) and before any consumer of the
+    /// route planes: the re-routed ids/weights are what the wave stages to the
+    /// Sparks. Outside the captured graph, so captured shapes never depend on
+    /// the rule and an unapplied wave enqueues nothing.
+    unsafe fn apply_batch_route(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
+        let Some(rule) = self.batch_route_spec(rows, phase) else { return Ok(()) };
+        let kernel = self.batch_route_kernel.as_ref().context("batch route kernel absent")?;
+        let names = BackboneRouterWeights::names(self.layer)?;
+        let bias = self.weights.tensors.get(&names[1])?;
+        let bias_vl = self.weights.tensors.get(&names[2])?;
+        // SAFETY: the router's selection for these rows completed earlier on
+        // this stream; scores/ids/routing are this wave's live outputs and the
+        // gate biases stay bound until the next rebind (which waits for this
+        // stream). The mask plane holds one byte per live row.
+        unsafe {
+            kernel.launch(
+                self.b(2),
+                bias,
+                bias_vl,
+                Some(self.b(1)),
+                self.b(3),
+                self.b(4),
+                rows as usize,
+                rule.keep,
+                rule.pool,
+                ROUTED_SCALE,
+                self.stream().raw,
+            )
+        }
+    }
     unsafe fn record_routes(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
         let (Some(usage), Some(phase)) = (&self.expert_usage, phase) else { return Ok(()); };
         let ids = self.b(3);
@@ -627,8 +839,12 @@ impl<'a> BackboneRouterWave<'_, 'a> {
     }
     unsafe fn execute_counted(&mut self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<RouterOutput<'_>> {
         self.validate(rows)?;
-        // The ring copy (if captured) completes with the host wait.
-        let launched = unsafe { self.enqueue(rows) }.and_then(|()| unsafe { self.record_routes(rows, phase) })
+        // The ring copy (if captured) completes with the host wait. The
+        // batch-aware rule (when armed and this wave qualifies) rewrites the
+        // selection before anything records or stages it.
+        let launched = unsafe { self.enqueue(rows) }
+            .and_then(|()| unsafe { self.apply_batch_route(rows, phase) })
+            .and_then(|()| unsafe { self.record_routes(rows, phase) })
             .and_then(|()| unsafe { self.ring_download(rows) });
         launched.and(self.synchronize())?;
         self.ready = Some(rows);
@@ -707,7 +923,9 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         // Device-read routes ([`Self::device_read`]): later stages join the
         // chain; the remote layer's collect is its host wait.
         let device_read = self.device_read();
-        launched.and_then(|()| unsafe { self.record_routes(rows, phase) })
+        launched
+            .and_then(|()| unsafe { self.apply_batch_route(rows, phase) })
+            .and_then(|()| unsafe { self.record_routes(rows, phase) })
             .and_then(|()| unsafe { self.ring_download(rows) })
             .and_then(|()| if device_read { unsafe { crate::shared::memory::chain::finish(self.stream().library, self.stream().raw) } }
                 else { self.synchronize() })
@@ -804,6 +1022,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
             "backbone router block input differs"
         );
         let rows = input.tokens.len() as u32;
+        self.require_wave_rows(rows, Some(phase))?;
         let executed = (|| unsafe {
             self.stage_inputs(input.values, image_mask)?;
             self.execute_selected(rows, Some(phase)).map(|_| ())
@@ -855,6 +1074,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
             "backbone router block input differs"
         );
         let rows = input.tokens.len() as u32;
+        self.require_wave_rows(rows, Some(phase))?;
         let cold = self.graphs.get_shape(self.layer, self.weights, rows).is_none();
         let launched = (|| unsafe {
             self.stage_inputs(input.values, image_mask)?;
@@ -862,6 +1082,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
             let library = self.stream().library; let stream = self.stream().raw;
             if crate::shared::decode_graph::census::dispatch(library, stream, c"layer_row", rows as usize,
                 graph, || self.enqueue(rows))? { self.graphs.record_launch(); }
+            self.apply_batch_route(rows, Some(phase))?;
             self.record_routes(rows, Some(phase))
         })();
         if let Err(error) = launched { self.synchronize()?; return Err(error); }
@@ -950,7 +1171,7 @@ impl Drop for BackboneRouterWave<'_, '_> {
 
 /// The next native expert request id (one process-wide sequence, so every
 /// remote request is distinct).
-fn next_request_id() -> Result<u64> {
+pub(crate) fn next_request_id() -> Result<u64> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -958,6 +1179,7 @@ fn next_request_id() -> Result<u64> {
 }
 
 /// Scheduler metadata in exactly the block's token order.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ExpertRow {
     pub request_id: u64,
     pub position: u64,
@@ -1402,5 +1624,268 @@ mod shared_storage_tests {
     #[ignore = "requires snapshot, native library and CUDA"]
     fn router_private_streams_and_aliased_planes_clobber_gated_run() -> Result<()> {
         for _ in 0..3 { run(false)?; } Ok(())
+    }
+}
+
+/// Host model of `cuteafd_v41_batch_route` (the OEA rule), used by the CPU
+/// tests and as the readable specification of the device kernel.
+#[cfg(test)]
+pub(crate) mod batch_route_reference {
+    /// Re-route one wave in place. `scores` is `[rows, experts]` of activated
+    /// sqrtsoftplus scores (bias excluded), `bias` is `[experts]`; `ids` and
+    /// `routing` are `[rows, 6]`. Keeps each row's top `keep` picks, prefers
+    /// experts of the wave's core (the union of every row's top `keep`) among
+    /// the row's top `pool` by biased score, in rank order, then falls back to
+    /// the row's own ranks. Weights are the rank-order renormalisation the
+    /// router uses, times `scale`.
+    pub(super) fn reroute(
+        experts: usize,
+        scores: &[f32],
+        bias: &[f32],
+        ids: &mut [[u32; 6]],
+        routing: &mut [[f32; 6]],
+        keep: usize,
+        pool: usize,
+        scale: f32,
+    ) {
+        let rows = ids.len();
+        assert!(keep >= 1 && keep < 6 && (6..=12).contains(&pool) && scores.len() == rows * experts);
+        let rank = |row: usize| -> Vec<u32> {
+            let mut order: Vec<u32> = (0..experts as u32).collect();
+            order.sort_by(|&a, &b| {
+                let ka = scores[row * experts + a as usize] + bias[a as usize];
+                let kb = scores[row * experts + b as usize] + bias[b as usize];
+                kb.partial_cmp(&ka).unwrap().then(a.cmp(&b))
+            });
+            order
+        };
+        let mut core = vec![false; experts];
+        for row in 0..rows {
+            for &expert in &rank(row)[..keep] {
+                core[expert as usize] = true;
+            }
+        }
+        for row in 0..rows {
+            let order = rank(row);
+            let mut chosen = [0u32; 6];
+            let mut weight = [0f32; 6];
+            let mut count = 0;
+            for &expert in &order[..keep] {
+                chosen[count] = expert;
+                weight[count] = scores[row * experts + expert as usize];
+                count += 1;
+            }
+            let mut used = vec![false; pool];
+            for (index, &expert) in order.iter().enumerate().take(pool).skip(keep) {
+                if count == 6 {
+                    break;
+                }
+                if core[expert as usize] {
+                    chosen[count] = expert;
+                    weight[count] = scores[row * experts + expert as usize];
+                    count += 1;
+                    used[index] = true;
+                }
+            }
+            for (index, &expert) in order.iter().enumerate().take(pool).skip(keep) {
+                if count == 6 {
+                    break;
+                }
+                if used[index] {
+                    continue;
+                }
+                chosen[count] = expert;
+                weight[count] = scores[row * experts + expert as usize];
+                count += 1;
+            }
+            let mut total = 0f32;
+            for value in weight {
+                total += value;
+            }
+            for ((id, weight_out), (&expert, &score)) in ids[row]
+                .iter_mut()
+                .zip(routing[row].iter_mut())
+                .zip(chosen.iter().zip(weight.iter()))
+            {
+                *id = expert;
+                *weight_out = score / (total + 1e-20) * scale;
+            }
+        }
+    }
+
+    /// A skewed synthetic wave: `hot` experts carry most of the mass, the rest
+    /// is uniform noise, and each row's selection is the router's top-6 by
+    /// biased score with the router's own weights. `requests` is reported only
+    /// to mirror the harness; the rule itself does not read it.
+    pub(super) fn wave(rows: usize, hot: usize, seed: u32) -> (Vec<f32>, Vec<f32>, Vec<[u32; 6]>, Vec<[f32; 6]>) {
+        const EXPERTS: usize = 384;
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let bias: Vec<f32> = (0..EXPERTS).map(|_| (next() - 0.5) * 0.05).collect();
+        let mut scores = vec![0f32; rows * EXPERTS];
+        let mut ids = vec![[0u32; 6]; rows];
+        let mut routing = vec![[0f32; 6]; rows];
+        for row in 0..rows {
+            for expert in 0..EXPERTS {
+                let mass = if expert < hot { 2.5 * (1.0 - expert as f32 / hot as f32) } else { 0.0 };
+                scores[row * EXPERTS + expert] = mass + next();
+            }
+            let mut order: Vec<u32> = (0..EXPERTS as u32).collect();
+            order.sort_by(|&a, &b| {
+                let ka = scores[row * EXPERTS + a as usize] + bias[a as usize];
+                let kb = scores[row * EXPERTS + b as usize] + bias[b as usize];
+                kb.partial_cmp(&ka).unwrap().then(a.cmp(&b))
+            });
+            let mut selected = [0f32; 6];
+            for slot in 0..6 {
+                ids[row][slot] = order[slot];
+                selected[slot] = scores[row * EXPERTS + order[slot] as usize];
+            }
+            let mut total = 0f32;
+            for value in selected {
+                total += value;
+            }
+            for slot in 0..6 {
+                routing[row][slot] = selected[slot] / (total + 1e-20) * super::ROUTED_SCALE;
+            }
+        }
+        (scores, bias, ids, routing)
+    }
+
+    pub(super) fn union(ids: &[[u32; 6]]) -> usize {
+        let mut seen: Vec<u32> = ids.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    }
+}
+
+#[cfg(test)]
+mod batch_route_tests {
+    use super::batch_route_reference::{reroute, union, wave};
+    use super::{BatchRoute, WaveRows, BATCH_ROUTE_ENV, ROUTED_SCALE};
+
+    #[test]
+    fn parser_arms_only_a_valid_rule() {
+        assert_eq!(BatchRoute::parse("").unwrap(), None);
+        assert_eq!(BatchRoute::parse("off").unwrap(), None);
+        assert_eq!(BatchRoute::parse("0").unwrap(), None);
+        assert_eq!(
+            BatchRoute::parse("4,12,9").unwrap(),
+            Some(BatchRoute { keep: 4, pool: 12, min_rows: 9 })
+        );
+        assert_eq!(
+            BatchRoute::parse(" 3 , 8 , 16 ").unwrap(),
+            Some(BatchRoute { keep: 3, pool: 8, min_rows: 16 })
+        );
+        for bad in ["4,12", "4,12,9,1", "6,12,9", "0,12,9", "4,5,9", "4,13,9", "4,12,1", "x,12,9"] {
+            assert!(BatchRoute::parse(bad).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(BATCH_ROUTE_ENV, "CUTEAFD_DIAG_V41_BATCH_ROUTE");
+    }
+
+    #[test]
+    fn wave_rows_count_requests_and_reject_non_decode_rows() {
+        use cuteafd_transport::ExpertV2SourceKind;
+        let row = |request_id: u64, kind| super::ExpertRow { request_id, position: 0, kind };
+        let decode = ExpertV2SourceKind::Decode;
+        assert_eq!(
+            WaveRows::of(&[row(7, decode), row(7, ExpertV2SourceKind::MtpVerify), row(8, decode)]).unwrap(),
+            WaveRows { rows: 3, requests: 2 }
+        );
+        // The internal bench path's decode rows re-route like served decode.
+        assert_eq!(
+            WaveRows::of(&[row(7, ExpertV2SourceKind::Benchmark), row(8, ExpertV2SourceKind::Benchmark)])
+                .unwrap()
+                .requests,
+            2
+        );
+        assert_eq!(WaveRows::of(&[row(7, decode), row(7, decode)]).unwrap().requests, 1);
+        assert!(WaveRows::of(&[row(7, ExpertV2SourceKind::Prefill)]).is_err());
+        assert!(WaveRows::of(&[]).is_err());
+    }
+
+    #[test]
+    fn gate_keeps_single_request_prefill_local_and_narrow_waves_bit_exact() {
+        use super::batch_route_gate;
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        let rule = Some(BatchRoute { keep: 4, pool: 12, min_rows: 9 });
+        let multi = Some(WaveRows { rows: 15, requests: 3 });
+        // The only applying cell.
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, multi), rule);
+        // One request of 15 rows (e.g. a long verify wave) must not move.
+        let single = Some(WaveRows { rows: 15, requests: 1 });
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, single), None);
+        // Prefill (both by phase and by a wave that names no decode rows).
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Prefill), true, 15, multi), None);
+        // A local (5090) layer costs no Spark bytes.
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), false, 15, multi), None);
+        // Narrow wave, and a wave that is wider than the launch (stale descriptor).
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 8, Some(WaveRows { rows: 8, requests: 3 })), None);
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, Some(WaveRows { rows: 16, requests: 3 })), None);
+        // Raw/test launches carry no phase or no descriptor.
+        assert_eq!(batch_route_gate(rule, None, true, 15, multi), None);
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, None), None);
+        // Disarmed.
+        assert_eq!(batch_route_gate(None, Some(UsagePhase::Decode), true, 15, multi), None);
+    }
+
+    #[test]
+    fn reroute_shrinks_the_union_and_keeps_the_kept_picks() {
+        let (scores, bias, mut ids, mut routing) = wave(15, 24, 7);
+        let before = union(&ids);
+        let kept: Vec<[u32; 4]> = ids.iter().map(|row| [row[0], row[1], row[2], row[3]]).collect();
+        reroute(384, &scores, &bias, &mut ids, &mut routing, 4, 12, ROUTED_SCALE);
+        let after = union(&ids);
+        assert!(after < before, "union {before} -> {after}");
+        assert!(
+            (after as f64) <= (before as f64) * 0.8,
+            "expected a clear union cut, {before} -> {after}"
+        );
+        for (row, kept) in ids.iter().zip(kept) {
+            assert_eq!(&row[..4], &kept[..], "kept picks moved");
+        }
+    }
+
+    #[test]
+    fn reroute_weights_renormalise_and_ids_stay_distinct() {
+        let (scores, bias, mut ids, mut routing) = wave(24, 24, 11);
+        reroute(384, &scores, &bias, &mut ids, &mut routing, 3, 8, ROUTED_SCALE);
+        for row in 0..ids.len() {
+            let mut unique = ids[row];
+            unique.sort_unstable();
+            let mut distinct = unique.to_vec();
+            distinct.dedup();
+            assert_eq!(distinct.len(), 6, "row {row} repeats an expert");
+            let total: f32 = routing[row].iter().sum();
+            assert!((total - ROUTED_SCALE).abs() <= 1e-5, "row {row} weighs {total}");
+            // Every weight shares one denominator: score[slot] / weight[slot]
+            // is the same for all six slots of a row.
+            let ratio = |slot: usize| {
+                scores[row * 384 + ids[row][slot] as usize] / routing[row][slot]
+            };
+            for slot in 1..6 {
+                let (a, b) = (ratio(0), ratio(slot));
+                assert!((a - b).abs() <= 1e-3 * a.abs().max(1.0), "row {row} slot {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_request_waves_are_invariant() {
+        // Two identical rows (one request's verified rows): the core is the
+        // row's own top-4 and its ranks 5..12 are already in rank order, so
+        // nothing moves and the weights stay the router's own bits.
+        let (scores, bias, ids, routing) = wave(1, 24, 3);
+        let mut ids = vec![ids[0]; 2];
+        let mut routing = vec![routing[0]; 2];
+        let scores: Vec<f32> = scores.iter().copied().chain(scores.iter().copied()).collect();
+        let (expected_ids, expected_routing) = (ids.clone(), routing.clone());
+        reroute(384, &scores, &bias, &mut ids, &mut routing, 4, 12, ROUTED_SCALE);
+        assert_eq!(ids, expected_ids);
+        assert_eq!(routing, expected_routing);
     }
 }

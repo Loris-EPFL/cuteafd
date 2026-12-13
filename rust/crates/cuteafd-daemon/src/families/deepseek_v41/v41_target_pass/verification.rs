@@ -74,6 +74,10 @@ pub(crate) trait VerificationTarget<'a>: TargetCache<'a> {
     fn poll_cache_commit(&self) -> Result<bool>;
     fn abort_cache_commit(&mut self, requests: &mut Requests<'a>) -> Result<()>;
     fn discard(&mut self, batch: &mut RequestBatch) -> Result<()>;
+    /// This pass's half of the merged same-layer Spark wave, if installed
+    /// (`CUTEAFD_DIAG_V41_LANE_MERGE`). The independent lane loop gates its
+    /// rounds on it; a pass without merged waves returns `None`.
+    fn lane_merge(&self) -> Option<crate::families::deepseek_v41::v41_backbone_lane::LaneMerge<'a>> { None }
 }
 
 impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
@@ -129,6 +133,9 @@ impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
         TargetPass::abort_cache_commit(self, requests)
     }
     fn discard(&mut self, batch: &mut RequestBatch) -> Result<()> { TargetPass::discard(self, batch) }
+    fn lane_merge(&self) -> Option<crate::families::deepseek_v41::v41_backbone_lane::LaneMerge<'a>> {
+        TargetPass::lane_merge_handle(self)
+    }
 }
 
 impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {

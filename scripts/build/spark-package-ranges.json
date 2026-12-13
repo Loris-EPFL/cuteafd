@@ -133,6 +133,29 @@
         "legacy_unit_columns": 32
       }
     },
+    "v41:exl3": {
+      "intermediate": 2304,
+      "minimum": 2,
+      "maximum": 2,
+      "basis": "planner",
+      "worlds": [
+        2
+      ],
+      "checkpoints": [
+        {
+          "model": "Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw",
+          "revision": "45ee5d0fd106c94a3d77f721e09cbb2f50e5a16b",
+          "routed_expert_bytes": 196034088960
+        }
+      ],
+      "native_layout": {
+        "unit_columns": 128,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 128,
+        "legacy_unit_columns": 128
+      }
+    },
     "dsv4f:mxfp4": {
       "intermediate": 2048,
       "minimum": 2,

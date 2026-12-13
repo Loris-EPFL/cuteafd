@@ -304,6 +304,8 @@ def install_package(source: Path, output: Path) -> None:
 # experts, top-k). The names match cuteafd_core::ExpertGeometry::family.
 GEOMETRIES = {
     'dsv4p': (7168, 3072, 384, 6),
+    # DeepSeek V4.1 Flash: SwiGLU clamped at 10, hybrid K2/K3 MUL1 routed experts.
+    'v41': (5120, 2304, 384, 6),
     'glm': (6144, 2048, 256, 8),
     # GLM 5.3 Flash (glm5_next): 288 experts, SwiGLU clamped at 10.
     'glmf': (4096, 2048, 288, 8),
@@ -345,11 +347,39 @@ def swiglu_limit(geometry: str) -> float | None:
     return SWIGLU_LIMITS.get(geometry, 10.0)
 
 
-def route_block(geometry: str, capacity: int, role: str) -> int:
+def route_block_table(spec: str | None) -> dict[int, int]:
+    """Parse `CAP=BLOCKS[,CAP=BLOCKS]` into {capacity: block rows}."""
+    table: dict[int, int] = {}
+    for item in (part.strip() for part in (spec or '').split(',')):
+        if not item:
+            continue
+        capacity, sep, blocks = item.partition('=')
+        if not sep or not capacity.isdigit() or not blocks.isdigit():
+            raise ValueError(f'EXL3 route block override must be CAP=BLOCKS, got: {item!r}')
+        table[int(capacity)] = int(blocks)
+    return table
+
+
+def route_block_override(capacity: int, table: dict[int, int] | None = None) -> int | None:
+    """Operator A/B: the packed-route M block this capacity was asked to use.
+
+    Applies to the cooperative decode exports and the warp-specialized prefill
+    exports alike. Row grouping only, so the products and sums are unchanged;
+    the exporter still validates the block against the kernel class. The CMake
+    rule passes the table it stamped (`--route-blocks`); a direct CLI build
+    falls back to CUTEAFD_EXL3_ROUTE_BLOCKS.
+    """
+    if table is None:
+        table = route_block_table(os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS'))
+    return table.get(capacity)
+
+
+def route_block(geometry: str, capacity: int, role: str, *,
+                table: dict[int, int] | None = None) -> int:
     """Cooperative decode and the remaining V4 Pro/Kimi prefill recipes."""
-    override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
-    if str(capacity) in override:
-        return int(override[str(capacity)])
+    explicit = route_block_override(capacity, table)
+    if explicit is not None:
+        return explicit
     if role == 'coordinator':
         if geometry == 'dsv4p' and capacity == 2048:
             return 64
@@ -481,6 +511,12 @@ def coordinator_ws_cell(geometry: str, role: str, width: int, capacity: int) -> 
 
 # Ordinary GB10 prefill cells qualified against shipped family controls (#762).
 SPARK_WS_CELLS = {
+    # V4.1 Flash TP2 rank width 1152: the GB10 Spark duel measured the
+    # 192-wide FC1 tile with dynamic claims over the 128-wide default
+    # (V4.1 K3/K4 arms; the tile is a width/capacity choice, not a tier one).
+    # Only the exported TP2 world is restored here; other V4.1 widths have no
+    # package in spark-package-ranges.json and would be a dead recipe.
+    ('v41', 1152): dict(dynamic=True, tile=(64, 192, 64, 256)),
     ('qwen4', 640): dict(dynamic=False, tile=(64, 128, 64, 128)),
     ('qwen4', 384): dict(dynamic=True, tile=(64, 192, 64, 256)),
     ('qwen4', 256): dict(dynamic=False, tile=(64, 256, 64, 256)),
@@ -882,6 +918,96 @@ def default_decode_schedule(geometry: str, role: str, profile: str,
     return None
 
 
+# Operator A/B knobs for the Spark decode capacities (1..80). A serving decode
+# row always runs one of the compiled decode exports, and the two knobs below
+# only change its memory schedule and its residency: both keep every product,
+# sum and load, so the output is bit-identical (the pinned kernel documents
+# these as memory-only options). They stay unset by default, so a build without
+# them is byte-for-byte the packaged control. They arrive as explicit
+# --decode-schedule/--decode-occupancy flags: the CMake rule reads its two
+# operator variables at configure time, stamps them and passes the same values on
+# the export command line, so the package and its record cannot diverge. A direct
+# CLI build states them the same way.
+# Alias for the one schedule measured on GB10 (1.6-7.3% shorter calls at
+# 1-80 rows, benchmark_glmf_decode_schedule.py); the next-tile and phase
+# prefetches measured slower on their own there.
+DECODE_SCHEDULE_ALIASES = {'evict-first': PURE_EVICT_FIRST, 'evict_first': PURE_EVICT_FIRST}
+
+
+def decode_schedule_override(spec: str | None) -> str | None:
+    """Schedule stamped on every decode capacity, or None to keep the package.
+
+    Grammar: a preset name (`gb10`), a `l2/pf1/pf2/pdl` option list, the
+    `evict-first` alias, or `default` to force the no-option control (dropping
+    a measured hint a family would otherwise carry). The pinned
+    `parse_decode_schedule` owns legality; this only resolves the alias so the
+    same bytes reach the exporter whichever spelling an operator typed.
+    """
+    if spec is None or not spec.strip():
+        return None
+    spec = spec.strip()
+    return DECODE_SCHEDULE_ALIASES.get(spec, spec)
+
+
+def decode_occupancy(values: str | None, capacities: list[int]) -> dict[int, int]:
+    """`CAP=BLOCKS` pairs (`CAP` is `all` or a `+`-joined capacity list) to the
+    decode capacities they apply to. Two CTAs per SM is a residency change only
+    (same whole-tile schedule, same K reduction); the pinned residency check
+    still rejects a tile whose thread budget cannot hold two CTAs, so a scoped
+    list is how an operator keeps a wider decode capacity on one CTA.
+    """
+    if values is None or not values.strip():
+        return {}
+    selected: dict[int, int] = {}
+    for item in (part.strip() for part in values.split(',')):
+        if not item:
+            raise ValueError(f'EXL3 decode occupancy has an empty entry: {values!r}')
+        targets, sep, blocks = item.partition('=')
+        if not sep or not blocks.isdigit() or int(blocks) not in (1, 2):
+            raise ValueError(f'EXL3 decode occupancy must be CAP=1|2, got: {item!r}')
+        if targets == 'all':
+            rows = [capacity for capacity in capacities if capacity <= 80]
+            if not rows:
+                raise ValueError('EXL3 decode occupancy all= matched no decode capacity')
+        else:
+            try:
+                requested = [int(part) for part in targets.split('+')]
+            except ValueError:
+                raise ValueError(f'EXL3 decode occupancy capacities must be integers: {item!r}') from None
+            if len(set(requested)) != len(requested):
+                raise ValueError(f'EXL3 decode occupancy repeats a capacity: {item!r}')
+            rows = sorted(requested)
+            unknown = [row for row in rows if row not in capacities]
+            if unknown:
+                raise ValueError(f'EXL3 decode occupancy names capacities that are not packaged: '
+                                 f'{unknown} (selected: {capacities})')
+            if any(row > 80 for row in rows):
+                raise ValueError(f'EXL3 decode occupancy applies to decode capacities only: {item!r}')
+        overlap = set(selected) & set(rows)
+        if overlap:
+            raise ValueError(f'duplicate EXL3 decode occupancy for {sorted(overlap)}')
+        selected.update({row: int(blocks) for row in rows})
+    return selected
+
+
+def decode_recipe(capacity: int, options: dict, *,
+                  schedule: str | None = None, blocks: int | None = None) -> dict:
+    """Apply the operator's decode-only recipe to one default export's options."""
+    if capacity > 80:
+        return options
+    recipe = dict(options)
+    if schedule is not None:
+        if schedule == 'default':
+            recipe.pop('decode_schedule', None)
+        else:
+            # Resolve here too, so a direct caller cannot record an alias the
+            # worker would have to know about.
+            recipe['decode_schedule'] = DECODE_SCHEDULE_ALIASES.get(schedule, schedule)
+    if blocks is not None:
+        recipe['blocks_per_sm'] = blocks
+    return recipe
+
+
 def decode_schedule_variants(geometry: str, role: str, profile: str,
                              capacity: int) -> list[tuple[str, dict]]:
     """(name, export options) of every decode-schedule variant of one export."""
@@ -903,12 +1029,12 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
 
 
 def shard_profiles(geometry: str, role: str) -> list[tuple]:
-    """Profiles of a non-V4.1 geometry: whole H128 blocks of the intermediate per
-    rank (the first ranks own any extra block, as the Rust loader partitions),
-    one export per distinct width shared by the ranks that carry it. TP6 of
-    2048 (GLM 5.3, GLM 5.3 Flash): 3, 3, 3, 3, 2, 2 blocks -> tp6-width384
-    for ranks 0-3 and tp6-width256 for ranks 4-5 (no padding: each rank runs
-    the export of its own width)."""
+    """Whole H128 blocks of the intermediate per rank (the first ranks own any
+    extra block, as the Rust loader partitions), one export per distinct width
+    shared by the ranks that carry it. TP6 of 2048 (GLM 5.3, GLM 5.3 Flash):
+    3, 3, 3, 3, 2, 2 blocks -> tp6-width384 for ranks 0-3 and tp6-width256 for
+    ranks 4-5 (no padding: each rank runs the export of its own width). V4.1
+    Flash TP2 (intermediate 2304) splits 9/9 blocks into width 1152."""
     _hidden, intermediate, experts, topk = GEOMETRIES[geometry]
     blocks = intermediate // 128
     if role != 'spark':
@@ -1229,6 +1355,23 @@ def build(args: argparse.Namespace) -> None:
         destination for *_, destinations in companions for destination in destinations})
     profiles += companions
     tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry)
+    route_blocks_spec = getattr(args, 'route_blocks', None)
+    if route_blocks_spec in (None, ''):
+        route_blocks_spec = os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS')
+    route_blocks = route_block_table(route_blocks_spec)
+    # The CMake rule passes the recipe it stamped on its config key, so the value
+    # a warm build tree re-exports is the value it recorded.
+    decode_schedule = decode_schedule_override(getattr(args, 'decode_schedule', None))
+    decode_blocks = decode_occupancy(getattr(args, 'decode_occupancy', None), capacities)
+    raw_stages = getattr(args, 'ws_input_stages', None)
+    ws_stages = int(raw_stages) if raw_stages not in (None, '') else None
+    if ws_stages is not None and ws_stages not in range(2, 7):
+        raise ValueError(f'EXL3 warp-specialized input stages must be 2..6, got {ws_stages}')
+    # These options were measured on GB10 only, and the Spark build's AOT SM count
+    # is the live device's 48; the coordinator tree compiles for 188 SMs and can
+    # run on a smaller card, so a grid multiplier there is unproven. Fail closed.
+    if (decode_schedule is not None or decode_blocks or ws_stages is not None) and args.role != 'spark':
+        raise ValueError('EXL3 decode schedule/occupancy and WS-stage recipes are Spark-only')
     # Import the source-pinned compiler only for builds, never package checks.
     pinned_sparkinfer = _pinned_sparkinfer_module()
     if codebook == 'mul1' and hasattr(pinned_sparkinfer, 'require_routed_mul1'):
@@ -1259,7 +1402,7 @@ def build(args: argparse.Namespace) -> None:
                 if tile is not None:
                     options['tile'] = tile
                 options['hidden'] = hidden
-                block = route_block(geometry, capacity, args.role)
+                block = route_block(geometry, capacity, args.role, table=route_blocks)
                 # Coordinator Kimi retains its independently qualified K2/K3 recipe.
                 ws = compact_ws or (not compact and len(args.bits) == 2
                                     and warp_specialized(geometry, args.role, width, capacity)
@@ -1268,6 +1411,14 @@ def build(args: argparse.Namespace) -> None:
                 if ws:
                     block = (compact_block if compact_block is not None
                              else ws_route_block(geometry, args.role, width, capacity))
+                    # The documented operator override is authoritative for
+                    # prefill too; the WS kernel needs a 16+ row block.
+                    explicit = route_block_override(capacity, route_blocks)
+                    if explicit is not None:
+                        if explicit not in (16, 32, 64):
+                            raise ValueError('EXL3 warp-specialized route block must be 16, 32 or 64, '
+                                             f'got {explicit} at m{capacity}')
+                        block = explicit
                 if block != 8:
                     options['route_block'] = block
                 if ws:
@@ -1277,6 +1428,10 @@ def build(args: argparse.Namespace) -> None:
                     if (stages := ws_input_stages(geometry, args.role, width, capacity,
                                                  compact=compact_ws)) is not None:
                         options['ws_input_stages'] = stages
+                    if ws_stages is not None:
+                        # Latency hiding only; the kernel documents the input-row
+                        # ring depth as bit-identical.
+                        options['ws_input_stages'] = ws_stages
                     options.update(ws_tiling_options(
                         geometry, args.role, profile, width, capacity, args.bits, codebook,
                         expected_compute, compact=compact_ws, requested=requested))
@@ -1294,6 +1449,12 @@ def build(args: argparse.Namespace) -> None:
                 if (schedule_hint := default_decode_schedule(
                         geometry, args.role, profile, capacity, args.bits)) is not None:
                     default_options = {**default_options, 'decode_schedule': schedule_hint}
+                # The operator's A/B recipe lands on the default export only: a
+                # named schedule variant already carries its own options, and
+                # changing it would compare two knobs at once.
+                default_options = decode_recipe(capacity, default_options,
+                                                schedule=decode_schedule,
+                                                blocks=decode_blocks.get(capacity))
                 exports = [(None, default_options)]
                 for schedule, schedule_options in ([] if compact else decode_schedule_variants(
                         geometry, args.role, profile, capacity)):
@@ -1422,6 +1583,20 @@ def main() -> None:
                         help='Opt-in tile override PROFILE=CAPACITIES:FC1_K,FC1_N,FC2_K,FC2_N '
                              '(CAPACITIES is all or 16+80) for a controlled A/B, for example '
                              'tp3-width768=16:64,256,64,256; default is the B12x per-capacity policy')
+    create.add_argument('--decode-schedule',
+                        help='Spark decode capacities only: evict-first, a preset name or a '
+                             'l2/pf1/pf2/pdl option list. Empty keeps the packaged schedule; the '
+                             'CMake rule passes the value it stamped on the config key.')
+    create.add_argument('--decode-occupancy',
+                        help='Spark decode capacities only: CAP=1|2[,CAP=1|2] where CAP is all or a '
+                             '+-joined capacity list. Empty keeps the packaged residency.')
+    create.add_argument('--ws-input-stages',
+                        help='Spark prefill only: 2..6 input-row ring stages for the '
+                             'warp-specialized exports. Empty keeps the packaged depth.')
+    create.add_argument('--route-blocks',
+                        help='CAP=BLOCKS[,CAP=BLOCKS] packed-route M block per capacity '
+                             '(decode and prefill). Empty keeps the packaged blocks and '
+                             'falls back to CUTEAFD_EXL3_ROUTE_BLOCKS.')
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,256,1024,2048,2752,4096')

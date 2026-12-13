@@ -259,7 +259,10 @@ impl<'a> BackboneSharedWave<'_, 'a> {
         self.window.apply(self.storage.input.buffer, 10240)
     }
     fn result(&self) -> CuteafdDeviceBuffer { self.window.apply(self.storage.result.buffer, 10240) }
-    fn synchronize(&self) -> Result<()> {
+    /// Wait for this wave's queued stream work on the host. The merged
+    /// cross-lane wave (`CUTEAFD_DIAG_V41_LANE_MERGE`) uses it so the other
+    /// lane's reduce reads the follow lane's shared contribution complete.
+    pub(crate) fn synchronize(&self) -> Result<()> {
         unsafe { self.stream().library.cuda_stream_synchronize(self.stream().raw) }
     }
     fn invalidate(&mut self) {

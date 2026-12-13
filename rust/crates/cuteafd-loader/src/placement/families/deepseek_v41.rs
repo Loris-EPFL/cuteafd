@@ -181,6 +181,12 @@ pub fn expert_cost(
         matches!(world, 1 | 2) && rank < world && layer < 40,
         "invalid V4.1 RTX expert selection"
     );
+    // EXL3 routed experts keep their validation in the manifest: resident arena
+    // bytes per rank, and no native staging contract (`stored` is unused).
+    if let Some(exl3) = catalog.exl3() {
+        let residency = exl3.residency(crate::V41Exl3Layer::Backbone(layer), world, rank)?;
+        return Ok(Bytes2 { resident: residency.device_arena_layout()?.1 as u64, staging: 0 });
+    }
     let selection = if world == 1 {
         crate::V41ExpertSelection::BackboneFull { layer, expert: 0 }
     } else {
@@ -249,7 +255,7 @@ pub fn expert_inventory(
 }
 
 /// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`).
-fn expert_workspace(
+pub(crate) fn expert_workspace(
     catalog: &crate::OfficialV41Catalog,
     programs: &std::path::Path,
     rows: u64,
@@ -270,6 +276,25 @@ fn expert_workspace(
     let role = if local { "rtx_backbone" } else { "rtx_tp2" };
     // A compiled capacity on one RTX (the caller covers live rows); TP2 rows.
     let capacity = rows;
+    // EXL3 routed experts: residency from the manifest, workspace from the
+    // installed RTX package (same owners the engine allocates), no native staging.
+    if catalog.exl3().is_some() {
+        let experts = crate::placement::rtx_onboard::expert_costs(catalog, !local)?;
+        let requests = crate::placement::rtx_onboard::expert_workspace_requests(
+            catalog, Some(programs), capacity, gpus, "v41")?;
+        let (plane, owners) = requests.split_last()
+            .context("EXL3 RTX workspace requests carry no output plane")?;
+        // A TP1 local lane retains a BF16 family-facing routed plane
+        // (`shared/experts/local.rs::exl3_device_bytes`: capacity * row_bytes);
+        // the shared request list prices the TP2 executor's F32 plane.
+        let plane = if local {
+            capacity.checked_mul(shape.hidden as u64).and_then(|bytes| bytes.checked_mul(2))
+                .context("EXL3 local routed plane overflow")?
+        } else { *plane };
+        let workspace = owners.iter().try_fold(plane, |sum, bytes| sum.checked_add(*bytes)
+            .context("V4.1 EXL3 RTX workspace overflow"))?;
+        return Ok((experts, workspace));
+    }
     let (stored, routed) = {
         let format = if catalog.nvfp4().is_some() {
             "nvfp4"
@@ -334,6 +359,13 @@ fn expert_workspace(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok((experts, lane))
+}
+
+/// Per-layer EXL3 RTX residency of a hybrid catalog, without an installed
+/// package: the manifest's whole and TP2-half arenas.
+pub(crate) fn exl3_expert_costs(catalog: &crate::OfficialV41Catalog, tp2: bool) -> anyhow::Result<Vec<ExpertCost>> {
+    anyhow::ensure!(catalog.exl3().is_some(), "V4.1 EXL3 expert costs need a routed EXL3 catalog");
+    crate::placement::rtx_onboard::expert_costs(catalog, tp2)
 }
 
 pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<u64> {

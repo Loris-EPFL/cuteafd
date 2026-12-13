@@ -520,6 +520,35 @@ release_deployment_spark_roles() {
     release_spark_role_budget "$deployment" "$rank" >/dev/null || return 1
   done
 }
+# Recipe registration is not proof that a seal or image contains the package
+# roots and layouts the planner required: ask each Spark before any service is
+# changed. A WIP slot stages its own packages; a release image carries them at
+# /opt/cuteafd/lib. Both roles use the same CPU-only reader.
+release_preflight_spark_packages() {
+  local deployment="$1" family="$2" spark_image="$3"
+  shift 3
+  local requirements host rank identity package_command
+  local root="${repo_root:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  requirements="$(jq -c '.artifact_requirements.spark_packages // {}' <<<"$deployment")"
+  [[ "$requirements" != '{}' ]] || return 0
+  for rank in "$@"; do
+    host="$(get "SPARK_${rank}_HOST")"
+    identity="$family $host image $spark_image"
+    if [[ -n "$wip_slot" ]]; then
+      # Each Spark resolves its own root: its container's /wip mount (running or
+      # stopped, so a slot sealed before the move still resolves), else WIP_ROOT or
+      # the default under its own cache root; the coordinator's HOME need not be the Spark's.
+      printf -v package_command 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - %q %q "${root:-%s}/slots/%s/spark-expert/workspace/.cuteafd-wip"' \
+        '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' "$wip_spark_container" \
+        "$requirements" "$identity slot $wip_slot" "$wip_remote_root_default" "$wip_slot"
+    else
+      printf -v package_command '%q ' docker run --rm --network none -i --entrypoint python3 "$spark_image" - "$requirements" "$identity"
+    fi
+    timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "$package_command" < "$root/scripts/launch/preflight-spark-packages.py" ||
+      release_die "$host is missing deployment Spark packages (before startup)"
+  done
+}
+
 release_spark_role_has_experts() {
   jq -e --argjson rank "$2" '.spark_roles[] | select(.rank == $rank) | .experts == true' <<<"$1" >/dev/null
 }
@@ -601,6 +630,7 @@ EXPERT_PORT
 FP8_PREFILL
 GATEWAY
 HOST_CACHE_BYTES
+HOT_EXPERTS
 HOST_ISA
 HTTP_QUEUE_DEPTH
 HTTP_QUEUE_WAIT_MS

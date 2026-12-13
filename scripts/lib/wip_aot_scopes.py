@@ -559,6 +559,11 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_V41_AOT'] = 'ON'
             if count != 4 and count in native_spark_artifacts('v41'):
                 roles.add('tp' + str(count))
+            model = str(values.get('MODEL_ID') or values.get('MODEL') or '')
+            if model_id_format(model) == 'exl3' or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3':
+                scopes.add('v41:exl3-k23' + exl3_codebook_suffix(family, values))
+                if count:
+                    counts.add(f'v41={count}')
         if family in VISION_ATTENTION_FAMILIES and values.get('VISION', 'auto') != 'off':
             env['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
         if family == 'deepseek_v4':

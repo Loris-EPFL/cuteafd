@@ -428,11 +428,13 @@ if(CUTEAFD_ENABLE_CUDA)
     shared/cuda/expert_pack.cu
     shared/cuda/exl3_wire.cu
     shared/cuda/route_reduce.cu
+    shared/cuda/v41_route_mask.cu
     shared/cuda/expert_usage.cu
     families/deepseek_v41/cuda/engram.cu
     families/deepseek_v41/cuda/v41_dspark.cu
     families/deepseek_v41/cuda/v41_hc.cu
     shared/cuda/expert_router.cu
+    families/deepseek_v41/cuda/v41_batch_route.cu
     families/deepseek_v4/cuda/dsv4_dspark.cu
     families/glm5/cuda/glm_dflash.cu
     families/glm5_flash/cuda/glmf_dspark.cu
@@ -729,6 +731,11 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_v41_peer_copy_selftest PRIVATE cuteafd_native CUDA::cudart)
   add_test(NAME cuteafd_v41_peer_copy_selftest COMMAND cuteafd_v41_peer_copy_selftest)
   set_tests_properties(cuteafd_v41_peer_copy_selftest PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(cuteafd_v41_route_mask_selftest
+    tests/v41_route_mask_selftest.cc)
+  target_link_libraries(cuteafd_v41_route_mask_selftest PRIVATE cuteafd_native CUDA::cudart)
+  add_test(NAME cuteafd_v41_route_mask_selftest COMMAND cuteafd_v41_route_mask_selftest)
+  set_tests_properties(cuteafd_v41_route_mask_selftest PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(cuteafd_v41_route_reduce_planes_selftest
     tests/v41_route_reduce_planes_selftest.cc)
   target_link_libraries(cuteafd_v41_route_reduce_planes_selftest PRIVATE cuteafd_native CUDA::cudart)
@@ -763,6 +770,10 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_cuda_checked_argmax_selftest PRIVATE cuteafd_native)
   add_test(NAME cuteafd_cuda_checked_argmax_selftest COMMAND cuteafd_cuda_checked_argmax_selftest)
   set_tests_properties(cuteafd_cuda_checked_argmax_selftest PROPERTIES TIMEOUT 15)
+  add_executable(cuteafd_v41_batch_route_selftest tests/v41_batch_route_selftest.cc)
+  target_link_libraries(cuteafd_v41_batch_route_selftest PRIVATE cuteafd_native CUDA::cudart)
+  add_test(NAME cuteafd_v41_batch_route_selftest COMMAND cuteafd_v41_batch_route_selftest)
+  set_tests_properties(cuteafd_v41_batch_route_selftest PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
   add_executable(cuteafd_cuda_bf16_gemm_precision_selftest tests/cuda_bf16_gemm_precision_selftest.cc)
   target_link_libraries(cuteafd_cuda_bf16_gemm_precision_selftest PRIVATE cuteafd_native)
   add_test(NAME cuteafd_cuda_bf16_gemm_precision_selftest COMMAND cuteafd_cuda_bf16_gemm_precision_selftest)

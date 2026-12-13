@@ -429,9 +429,48 @@ fn worker(
     ensure!(admitted.unit_cap == capacity as usize, "V4.1 prefill unit cap {} differs from the live rows {capacity}",
         admitted.unit_cap);
     let slots = admitted.waves;
+    // A routed-EXL3 catalog serves compressed whole layers on this RTX (local
+    // lanes) and compressed TP2 shards on the Sparks; its native MXFP4 expert
+    // kernels stay unused. The native dSpark/MTP draft experts stay native.
+    let exl3 = catalog.exl3().is_some();
+    let local_exl3_directory = catalog.exl3().map(|manifest| {
+        crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib,
+            manifest.decoder_tiers(), manifest.codebook(), "rtx-tp1")
+    });
+    // Decode-only offline hot-expert cache (`HOT_EXPERTS=<pack>`): default off.
+    // Validate the pack and the decode contract before any allocation.
+    let hot_set = cuteafd_loader::v41_hot_experts::configured()?;
+    if let Some(set) = hot_set {
+        let manifest = catalog.exl3()
+            .context("HOT_EXPERTS requires an EXL3 routed checkpoint")?;
+        set.validate(manifest)?;
+        ensure!(args.rtx_gpus == 1, "V4.1 hot experts require one coordinator GPU");
+        ensure!(local_exl3_directory.is_some(),
+            "HOT_EXPERTS requires the installed rtx-tp1 EXL3 package");
+        ensure!(cuteafd_core::spark_reply::requested().decode()
+            == cuteafd_core::SparkReplyFormat::Bf16,
+            "HOT_EXPERTS requires the BF16 Spark decode reply format");
+        ensure!(std::env::var("CUTEAFD_DIAG_V41_LANE_MERGE").map_or(true, |v| v != "on"),
+            "HOT_EXPERTS is not wired into the diagnostic lane-merge path");
+    }
+    let mut exl3_modules = None;
+    let mut decode_exl3_modules = None;
     admission::startup_phase(&lib, "v41/before native preload", device_total)?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib, &[lib.cuda_get_device()?], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-        admission::preload(&lib, capacity, 1, catalog.nvfp4().is_some())?;
+        admission::preload(&lib, capacity, 1, catalog.nvfp4().is_some(), exl3)?;
+        if let Some(directory) = &local_exl3_directory {
+            if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
+                exl3_modules = Some(admission::preload_exl3(&lib, directory,
+                    cuteafd_core::ExpertGeometry::DEEPSEEK_V41, aot_capacity, slots)?);
+            }
+            // The hot cache runs its own decode lanes even with no RTX layer
+            // prefix, so its modules are priced in the same measured window.
+            if args.rtx_expert_layers != admission::LocalLayers::Count(0) || hot_set.is_some() {
+                decode_exl3_modules = Some(admission::preload_exl3(&lib, directory,
+                    cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+                    decode_expert_capacity(decode_rows)?, usize::from(lanes))?);
+            }
+        }
         // This measured window loads every runtime-registered native module
         // (#1554, #1600), so first-use module growth in a decode lane, a
         // prefill slot or the drafter is never an untracked post-baseline
@@ -537,6 +576,14 @@ fn worker(
     let mut second = (lanes > 1).then(make_decode_pass).transpose()?;
     pass.install_expert_usage(usage.clone());
     if let Some(second) = &mut second { second.install_expert_usage(usage.clone()); }
+    // `CUTEAFD_DIAG_V41_LANE_PHASE=alternate`: the decode lanes pass one exchange turn,
+    // so one lane's Spark wave covers the other lane's RTX work (default off).
+    if let Some([first_phase, second_phase]) =
+        crate::families::deepseek_v41::v41_backbone_lane::lane_exchange_pairs(lanes)? {
+        pass.install_lane_exchange(first_phase);
+        second.as_mut().context("CUTEAFD_DIAG_V41_LANE_PHASE=alternate needs the second decode lane")?
+            .install_lane_exchange(second_phase);
+    }
     admission::startup_phase(&lib, "v41/workspace:decode-lanes", device_total)?;
     // The prefill slots: one storage set (row planes at the reserve, scratch
     // at the unit), each slot's host objects on it (`shared::memory::row_window`).
@@ -593,6 +640,32 @@ fn worker(
     let mut transport = decode_transport(lane_set.lease(0))?;
     let mut second_transport = (lanes > 1).then(|| decode_transport(lane_set.lease(1))).transpose()?;
     admission::startup_phase(&lib, "v41/transport", device_total)?;
+    // `CUTEAFD_DIAG_V41_LANE_MERGE=on`: one Spark request per same-layer pair
+    // of decode lanes (`CUTEAFD_DIAG_V41_LANE_SKEW=on` measures the skew it
+    // exploits). Both lanes must reach the layer on one coordinator RTX and
+    // none of the remote layers may be a two-RTX TP2 wave.
+    if let Some([first_merge, second_merge]) =
+        crate::families::deepseek_v41::v41_backbone_lane::merge::lane_merge_pairs(lanes, &lib,
+            decode_rows, lib.cuda_get_device()?)? {
+        if crate::families::deepseek_v41::v41_backbone_lane::merge::merge_requested()? {
+            ensure!(spark_world.is_some() && second_transport.is_some(),
+                "CUTEAFD_DIAG_V41_LANE_MERGE=on requires two remote decode lanes");
+            let mergeable = |transport: &NativeTp4Wave<'_>| (0..40)
+                .all(|layer| !transport.has_tp2_layer(layer) && !transport.has_tp2_shared_layer(layer));
+            ensure!(mergeable(&transport) && second_transport.as_ref().is_some_and(mergeable),
+                "CUTEAFD_DIAG_V41_LANE_MERGE=on cannot merge a two-RTX TP2 decode layer");
+            ensure!(std::env::var(crate::families::deepseek_v41::v41_backbone_lane::LANE_PHASE_ENV)
+                    .map_or(true, |phase| phase.is_empty() || phase == "off"),
+                "CUTEAFD_DIAG_V41_LANE_MERGE and CUTEAFD_DIAG_V41_LANE_PHASE are mutually exclusive");
+            // The hot-expert cache substitutes routes inside the per-lane
+            // dispatch/finish; a merged wave carries the original routes and would
+            // read those experts on the Sparks again.
+            ensure!(std::env::var_os("HOT_EXPERTS").is_none_or(|value| value.is_empty()),
+                "CUTEAFD_DIAG_V41_LANE_MERGE and HOT_EXPERTS are mutually exclusive");
+        }
+        pass.install_lane_merge(first_merge);
+        if let Some(second) = second.as_mut() { second.install_lane_merge(second_merge); }
+    }
     // The one prefill link (endpoint after the lanes'), one return slot per
     // prefill slot, held by slot 0's FFN owner; the other slots' units send
     // on it too.
@@ -670,15 +743,25 @@ fn worker(
         "shared V4.1 cache and expert admission");
     let local_layers = pool.placement.onboard_layers;
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
-    use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, local::LocalExpertWave};
-    let budgets = (0..local_layers).map(|layer| ExpertWeights::plan(&lib, &catalog,
-        ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
+    use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, exl3::Exl3Weights, local::LocalExpertWave};
+    let budgets = (0..local_layers).map(|layer| {
+        if exl3 {
+            Exl3Weights::plan(&catalog, ExpertLayer::BackboneFull { layer })
+        } else {
+            ExpertWeights::plan(&lib, &catalog, ExpertLayer::BackboneFull { layer })
+        }
+    }).collect::<Result<Vec<_>>>()?;
     let selected = budgets.iter().enumerate().map(|(layer, budget)|
         (ExpertLayer::BackboneFull { layer }, budget.resident_bytes)).collect::<Vec<_>>();
     let resident_bytes = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 local expert resident bytes overflow")?;
     let decode_expert_capacity = decode_expert_capacity(decode_rows)?;
-    let lane_bytes = |rows: u32| LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some());
+    let lane_bytes = |rows: u32| match &local_exl3_directory {
+        Some(directory) => LocalExpertWave::exl3_device_bytes(directory, rows),
+        None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
+    };
+    ensure!(!(exl3 && push_policy == PushPolicy::Required && local_layers > 0),
+        "V4.1 EXL3 RTX expert layers require a mounted snapshot; namespace push cannot deliver compressed expert weights");
     let (per_slot, per_decode) = if local_layers > 0 { (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?) }
         else { (0, 0) };
     let admitted_experts = pool.placement.expert_ranges[0];
@@ -722,7 +805,31 @@ fn worker(
     if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
         let local_started = Instant::now();
         tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
-        if local_layers > 0 {
+        if local_layers > 0 && exl3 {
+            let directory = local_exl3_directory.as_ref().context("V4.1 EXL3 local package directory")?;
+            let mut loaded = Vec::with_capacity(local_layers);
+            for layer in 0..local_layers {
+                loaded.push(Exl3Weights::load(&lib, &catalog, ExpertLayer::BackboneFull { layer },
+                    budgets[layer].peak_device_bytes()?)?);
+            }
+            let weights = std::rc::Rc::new(loaded);
+            let modules = exl3_modules.take().context("missing admitted EXL3 prefill modules")?;
+            let decode_modules = decode_exl3_modules.take().context("missing admitted EXL3 decode modules")?;
+            ensure!(modules.len() == slots && decode_modules.len() == usize::from(lanes),
+                "EXL3 modules admitted for {} of {slots} prefill slots and {} of {lanes} decode lanes",
+                modules.len(), decode_modules.len());
+            for ((_, transport), modules) in prefill_slots.slots.iter_mut().zip(modules) {
+                // SAFETY: the admitted modules were loaded on this device from the same pinned exports.
+                transport.install_local(unsafe { LocalExpertWave::new_exl3(&lib, weights.clone(),
+                    directory, aot_capacity, per_slot, modules)? })?;
+            }
+            for (transport, modules) in std::iter::once(&mut transport)
+                .chain(second_transport.as_mut()).zip(decode_modules) {
+                // SAFETY: as above, at the decode width.
+                transport.install_local(unsafe { LocalExpertWave::new_exl3(&lib, weights.clone(),
+                    directory, decode_expert_capacity, per_decode, modules)? })?;
+            }
+        } else if local_layers > 0 {
             let loaded = match pushed.take() {
                 Some(weights) => weights,
                 None => {
@@ -748,6 +855,40 @@ fn worker(
         }
         tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
             "local RTX experts ready");
+    }
+    if let Some(set) = hot_set {
+        ensure!(local_layers == 0,
+            "HOT_EXPERTS cannot combine with a local RTX expert prefix (RTX_EXPERT_LAYERS)");
+        ensure!(transport.link_present(),
+            "HOT_EXPERTS requires the Spark expert transport");
+        let manifest = catalog.exl3().context("HOT_EXPERTS requires an EXL3 checkpoint")?;
+        let directory = local_exl3_directory.as_ref().context("HOT_EXPERTS package directory")?;
+        let started = Instant::now();
+        // SAFETY: the admitted pack and the rtx-tp1 export are trusted native
+        // inputs; each lane serializes its own arena and stream.
+        let weights = unsafe {
+            crate::families::deepseek_v41::v41_experts::hot::HotExpertCache::load_weights(
+                &lib, manifest, set)?
+        };
+        let lane_bytes = crate::families::deepseek_v41::v41_experts::hot::HotExpertCache::device_bytes(
+            directory, manifest, set, decode_expert_capacity)?;
+        let modules = decode_exl3_modules.take().context("missing admitted EXL3 hot modules")?;
+        ensure!(modules.len() == usize::from(lanes),
+            "EXL3 hot modules admitted for {} of {lanes} decode lanes", modules.len());
+        for (transport, modules) in std::iter::once(&mut transport)
+            .chain(second_transport.as_mut()).zip(modules) {
+            // SAFETY: as above, at the decode width.
+            let cache = unsafe {
+                crate::families::deepseek_v41::v41_experts::hot::HotExpertCache::new(
+                    &lib, manifest, set, weights.clone(), directory, decode_expert_capacity,
+                    lane_bytes, modules)?
+            };
+            transport.install_hot(cache)?;
+        }
+        tracing::info!(layers=set.layers_selected.len(),
+            arena_bytes=set.arena_bytes(manifest)?, elapsed_ms=started.elapsed().as_millis(),
+            expected_spark_bytes_saved_per_wave=?set.expected_spark_bytes_saved_per_wave,
+            "local hot experts ready");
     }
     if let Some(pending) = spark_admission { pending.wait()?; }
     if local_layers < 40 {

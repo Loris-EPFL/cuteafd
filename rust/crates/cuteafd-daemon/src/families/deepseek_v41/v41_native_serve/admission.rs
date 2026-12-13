@@ -515,7 +515,19 @@ pub(super) fn local_workspace(
         return Ok(0);
     }
     use crate::families::deepseek_v41::v41_experts::local::LocalExpertWave;
-    let lane = |rows: u32| LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some());
+    // An EXL3 checkpoint prices its whole-layer coordinator lanes from the
+    // installed compressed package, not the native MXFP4 kernels.
+    let exl3_directory = catalog.exl3().map(|manifest| {
+        crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib,
+            manifest.decoder_tiers(), manifest.codebook(), "rtx-tp1")
+    });
+    let lane = |rows: u32| -> Result<usize> {
+        if let Some(directory) = &exl3_directory {
+            LocalExpertWave::exl3_device_bytes(directory, rows)
+        } else {
+            LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some())
+        }
+    };
     // One local expert wave per prefill slot at the unit, one per decode lane
     // at decode width.
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
@@ -654,6 +666,16 @@ pub(super) fn resolve_with_owners(
     #[cfg(test)]
     let host_memory = (1u64 << 40, 1u64 << 40);
     let catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
+    // The decode-only hot cache is a ready-resident RTX owner exactly like the
+    // planner's charge; the KV solve below must leave room for it.
+    if let Some(set) = cuteafd_loader::v41_hot_experts::configured()? {
+        let manifest = catalog.exl3()
+            .context("HOT_EXPERTS requires an EXL3 routed checkpoint")?;
+        set.validate(manifest)?;
+        let bytes = set.planner_bytes(manifest, usize::from(args.resolved_decode_lanes()),
+            args.resolved_decode_rows())?;
+        retained.push(Owner::charged(0, Category::Weights, "V4.1 hot expert cache", bytes));
+    }
     let host = admission::HostFacts::prepare(&config,
         &catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>(),
         prefill, args.resolved_decode_lanes(), ranks, args.peers.len(), context, args.concurrency as u64,
@@ -802,7 +824,11 @@ pub(super) fn expert_demands(
     rows: u32,
     ranks: usize,
 ) -> Result<Vec<ExpertCost>> {
-    let stored = {
+    let stored = if catalog.exl3().is_some() {
+        // The EXL3 catalog prices resident arenas from its own headers; the
+        // native kernel's stored width never applies.
+        0
+    } else {
         let info = match (ranks, catalog.nvfp4().is_some()) {
             (1, false) => lib.v41_local_expert_info(rows)?,
             (1, true) => lib.v41_nvfp4_local_expert_info(rows)?,
@@ -955,9 +981,10 @@ pub(super) fn preload(
     rows: u32,
     ranks: usize,
     nvfp4: bool,
+    exl3: bool,
 ) -> Result<()> {
     use super::*;
-    if !nvfp4 {
+    if !nvfp4 && !exl3 {
         let capacity = if ranks == 1 {
             cuteafd_core::coordinator_programs::v41_aot_rows(rows).context("expert capacity")?
         } else {
@@ -987,7 +1014,7 @@ pub(super) fn preload(
             lib.v41_fp8_matrix_plan(rows, k, n)?;
         }
     }
-    {
+    if !exl3 {
         let capacity = if ranks == 1 {
             cuteafd_core::coordinator_programs::v41_aot_rows(rows).context("expert capacity")?
         } else {
@@ -1014,8 +1041,57 @@ pub(super) fn preload(
     Ok(())
 }
 
+/// Retain each RTX lane's EXL3 module contexts while RuntimeInventory samples
+/// CUDA. Weight and scratch allocations happen only after the resulting
+/// admission, exactly as the native lane's preload does.
+pub(super) fn preload_exl3<'a>(
+    lib: &'a cuteafd_ffi::NativeLibrary,
+    directory: &std::path::Path,
+    geometry: cuteafd_core::ExpertGeometry,
+    capacity: u32,
+    lanes: usize,
+) -> Result<Vec<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>> {
+    use crate::shared::experts::exl3::execution::{Exl3InputFormat, Exl3Modules, Exl3ReductionPlan};
+    // The wave's geometry, not the process global, picks the package ladder;
+    // `LocalExpertWave::new_exl3` uses the same policy for the same geometry.
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
+        .capacities(capacity as usize)?;
+    let directories: Vec<_> = capacities
+        .iter()
+        .map(|capacity| directory.join(format!("m{capacity}")))
+        .collect();
+    Exl3ReductionPlan::new(&directories)?;
+    let mut lanes = (0..lanes).map(|_| Vec::new()).collect::<Vec<_>>();
+    for lane in &mut lanes {
+        for directory in &directories {
+            // SAFETY: operator-selected pinned native exports, owned on the current device.
+            lane.push(unsafe { Exl3Modules::load(lib, directory, Exl3InputFormat::Fp8K32) }?);
+        }
+    }
+    Ok(lanes)
+}
+
 #[cfg(test)]
 mod admission_tests {
+
+    /// The hybrid's coordinator→Spark admission model: every endpoint asks for
+    /// FP8 K32 activations and the owners are admitted from the EXL3 export
+    /// ladder, not the native MXFP4 one.
+    #[test]
+    fn hybrid_v41_exl3_spark_admission_uses_the_exl3_export_ladder() -> anyhow::Result<()> {
+        use cuteafd_core::SparkIngress;
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_exl3_snapshot(dir.path(), 3);
+        let catalog = cuteafd_loader::read_official_v41_catalog(dir.path())?;
+        let model = super::spark_model(&catalog, 2752, 2, 1, 64, false)?;
+        assert_eq!(model.endpoints.len(), 2, "one decode link and the prefill link");
+        assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == SparkIngress::Fp8K32));
+        assert_eq!((model.executions.prefill.unit_rows, model.executions.prefill.buffered_units),
+            (2752, 2));
+        assert_eq!(model.executions.decode.len(), 1);
+        model.validate(cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
+        Ok(())
+    }
 
     /// The planner's transport charge is exactly what serve allocates: two
     /// decode lanes' linked waves, every prefill slot's reduce output (slot 0

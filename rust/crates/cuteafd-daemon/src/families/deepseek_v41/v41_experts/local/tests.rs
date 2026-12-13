@@ -43,16 +43,24 @@ fn local_geometry_rejects_unsupported_native_abi_before_planning() {
 }
 
 #[test]
-fn shared_local_exl3_retains_exact_capacity_set() -> Result<()> {
-    for rows in 1..=64 {
-        let expected = if rows == 1 { vec![1] } else { vec![1, 16, 64] };
-        assert_eq!(LocalExpertWave::exl3_capacities(rows)?, expected);
+fn shared_local_exl3_uses_the_exported_package_capacity_ladder() -> Result<()> {
+    // `EXL3_CAPACITIES` (native/cmake/shared/exl3.cmake), not the native MXFP4
+    // set: the exporter writes no m64, and every narrow admission keeps the
+    // 80-row canonical decode export. The wave's geometry picks the policy, so
+    // this test does not depend on which family another test selected first.
+    let geometry = ExpertGeometry::DEEPSEEK_V41;
+    assert_eq!(LocalExpertWave::exl3_capacities(1, geometry)?, vec![1]);
+    for rows in 2..=80 {
+        assert_eq!(LocalExpertWave::exl3_capacities(rows, geometry)?, vec![1, 16, 80], "{rows} rows");
     }
-    for rows in [256, 1024, 4096] {
-        assert_eq!(LocalExpertWave::exl3_capacities(rows)?, vec![1, 16, 64, u64::from(rows)]);
-    }
-    for rows in [0, 65, 2048, 2752, 4097] {
-        assert!(LocalExpertWave::exl3_capacities(rows).is_err());
+    assert_eq!(LocalExpertWave::exl3_capacities(256, geometry)?, vec![1, 16, 80, 256]);
+    assert_eq!(LocalExpertWave::exl3_capacities(1024, geometry)?, vec![1, 16, 80, 256, 1024]);
+    assert_eq!(LocalExpertWave::exl3_capacities(2752, geometry)?,
+        vec![1, 16, 80, 256, 1024, 2048, 2752]);
+    assert_eq!(LocalExpertWave::exl3_capacities(4096, geometry)?,
+        cuteafd_core::EXL3_CAPACITIES.iter().map(|&c| u64::from(c)).collect::<Vec<_>>());
+    for rows in [0, 4097] {
+        assert!(LocalExpertWave::exl3_capacities(rows, geometry).is_err());
     }
     Ok(())
 }
