@@ -577,24 +577,31 @@ impl DraftHistory {
         let scored = self.control == DraftControl::History && self.spec.head.scored();
         let mut depths = Vec::with_capacity(if scored { requests.len() } else { 0 });
         for &(id, room) in requests {
-            let request = self.requests.remove(&id).unwrap_or_default();
+            let cold;
+            let request = match self.requests.get(&id) {
+                Some(request) => request,
+                None => {
+                    cold = Request::default();
+                    &cold
+                }
+            };
             let limit = room.min(self.spec.block);
             let (planned, keep) = match self.control {
                 DraftControl::Off => (Vec::new(), 0),
                 DraftControl::History if scored => {
-                    ((0..limit).map(|position| self.position(&request, NEURAL, position)).collect(), 0)
+                    ((0..limit).map(|position| self.position(request, NEURAL, position)).collect(), 0)
                 }
-                DraftControl::History => self.track_plan(&request, NEURAL, limit),
+                DraftControl::History => self.track_plan(request, NEURAL, limit),
                 DraftControl::Fixed(n) => {
                     let n = n.min(limit);
-                    ((0..n).map(|position| self.position(&request, NEURAL, position)).collect(), n)
+                    ((0..n).map(|position| self.position(request, NEURAL, position)).collect(), n)
                 }
             };
             let granted = planned.len();
             if scored { depths.push(granted); }
             let pending = Pending { room, keep, planned: [planned, Vec::new()],
                 granted: [granted, 0], ..Default::default() };
-            self.requests.insert(id, Request { pending: Some(pending), ..request });
+            self.requests.entry(id).or_default().pending = Some(pending);
         }
         // Score the candidates before spending any verify rows.
         if scored { return depths; }
