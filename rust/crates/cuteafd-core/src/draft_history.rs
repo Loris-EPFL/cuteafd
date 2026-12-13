@@ -575,7 +575,7 @@ impl DraftHistory {
     /// scores the verify budget is applied only after the draft pass.
     pub fn plan(&mut self, requests: &[(u64, usize)], max_rows: usize) -> Vec<usize> {
         let scored = self.control == DraftControl::History && self.spec.head.scored();
-        let mut depths = Vec::with_capacity(if scored { requests.len() } else { 0 });
+        let mut depths = Vec::with_capacity(requests.len());
         for &(id, room) in requests {
             let cold;
             let request = match self.requests.get(&id) {
@@ -598,13 +598,16 @@ impl DraftHistory {
                 }
             };
             let granted = planned.len();
-            if scored { depths.push(granted); }
+            depths.push(granted);
             let pending = Pending { room, keep, planned: [planned, Vec::new()],
                 granted: [granted, 0], ..Default::default() };
             self.requests.entry(id).or_default().pending = Some(pending);
         }
-        // Score the candidates before spending any verify rows.
-        if scored { return depths; }
+        // A round has one anchor per request. Without scores, settle only
+        // when the plans compete for rows; otherwise every grant stands.
+        if scored || depths.iter().sum::<usize>() <= max_rows.saturating_sub(requests.len()) {
+            return depths;
+        }
         let ids: Vec<u64> = requests.iter().map(|&(id, _)| id).collect();
         self.settle(&ids, max_rows)
     }
