@@ -39,30 +39,48 @@ __global__ void tiles(const float* scores,const uint64_t* positions,uint64_t* ou
 }
 template<int K>
 __global__ void merge(const uint64_t* in,uint64_t* out,int in_blocks,int out_blocks) {
-  __shared__ typename Sort<K>::TempStorage storage;
-  uint64_t keys[K/128];const uint64_t row=blockIdx.y;
-  #pragma unroll
-  for(int i=0;i<K/128;++i) {
-    const int col=blockIdx.x*(2*K)+threadIdx.x*(K/128)+i;
-    keys[i]=col<in_blocks*K?in[row*in_blocks*K+col]:0;
+  // Each input run is already descending. Partition the merge at each
+  // requested rank rather than sorting all 2K keys again. An unpaired
+  // last run has no right input.
+  const size_t left=2*blockIdx.x;
+  const auto* src=in+(size_t(blockIdx.y)*in_blocks+left)*K;
+  auto* dst=out+(size_t(blockIdx.y)*out_blocks+blockIdx.x)*K;
+  if(left+1==in_blocks) {
+    for(int i=threadIdx.x;i<K;i+=blockDim.x)dst[i]=src[i];
+    return;
   }
-  Sort<K>(storage).SortDescending(keys);
-  #pragma unroll
-  for(int i=0;i<K/128;++i) {
-    const int rank=threadIdx.x*(K/128)+i;
-    if(rank<K)out[(row*out_blocks+blockIdx.x)*K+rank]=keys[i];
+  __shared__ uint64_t runs[2*K];
+  for(int i=threadIdx.x;i<2*K;i+=blockDim.x)runs[i]=src[i];
+  __syncthreads();
+  for(int rank=threadIdx.x;rank<K;rank+=blockDim.x) {
+    int lo=0,hi=rank;
+    while(lo<hi) {
+      const int mid=(lo+hi)/2;
+      if(runs[mid]>=runs[K+rank-mid-1])lo=mid+1;
+      else hi=mid;
+    }
+    const uint64_t a=runs[lo],b=runs[K+rank-lo];
+    dst[rank]=a>b?a:b;
   }
 }
-template<int K,uint64_t Limit>
-__global__ void finish(const uint64_t* selected,uint64_t* carry,int32_t* output,int reset) {
+template<int K,uint64_t Limit,bool Direct>
+__global__ void finish(const uint64_t* selected,uint64_t* carry,int32_t* output,int reset,
+    const float* scores,const uint64_t* positions,int count) {
   __shared__ typename Sort<K>::TempStorage storage;
   uint64_t keys[K/128];const uint64_t row=blockIdx.x;
   #pragma unroll
   for(int i=0;i<K/128;++i) {
     const int col=threadIdx.x*(K/128)+i;
-    keys[i]=col<K?selected[row*K+col]:(reset?0:carry[row*K+col-K]);
+    if constexpr(Direct) {
+      const auto src=row*count+col;
+      keys[i]=col<count?encode<Limit>(scores[src],positions[src]):
+          (reset || col<K?0:carry[row*K+col-K]);
+    } else {
+      keys[i]=col<K?selected[row*K+col]:(reset?0:carry[row*K+col-K]);
+    }
   }
-  Sort<K>(storage).SortDescending(keys);
+  // Reduced tiles are already sorted. Only a continuation has a second run.
+  if(Direct || !reset)Sort<K>(storage).SortDescending(keys);
   #pragma unroll
   for(int i=0;i<K/128;++i) {
     const int rank=threadIdx.x*(K/128)+i;
@@ -99,6 +117,12 @@ static int32_t select(const float* scores,const uint64_t* positions,
     for(int j=0;j<i;++j)if(!disjoint(ptrs[i],bytes[i],ptrs[j],bytes[j]))return cudaErrorInvalidValue;
   }
   auto cuda_stream=reinterpret_cast<cudaStream_t>(stream);
+  // Fold a fitting tile directly into the publish sort. A continuation
+  // reserves the second K keys for the carry from previous tiles.
+  if(candidates<=K || (reset && candidates<=2*K)) {
+    finish<K,Limit,true><<<queries,256,0,cuda_stream>>>(nullptr,carry,output,reset,scores,positions,candidates);
+    return cudaGetLastError();
+  }
   auto* a=static_cast<uint64_t*>(scratch);auto* b=a+half;
   tiles<K,Limit><<<dim3(blocks,queries),256,0,cuda_stream>>>(scores,positions,a,candidates,blocks);
   auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
@@ -108,7 +132,7 @@ static int32_t select(const float* scores,const uint64_t* positions,
     status=cudaGetLastError();if(status!=cudaSuccess)return status;
     auto* tmp=a;a=b;b=tmp;current=next;
   }
-  finish<K,Limit><<<queries,256,0,cuda_stream>>>(a,carry,output,reset);
+  finish<K,Limit,false><<<queries,256,0,cuda_stream>>>(a,carry,output,reset,nullptr,nullptr,0);
   return cudaGetLastError();
 }
 
