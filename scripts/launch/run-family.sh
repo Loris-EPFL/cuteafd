@@ -2198,6 +2198,11 @@ fi
 # MTP share. Unset keeps the engine defaults.
 if [[ $family == qwen4 ]]; then
   family_args+=(--gqa-kv-cache "$kv_cache")
+  prefix_gap="$(get PREFIX_POINT_GAP)"
+  if [[ -n "$prefix_gap" ]]; then
+    [[ "$prefix_gap" =~ ^[0-9]+$ ]] || release_die "PREFIX_POINT_GAP must be a non-negative integer"
+    family_args+=(--prefix-point-gap "$prefix_gap")
+  fi
   for key in FP8_DECODE:--fp8-decode FP8_HEAD:--mtp-fp8-head; do
     mode="$(get "QWEN_${key%%:*}")"
     case "$mode" in

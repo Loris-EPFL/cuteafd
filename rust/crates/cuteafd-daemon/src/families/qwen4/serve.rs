@@ -279,6 +279,7 @@ impl scheduler::Placement for super::engine::Qwen4Placement {
 impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     type Placement = super::engine::Qwen4Placement;
     type Draft = super::speculate::MtpSeq;
+    const OPEN_POINT_TAIL: bool = true;
     type History = cuteafd_loader::families::qwen4::NgramHistory;
     type Coordinates = cuteafd_loader::families::qwen4::RopePositions;
     type Encoder = crate::shared::qwen::Encoder;

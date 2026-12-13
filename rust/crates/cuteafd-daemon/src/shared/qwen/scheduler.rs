@@ -103,6 +103,11 @@ pub(crate) trait Backend<'a> {
     type Meta: Clone + Default;
     type Prefix: PrefixFamily<Self::Meta, Placement = Self::Placement>;
 
+    /// A shifted-token predictor must not bake the old suffix's first token
+    /// into a reusable prefix. Save its open tail, then resume the writer
+    /// through the same path as a cache reader.
+    const OPEN_POINT_TAIL: bool = false;
+
     fn geometry(&self) -> Geometry;
     /// Maximum single-request teacher-forced decode-scoring append chunk.
     /// Defaults to `self.geometry().decode_rows`; families whose per-sequence
@@ -392,6 +397,13 @@ struct Prefill<'a, P, D> {
     phases: [f64; 2],
     id: u64,
     ticket: console::Ticket,
+}
+
+fn draft_next<'a, B: Backend<'a>>(p: &Prefill<'_, B::Placement, B::Draft>, end: usize) -> Option<u32> {
+    if B::OPEN_POINT_TAIL && !probe::cold(&p.job.probe) && p.plan.points.contains(&(p.chunks, end)) {
+        return None;
+    }
+    p.tokens.get(end).copied()
 }
 
 /// Per-cycle step costs for policy work (`CUTEAFD_SPECULATION_TRACE=path`, JSON lines).
@@ -856,10 +868,11 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         let mut sequences = Vec::with_capacity(group.len());
         let mut outputs = Vec::with_capacity(group.len());
         for (p, &end) in group.iter_mut().zip(&ends) {
+            let next = draft_next::<B>(p, end);
             let Prefill { job, constraint, tokens, done, placement, seq, first, prompt_row, resume, .. } = p;
             let start = placement.len();
             sequences.push(PrefillSeq { placement, tokens: &tokens[*done..end], start,
-                next: tokens.get(end).copied(), draft: seq, neural: effective_neural(neural, &job.probe) });
+                next, draft: seq, neural: effective_neural(neural, &job.probe) });
             outputs.push((&*job, constraint, first, prompt_row, tokens.len(), end, *resume));
         }
         observe_prefill(|| engine.prefill_packed(&mut sequences, cache.pool(), &mut |i, logits| {
@@ -908,6 +921,9 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
                 if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
                     p.keys.spans(), &p.placement, After::default()) {
                     tracing::warn!("snapshot point {point} not retained: {error:#}");
+                }
+                if B::OPEN_POINT_TAIL && effective_neural(neural, &p.job.probe) {
+                    engine.restore_draft(&p.placement, point, &p.tokens, &mut p.seq)?;
                 }
             }
             p.chunks += 1;
@@ -1232,6 +1248,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                 let timer = Instant::now();
                 crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
                 let end = p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len());
+                let next = draft_next::<B>(p, end);
                 let chunk = &p.tokens[p.done..end];
                 // Its demand gathers own the running chunk from here on.
                 if let Some(ahead) = &p.ahead { ahead.running(); }
@@ -1269,8 +1286,7 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                         p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
                     }
                     if effective_neural(neural, &p.job.probe) {
-                        engine.prefill_draft(&p.placement, start, chunk, p.tokens.get(end).copied(),
-                            &mut p.seq)?;
+                        engine.prefill_draft(&p.placement, start, chunk, next, &mut p.seq)?;
                     }
                     Ok(())
                 });
@@ -1286,6 +1302,9 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, &p.keys.tokens()[..point], p.keys.spans(), &p.placement,
                         After::default()) {
                         tracing::warn!("snapshot point {point} not retained: {error:#}");
+                    }
+                    if B::OPEN_POINT_TAIL && effective_neural(neural, &p.job.probe) {
+                        engine.restore_draft(&p.placement, point, &p.tokens, &mut p.seq)?;
                     }
                 }
                 p.chunks += 1;

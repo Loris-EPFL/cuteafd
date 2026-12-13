@@ -344,9 +344,15 @@ pub(crate) fn restore_pending(engine: &Qwen4Engine<'_>, placement: &Qwen4Placeme
     if placement.mtp_frontier.get() == frontier { return Ok(()); }
     ensure!(placement.mtp_snapshot_pending.get() && placement.mtp_frontier.get() == frontier - 1,
         "Qwen restore is missing canonical MTP hidden row");
-    seq.pending.push((frontier - 1, next.unwrap_or(0)));
-    seq.open = next.is_none();
-    if next.is_some() {
+    // The writer already owns the open stash; a restored reader starts empty.
+    if seq.pending.is_empty() {
+        seq.pending.push((frontier - 1, 0));
+        seq.open = true;
+    } else {
+        ensure!(seq.open && seq.pending.as_slice() == [(frontier - 1, 0)], "MTP point has a noncanonical tail");
+    }
+    if let Some(token) = next {
+        seq.close(token);
         consume_pending(engine, placement, &seq.pending)?;
         seq.pending.clear();
         placement.mtp_snapshot_pending.set(false);

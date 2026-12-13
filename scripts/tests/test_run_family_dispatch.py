@@ -3178,6 +3178,14 @@ def test_qwen_kv_cache_is_explicit_and_fp8_default(tmp_path, setting, expected):
     assert "--kv-format" not in result.stderr and "--kv-cache" not in result.stderr
 
 
+@pytest.mark.parametrize("gap", ["-1", "8KiB"])
+def test_qwen_invalid_prefix_gap_fails_before_launch(tmp_path, gap):
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"PREFIX_POINT_GAP={gap}\n")
+    assert result.returncode == 2
+    assert "PREFIX_POINT_GAP must be a non-negative integer" in result.stderr
+    assert "serve-qwen4 --snapshot" not in result.stderr
+
+
 @pytest.mark.parametrize("setting", ["int8", "fp8:bf16", "i4:i8"])
 def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")
