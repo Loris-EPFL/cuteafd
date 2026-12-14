@@ -92,6 +92,7 @@ def main():
     parser.add_argument('--positions', type=float, nargs='+',
                         default=[0.1, 0.5, 0.9, 0.5])
     parser.add_argument('--timeout', type=int, default=1800)
+    parser.add_argument('--model', default=MODEL)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--validate-existing', action='store_true',
                         help='revalidate an existing report without issuing requests')
@@ -123,7 +124,7 @@ def main():
     while len(tokenizer.encode(text, add_special_tokens=False).ids) < max(args.contexts):
         text += '\n' + text
     ids = tokenizer.encode(text, add_special_tokens=False).ids
-    report = dict(scope=__doc__, model=MODEL, urls=urls,
+    report = dict(scope=__doc__, model=args.model, urls=urls,
         tokenizer_sha256=hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
         source_sha256=hashlib.sha256(source.encode()).hexdigest(), cases=[], passed=False)
 
@@ -140,7 +141,7 @@ def main():
             + f'\n\nThe unique retrieval code is {code}. Memorize it exactly.\n\n'
             + tokenizer.decode(ids[cut:context], skip_special_tokens=False)
             + '\n\nWhat is the unique retrieval code? Return only the code.')
-        body = dict(model=MODEL, messages=[dict(role='user', content=prompt)],
+        body = dict(model=args.model, messages=[dict(role='user', content=prompt)],
             thinking=dict(type='enabled'), reasoning_effort='high', temperature=0,
             max_tokens=128, stream=True, stream_options=dict(include_usage=True))
         case = dict(context_source_tokens=context, needle_position=position, needle=code,

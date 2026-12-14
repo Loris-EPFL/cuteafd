@@ -67,6 +67,7 @@ NVFP4_GROUPS = {"config_groups": {"group_0": {"weights": {"num_bits": 4, "type":
 CHECKPOINTS = {
     "deepseek-ai/DeepSeek-V4.1-Flash": {"model_type": "deepseek_v41"},
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": {"model_type": "deepseek_v41"},
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": {"model_type": "deepseek_v41"},
     "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE": {"model_type": "deepseek_v41"},
     "nvidia/DeepSeek-V4.1-Flash-NVFP4": {"model_type": "deepseek_v41",
                                          "quantization_config": {"moe_quant_algo": "NVFP4"}},
@@ -317,9 +318,9 @@ LOCAL_PLAN = {**SPARK_PLAN, "spark_ranks": 0, "encoder": {"kind": {"kind": "off"
 def test_one_starting_config_per_release_card() -> None:
     names = {p.name for p in starting_configs()}
     expected = {f"{model}-{profile}.config" for model in (
-        "deepseek-v41-mxfp4", "v41-flash-strided", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
-        "glm53-exl3", "glm53-exl3-k6core", "glm53-nvfp4", "glm53-flash-fp8", "glm53-flash-exl3", "glm53-flash-nvfp4",
-        "glm53-flash-exlr8-k4", "mimo-v26-flash-mxfp4", "mimo-v26-pro-mxfp4") for profile in ("min", "max")}
+        "deepseek-v41-mxfp4", "v41-flash-strided", "v41-flash-1214", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
+        "glm53-flash-fp8",
+        "mimo-v26-flash-mxfp4", "mimo-v26-pro-mxfp4") for profile in ("min", "max")}
     # Qwen fits one RTX: the 2x RTX column is n/a, so only min exists.
     expected |= {"qwen38-exl3-min.config", "qwen38-nvfp4-min.config"}
     expected |= {f"deepseek-v41-mxfp4-max-{codec}-reply.config" for codec in ("fp8", "nvfp4")}
@@ -1044,6 +1045,53 @@ def test_release_smoke_entry_passes_config_validation(entry: dict, tmp_path: Pat
          "test", str(path)], cwd=ROOT, env={**os.environ, "HF_HOME": str(hf)},
         capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("profile,rtx,gpus,sparks,tp_role", [
+    ("min", "1", "0", 3, "tp3"),
+    ("max", "2", "0,1", 6, "tp6"),
+])
+def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
+    profile: str, rtx: str, gpus: str, sparks: int, tp_role: str,
+) -> None:
+    """#808: official 1214 min/max configs use bundled dSpark + Spark vision with auto Engram/host-cache."""
+    import importlib.util
+
+    name = f"v41-flash-1214-{profile}.config"
+    path = EXAMPLES / name
+    release = keys(ROOT / "cuteafd.config")
+    expected = {
+        "MODEL_ID": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "MODEL_REVISION": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+        "SPECULATOR": "dspark",
+        "POOL_TOKENS": "auto",
+        "VISION": "spark",
+        "RTX_GPUS": rtx,
+        "COORDINATOR_GPUS": gpus,
+        "SPARK_COUNT": str(sparks),
+        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
+        **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
+        **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
+    }
+    values = keys(path)
+    assert values == expected
+    assert not {"ENGRAM_PLACEMENT", "HOST_CACHE_PLACEMENT", "MAPPED_SCALE_PRELOAD_GIB", "ENGRAM_WARM"} & set(values)
+    # StridedPLE configs and current-matrix rows stay intact until 1214 hardware cards pass.
+    assert (EXAMPLES / f"v41-flash-strided-{profile}.config").is_file()
+    published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    strided_row, = [row for row in published["cells"]
+                    if row["checkpoint"] == "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"]
+    assert strided_row["1rtx"]["status"] == strided_row["2rtx"]["status"] == "current"
+    # WIP AOT scope derivation resolves 1214 from seeded config.json without touching wip_aot_scopes.py.
+    spec = importlib.util.spec_from_file_location("wip_aot_scopes_v41_1214", ROOT / "scripts/lib/wip_aot_scopes.py")
+    wip_scopes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wip_scopes)
+    family, scopes = wip_scopes.config_scopes(values)
+    assert family == "deepseek_v41"
+    assert scopes["CUTEAFD_WIP_V41_AOT"] == "ON"
+    assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == ""
+    assert scopes["CUTEAFD_WIP_SPARK_TP_ROLES"] == tp_role
 
 
 @pytest.mark.parametrize("path", V41, ids=lambda p: p.name)

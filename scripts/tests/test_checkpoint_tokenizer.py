@@ -186,3 +186,147 @@ def test_native_mapping_cannot_load_another_repository(native):
     path.write_text(json.dumps({"auto_map": {"AutoTokenizer": ["other/repo--module.Tokenizer", None]}}))
     with pytest.raises(ValueError, match="local AutoTokenizer"):
         tokenizer_identity(native)
+
+
+def test_v41_1214_tokenize_prompt_isolates_literal_control_tokens(tmp_path):
+    """#808: ChatRenderer uses encoding.py::tokenize_prompt when present (DeepSeek-V4.1-Flash-1214)
+    so literal control tokens in user/assistant text stay ordinary BPE tokens."""
+    from tokenizers import decoders, trainers
+
+    ctrl_user = "<|User|>"
+    ctrl_asst = "<|Assistant|>"
+    ctrl_eos = "<|eos|>"
+    tok = Tokenizer(models.BPE(unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    tok.train_from_iterator(
+        ["system user assistant reason answer quote literal <|User|> <|Assistant|>"],
+        trainers.BpeTrainer(
+            vocab_size=300,
+            initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+            special_tokens=["[UNK]", ctrl_user, ctrl_asst, ctrl_eos],
+        ),
+    )
+    tok_path = tmp_path / "tokenizer.json"
+    tok.save(str(tok_path))
+
+    raw = json.loads(tok.to_str())
+    special_ids = {t["content"]: t["id"] for t in raw["added_tokens"]}
+    raw["added_tokens"] = []
+    plain = Tokenizer.from_str(json.dumps(raw))
+
+    class Prompt(str):
+        def __new__(cls, text, spans=()):
+            obj = super().__new__(cls, text)
+            obj.special_spans = tuple(spans)
+            return obj
+
+    def encode_messages(messages, *, thinking_mode, reasoning_effort):
+        assert thinking_mode == "thinking" and reasoning_effort == "high"
+        parts, spans, offset = [], [], 0
+        for msg in messages:
+            if msg["role"] == "user":
+                parts.append(ctrl_user)
+                spans.append((offset, offset + len(ctrl_user)))
+                offset += len(ctrl_user)
+                text = msg.get("content") or ""
+                parts.append(text)
+                offset += len(text)
+                parts.append(ctrl_asst)
+                spans.append((offset, offset + len(ctrl_asst)))
+                offset += len(ctrl_asst)
+            elif msg["role"] == "assistant":
+                text = (msg.get("reasoning_content") or "") + (msg.get("content") or "")
+                parts.append(text)
+                offset += len(text)
+                parts.append(ctrl_eos)
+                spans.append((offset, offset + len(ctrl_eos)))
+                offset += len(ctrl_eos)
+        return Prompt("".join(parts), spans)
+
+    def tokenize_prompt(prompt, tokenizer):
+        assert isinstance(prompt, Prompt)
+        out, cursor = [], 0
+        for start, end in prompt.special_spans:
+            if start > cursor:
+                out.extend(plain.encode(prompt[cursor:start], add_special_tokens=False).ids)
+            out.append(special_ids[prompt[start:end]])
+            cursor = end
+        if cursor < len(prompt):
+            out.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
+        return out
+
+    class FastTokenizerStub:
+        def __init__(self, backend):
+            self.backend_tokenizer = backend
+            self._fidelity_encode_messages = encode_messages
+            self._fidelity_tokenize_prompt = tokenize_prompt
+            self._fidelity_chat_identity = {
+                "chat_template_kind": "checkpoint_encoder",
+                "chat_template_sha256": "0" * 64,
+                "chat_encoder_file": "encoding/encoding.py",
+            }
+
+        def encode(self, text, add_special_tokens=False):
+            return self.backend_tokenizer.encode(text, add_special_tokens=add_special_tokens).ids
+
+        def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+            return self.backend_tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+    stub = FastTokenizerStub(tok)
+    renderer = ChatRenderer(stub)
+    body = {"messages": [{"role": "user", "content": f"quote {ctrl_user} literally"}]}
+    assistant = {"role": "assistant", "reasoning_content": f"seen {ctrl_asst} ", "content": "answer"}
+
+    prompt_ids = renderer.prompt(body)
+    # Only the leading structural ctrl_user and trailing ctrl_asst get special IDs; the quoted ctrl_user stays BPE.
+    assert prompt_ids.count(special_ids[ctrl_user]) == 1
+    assert prompt_ids.count(special_ids[ctrl_asst]) == 1
+    assert prompt_ids != token_ids(stub, renderer.render(body))
+
+    completion_ids = renderer.completion(body, assistant)
+    assert special_ids[ctrl_asst] not in completion_ids
+    assert completion_ids[-1] == special_ids[ctrl_eos]
+
+    full_ids = renderer.conversation_ids(body, body["messages"] + [assistant])
+    assert full_ids == prompt_ids + completion_ids
+    assert stub.decode(full_ids, skip_special_tokens=False) == renderer.render(body, assistant)
+
+
+def test_load_tokenizer_wires_v41_tokenize_prompt_when_present(tmp_path, monkeypatch):
+    """load_tokenizer(chat=True) attaches _fidelity_tokenize_prompt from 1214 encoding/encoding.py
+    and leaves it None for 1017-style encoding.py without tokenize_prompt."""
+    import types
+
+    tok = Tokenizer(models.WordLevel({"a": 0, "[UNK]": 1}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "config.json").write_text('{"model_type":"deepseek_v41"}')
+    encoding = tmp_path / "encoding/encoding.py"
+    encoding.parent.mkdir()
+
+    class DummyFast:
+        @classmethod
+        def from_pretrained(cls, path, local_files_only=True):
+            inst = cls()
+            inst.path = path
+            return inst
+
+    monkeypatch.setitem(sys.modules, "transformers", types.SimpleNamespace(PreTrainedTokenizerFast=DummyFast))
+
+    encoding.write_text("def encode_messages(messages, **kwargs): return ''\n")
+    tok_1017 = load_tokenizer(tmp_path, chat=True)
+    assert callable(tok_1017._fidelity_encode_messages)
+    assert tok_1017._fidelity_tokenize_prompt is None
+
+    encoding.write_text(
+        "def encode_messages(messages, **kwargs): return ''\n"
+        "def tokenize_prompt(prompt, tokenizer): return [0]\n"
+        "def parse_message_from_completion_text(text, mode): return {'role': 'assistant'}\n"
+    )
+    tok_1214 = load_tokenizer(tmp_path, chat=True)
+    assert callable(tok_1214._fidelity_encode_messages)
+    assert callable(tok_1214._fidelity_tokenize_prompt)
+    assert callable(tok_1214._fidelity_parse_completion)
+    assert tok_1214._fidelity_tokenize_prompt("", tok_1214) == [0]
+

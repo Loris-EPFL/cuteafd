@@ -14,9 +14,14 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
 
 ## Supported checkpoints / quants
 
-- `deepseek-ai/DeepSeek-V4.1-Flash` — official release: FP8 32x32-block
+- `deepseek-ai/DeepSeek-V4.1-Flash` / `deepseek-ai/DeepSeek-V4.1-Flash-1017` /
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` — official releases: FP8 32x32-block
   coordinator weights (E4M3 + UE8M0 scales), native MXFP4 routed experts
-  (E2M1 + UE8M0 per 32).
+  (E2M1 + UE8M0 per 32). `1214` keeps the identical checkpoint geometry and
+  adds span-isolated chat control-token encoding (`encoding/encoding.py`
+  `tokenize_prompt`), running directly from the official checkpoint with
+  `ENGRAM_PLACEMENT=auto` and `HOST_CACHE_PLACEMENT=auto` (no StridedPLE
+  repack).
 - EXL3 K2–K4 routed-expert quants of the same checkpoint.
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
   and activations with E4M3 group-16 scales). The coordinator sends BF16
@@ -31,6 +36,9 @@ Release-only limited-bandwidth showcases keep the same max topology and checkpoi
 [NVFP4/NVFP4 replies](../../examples/configs/deepseek-v41-mxfp4-max-nvfp4-reply.config)
 (prefill/decode). The standard configs keep BF16 replies; development artifacts
 omit these optional combined compressed producers and reject explicit selection.
+Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`, `HOST_CACHE_PLACEMENT=auto`):
+[min](../../examples/configs/v41-flash-1214-min.config) ·
+[max](../../examples/configs/v41-flash-1214-max.config).
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).
 Its U8 rows contain 256 FP8 weight bytes followed by eight UE8M0 scale bytes.
 Three row-range parts per layer form one shared mapped row space;

@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--fixtures-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--session', default='native-vision-live-v1')
+    parser.add_argument('--model', default='deepseek-ai/DeepSeek-V4.1-Flash')
     args = parser.parse_args()
     assert not args.output.exists(), 'choose a new output path to preserve evidence'
     paths = [args.fixtures_dir / name for name in ['10016.jpg', 'baidu.png']]
@@ -68,7 +69,7 @@ def main():
         return result
 
     def body(indices, question, session=None):
-        return dict(model='deepseek-ai/DeepSeek-V4.1-Flash', messages=[dict(role='user', content=[
+        return dict(model=args.model, messages=[dict(role='user', content=[
             dict(type='text', text=(session or args.session) + '. ' + question)] + [
             dict(type='image_url', image_url=dict(url=images[i])) for i in indices])],
             thinking=dict(type='disabled'), temperature=0, max_tokens=96)

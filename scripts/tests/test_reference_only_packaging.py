@@ -478,6 +478,61 @@ def test_v41_root_arithmetic_maps_to_official_fp8_mxfp4():
         packager.reference_precision(dict(root_arithmetic=dict(arithmetic='x', source='y')), dict())
 
 
+def test_v41_1214_reference_pins_and_snapshot_contract(tmp_path):
+    """#808: DeepSeek-V4.1-Flash-1214 golden source pins, V41_ROOT arithmetic, and encoding.py
+    chat-encoder identity pass reference validation and packaging checks without 1017 hardcoding."""
+    import hashlib
+    from fidelity_windows import validate_text_source, verify_snapshot
+
+    revision = '8108c1f477ea07125394e8be834696f6f9b13cfe'
+    checkpoint = 'deepseek-ai/DeepSeek-V4.1-Flash-1214'
+    snap = tmp_path / revision
+    (snap / 'encoding').mkdir(parents=True)
+    (snap / 'config.json').write_text('{"model_type":"deepseek_v41"}')
+    (snap / 'tokenizer.json').write_text('{"version":"1.0"}')
+    (snap / 'encoding/encoding.py').write_text('def encode_messages(*a, **k): return ""\ndef tokenize_prompt(p, t): return []\n')
+    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+
+    arm = {
+        'checkpoint': checkpoint,
+        'snapshot_revision': revision,
+        'config_sha256': sha(snap / 'config.json'),
+        'tokenizer_sha256': sha(snap / 'tokenizer.json'),
+        'chat_template_kind': 'checkpoint_encoder',
+        'chat_template_sha256': sha(snap / 'encoding/encoding.py'),
+        'chat_encoder_file': 'encoding/encoding.py',
+        'text_source': 'engine',
+    }
+    panel = {
+        'family': 'deepseek_v41',
+        'checkpoint': checkpoint,
+        'tokenizer_sha256': arm['tokenizer_sha256'],
+        'generation_arm': arm,
+        'reference_snapshot': {k: arm[k] for k in ('checkpoint', 'snapshot_revision', 'config_sha256', 'tokenizer_sha256')},
+        'windows': [],
+    }
+    validate_text_source(panel)
+    assert packager.own_text(panel)
+    assert packager.panel_caveat(panel) == ''
+    identity = verify_snapshot(panel, snap)
+    assert identity['checkpoint'] == checkpoint
+    assert identity['snapshot_revision'] == revision
+
+    source_pin = {
+        'revision': revision,
+        'model_py_sha256': 'a' * 64,
+        'kernel_torch_sha256': 'b' * 64,
+        'golden_sha256': 'c' * 64,
+        'inference_config_sha256': 'd' * 64,
+    }
+    assert packager.validate_source_pins(source_pin) == source_pin
+    meta = {'root_arithmetic': dict(packager.V41_ROOT), 'source_pin': source_pin}
+    precision, arithmetic, source = packager.root_description(meta, panel)
+    assert precision == f'root ({packager.V41_PRECISION})'
+    assert arithmetic == packager.V41_ROOT['arithmetic']
+    assert source == packager.V41_ROOT['source']
+
+
 def test_identity_note_binds_the_computed_set_and_requires_all_windows_equal(tmp_path):
     proof = dict(old_set='a' * 64, new_set='b' * 64, old_rules='c' * 64, new_rules='d' * 64, all_equal=True,
                  windows=[dict(id='a00', equal=True), dict(id='a01', equal=True)])
