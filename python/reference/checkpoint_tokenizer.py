@@ -115,6 +115,32 @@ class _ErnieSegmentTokenizer:
         return self._full.decode(ids, skip_special_tokens=skip_special_tokens)
 
 
+def _exec_hashed_module(prefix: str, encoder: Path, *, register: bool = False):
+    """Compile and execute exact hashed source bytes without reading or writing __pycache__."""
+    source = encoder.read_bytes()
+    encoder_hash = hashlib.sha256(source).hexdigest()
+    mod_name = prefix + encoder_hash
+    spec = importlib.util.spec_from_file_location(mod_name, encoder)
+    module = importlib.util.module_from_spec(spec)
+    if register:
+        sys.modules[mod_name] = module
+    previous_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        exec(compile(source, str(encoder), "exec"), module.__dict__)
+    except BaseException:
+        if register:
+            sys.modules.pop(mod_name, None)
+        raise
+    finally:
+        sys.dont_write_bytecode = previous_dont_write
+    if _digest(encoder) != encoder_hash:
+        if register:
+            sys.modules.pop(mod_name, None)
+        raise ValueError("checkpoint chat encoder changed while loading")
+    return module, encoder_hash
+
+
 def load_tokenizer(path, *, chat=False):
     """Trust only the named local snapshot; bind Python and vocabulary bytes together."""
     path = Path(path)
@@ -138,14 +164,7 @@ def load_tokenizer(path, *, chat=False):
             encoder = snapshot / "encoding_ernie.py"
             if not encoder.is_file():
                 raise ValueError("ERNIE 5.5 checkpoint requires its official encoding_ernie.py")
-            encoder_hash = _digest(encoder)
-            mod_name = "fidelity_checkpoint_ernie_" + encoder_hash
-            spec = importlib.util.spec_from_file_location(mod_name, encoder)
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
-            if _digest(encoder) != encoder_hash:
-                raise ValueError("checkpoint chat encoder changed while loading")
+            module, encoder_hash = _exec_hashed_module("fidelity_checkpoint_ernie_", encoder, register=True)
             chat_identity = {
                 "chat_template_kind": "checkpoint_encoder",
                 "chat_template_sha256": encoder_hash,
@@ -157,12 +176,7 @@ def load_tokenizer(path, *, chat=False):
             encoder = snapshot / "encoding/encoding.py"
             if not encoder.is_file():
                 raise ValueError("DeepSeek checkpoint requires its official encoding/encoding.py")
-            encoder_hash = _digest(encoder)
-            spec = importlib.util.spec_from_file_location("fidelity_checkpoint_encoding_" + encoder_hash, encoder)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            if _digest(encoder) != encoder_hash:
-                raise ValueError("checkpoint chat encoder changed while loading")
+            module, encoder_hash = _exec_hashed_module("fidelity_checkpoint_encoding_", encoder)
             tokenizer._fidelity_encode_messages = module.encode_messages
             tokenizer._fidelity_tokenize_prompt = getattr(module, "tokenize_prompt", None)
             tokenizer._fidelity_parse_completion = getattr(module, "parse_message_from_completion_text", None)

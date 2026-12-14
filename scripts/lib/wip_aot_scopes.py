@@ -28,7 +28,21 @@ else:
 
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
-V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
+V41_RELEASES = ('deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+                'deepseek-ai/DeepSeek-V4.1-Flash-1214')
+LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
+# Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
+ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
+# Official Qwen4-35B-A3B releases, for offline scope derivation without local config.json.
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC')
+QWEN4_MOE_RELEASE_BITS = {
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC': 4,
+    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC': 3,
+}
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3', muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
@@ -41,7 +55,7 @@ VISION_ATTENTION_FAMILIES = {'qwen4', 'glm5_flash', 'muse_spark', 'mistral_large
 NATIVE_FAMILY_TOKENS = {'deepseek', 'glm', 'glmf', 'mimo', 'mimof', 'mimop', 'qwen', 'qwen4', 'step', 'step5'}
 NATIVE_FP8_SLUGS = {
     'deepseek-v4-flash', 'deepseek-v4-flash-0731', 'deepseek-v4-pro',
-    'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
+    'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214',
     'glm-5.3', 'glm-5.3-flash',
     'mimo-v2.6-flash', 'mimo-v2.6-flash-mopd', 'mimo-v2.6-pro', 'mimo-v2.6-pro-mopd',
     'step-5-preview',

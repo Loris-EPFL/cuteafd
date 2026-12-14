@@ -20,8 +20,9 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   (E2M1 + UE8M0 per 32). `1214` keeps the identical checkpoint geometry and
   adds span-isolated chat control-token encoding (`encoding/encoding.py`
   `tokenize_prompt`), running directly from the official checkpoint with
-  `ENGRAM_PLACEMENT=auto` and `HOST_CACHE_PLACEMENT=auto` (no StridedPLE
-  repack).
+  `ENGRAM_PLACEMENT=auto` (resolves to `local` on both 3-Spark and 6-Spark
+  starting layouts until `#810` enables fit-driven Spark auto promotion) and
+  `HOST_CACHE_PLACEMENT=auto` (no StridedPLE repack).
 - EXL3 K2–K4 routed-expert quants of the same checkpoint.
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
   and activations with E4M3 group-16 scales). The coordinator sends BF16
@@ -36,7 +37,8 @@ Release-only limited-bandwidth showcases keep the same max topology and checkpoi
 [NVFP4/NVFP4 replies](../../examples/configs/deepseek-v41-mxfp4-max-nvfp4-reply.config)
 (prefill/decode). The standard configs keep BF16 replies; development artifacts
 omit these optional combined compressed producers and reject explicit selection.
-Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`, `HOST_CACHE_PLACEMENT=auto`):
+Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`, resolving to `local` on both
+min/max until `#810` fit-driven Spark promotion; `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).

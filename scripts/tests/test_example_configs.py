@@ -1052,13 +1052,15 @@ def test_release_smoke_entry_passes_config_validation(entry: dict, tmp_path: Pat
     ("max", "2", "0,1", 6, "tp6"),
 ])
 def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
-    profile: str, rtx: str, gpus: str, sparks: int, tp_role: str,
+    profile: str, rtx: str, gpus: str, sparks: int, tp_role: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#808: official 1214 min/max configs use bundled dSpark + Spark vision with auto Engram/host-cache."""
     import importlib.util
 
     name = f"v41-flash-1214-{profile}.config"
     path = EXAMPLES / name
+    header = path.read_text()
+    assert "Requires a WIP/release build with DeepSeek-V4.1-Flash-1214 support" in header
     release = keys(ROOT / "cuteafd.config")
     expected = {
         "MODEL_ID": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
@@ -1083,10 +1085,18 @@ def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
     strided_row, = [row for row in published["cells"]
                     if row["checkpoint"] == "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"]
     assert strided_row["1rtx"]["status"] == strided_row["2rtx"]["status"] == "current"
-    # WIP AOT scope derivation resolves 1214 from seeded config.json without touching wip_aot_scopes.py.
+    # WIP AOT scope derivation resolves 1214 offline without any local config.json via V41_RELEASES.
     spec = importlib.util.spec_from_file_location("wip_aot_scopes_v41_1214", ROOT / "scripts/lib/wip_aot_scopes.py")
     wip_scopes = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(wip_scopes)
+    empty_hf = tmp_path / "empty-hf"
+    empty_hf.mkdir()
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "absent-ns"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    assert wip_scopes.checkpoint_snapshot(values) is None
+    assert wip_scopes.checkpoint_config(values) is None
+    assert wip_scopes.model_id_format(values["MODEL_ID"]) == "fp8"
     family, scopes = wip_scopes.config_scopes(values)
     assert family == "deepseek_v41"
     assert scopes["CUTEAFD_WIP_V41_AOT"] == "ON"

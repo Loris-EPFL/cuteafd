@@ -117,6 +117,12 @@ class ChatRenderer:
                     messages.insert(0, {"role": "system", "content": ""})
                 messages[0]["tools"] = copy.deepcopy(body["tools"])
             mode = "chat" if body.get("thinking", {}).get("type") == "disabled" else "thinking"
+            # Preserve 1017/1214 fidelity-recipe rendering:
+            # - response_format is intentionally omitted here because EngineClient.generate
+            #   drops response_format on the wire (window prompts carry their own JSON
+            #   instruction), whereas the live OpenAI server renders a Response Format section.
+            # - reasoning_effort defaults to official encoding.py's "high" (75; the live server
+            #   maps named "high" to 50). Windows carry explicit prompt_ids, so KL is unaffected.
             return self.encoder(messages, thinking_mode=mode,
                                 reasoning_effort=body.get("reasoning_effort", "high"))
         return self.tokenizer.apply_chat_template(
