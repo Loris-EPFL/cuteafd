@@ -31,23 +31,65 @@ pub(crate) fn trace_window(history: &[u32], limit: usize) -> (Option<usize>, usi
     (start, suffix, copy.to_vec())
 }
 
-/// Latest earlier occurrence of the longest matching history suffix (4-8 tokens).
+const MIN_MATCH: usize = 4;
+const MAX_MATCH: usize = 8;
+
+/// Match the last four tokens once, then extend each hit left. Visiting ends
+/// newest first and keeping only strictly longer matches breaks ties by recency.
 fn window(history: &[u32], limit: usize) -> (Option<usize>, usize, &[u32]) {
     let len = history.len();
-    for n in (4..=8).rev() {
-        if len <= n { continue; }
-        let tail = &history[len - n..];
-        if let Some(start) = (0..len - n).rev().find(|&i| &history[i..i + n] == tail) {
-            let from = start + n;
-            return (Some(start), n, &history[from..from + limit.min(len - from)]);
+    if len <= MIN_MATCH { return (None, 0, &[]); }
+    let last = history[len - 1];
+    let tail = &history[len - MIN_MATCH..];
+    let mut best = 0;
+    let mut from = 0;
+    let mut end = len - 1; // Exclude the suffix itself, not overlapping matches.
+    'search: for block in history[MIN_MATCH - 1..end].rchunks(16) {
+        end -= block.len();
+        // A branchless reduction lets LLVM reject a cache line at a time.
+        if !block.iter().fold(false, |hit, &token| hit | (token == last)) { continue; }
+        for (i, &token) in block.iter().enumerate().rev() {
+            let d = end + i + 1;
+            if token != last || &history[d - MIN_MATCH..d] != tail { continue; }
+            let mut n = MIN_MATCH;
+            while n < MAX_MATCH.min(d) && history[d - n - 1] == history[len - n - 1] { n += 1; }
+            if n > best {
+                best = n;
+                from = d;
+                if best == MAX_MATCH { break 'search; }
+            }
         }
     }
-    (None, 0, &[])
+    if best == 0 { return (None, 0, &[]); }
+    (Some(from - best), best, &history[from..from + limit.min(len - from)])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_longest_then_latest_across_blocks_and_overlaps() {
+        // Independent exhaustive oracle, including partial blocks and ties.
+        for len in 0..=13 {
+            for bits in 0..1u32 << len {
+                let tokens: Vec<_> = (0..len).map(|i| bits >> i & 1).collect();
+                let expected = (4..=8.min(len)).rev().find_map(|n| {
+                    (0..len - n).rev().find(|&i| tokens[i..i + n] == tokens[len - n..])
+                        .map(|i| (Some(i), n, &tokens[i + n..]))
+                }).unwrap_or((None, 0, &[]));
+                assert_eq!(window(&tokens, usize::MAX), expected, "{tokens:?}");
+            }
+        }
+        for gap in 0..=32 {
+            let mut tokens: Vec<_> = (0..8).collect();
+            tokens.extend(100..100 + gap);
+            tokens.extend([99, 4, 5, 6, 7, 99]); // newer, but shorter
+            tokens.extend(0..8);
+            assert_eq!(window(&tokens, 3), (Some(0), 8, &tokens[8..11]));
+            assert_eq!(window(&tokens, 0), (Some(0), 8, &tokens[8..8]));
+        }
+    }
 
     /// `copy` after an eight-token stretch that the history then repeats `suffix` tokens of.
     fn history(copy: &[u32], suffix: usize) -> Vec<u32> {
