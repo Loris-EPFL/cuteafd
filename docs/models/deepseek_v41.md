@@ -77,6 +77,17 @@ GPU-direct reply landing needs DMA-BUF support, which the RTX 5090 with the
 open driver does not provide; `SPARK_INTAKE=pinned` is the working mode there
 (`auto` caches one probe decision per process, from the first peer only).
 
+Prefill chunk size on one 32 GB RTX 5090 + 2 Sparks (400 W, `GPU_MEMORY_CAP=30GiB`,
+cold 8,192-token prompt in the release smoke): `PREFILL_BATCH_TOKENS` 768 / 1536
+/ 2752 gave 4,311 / 5,565 / 6,852 tok/s (768 control repeated 4,300), with C1 /
+C4 / C8 decode unchanged within noise (120-125 / 122-128 / 151-161). The cost is
+KV pool: the planner admits 10.56M / 9.83M / 7.94M / 6.49M / 4.50M tokens at
+768 / 1024 / 1536 / 2048 / 2752 rows. At the pinned `POOL_TOKENS=8519680` (eight
+full 1M windows) the largest chunk that starts is 1024 (4,948 tok/s, +15%; 1280
+and 1536 are refused by 0.5-0.6 GB); pick 2752 only if four 1M windows are enough.
+The quick generated-row fidelity differed by chunk size only in the third digit
+(1024: KL 0.0372, top-1 0.9563; 768: KL 0.0349, top-1 0.9575).
+
 Decode kernel recipe (build-time, Spark role only, bit-identical): export
 `CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first CUTEAFD_EXL3_DECODE_OCCUPANCY=1+80=2`
 when building the WIP slot (`./wip.sh`, with the native cache cleared: its key
