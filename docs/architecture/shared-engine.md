@@ -312,6 +312,14 @@ of one unit each. It never waits for more work to arrive.
 - Not the same thing as Spark wave merging (below): packing joins short
   prompts on the coordinator; wave merging joins full units on a Spark.
 
+### Cold-burst lead (V4.1)
+
+When several long prompts arrive together, V4.1 gives the front prompt up to
+three extra chunks per round so it can start answering earlier. The other
+prompts still take turns. Normal rotation applies if any request is decoding,
+any uncached prompt fits in four encoder calls, or the uncached lengths differ
+from the front prompt by more than a factor of two. Share zero still runs whole prompts.
+
 ### Deployment contract: units and span
 
 `cuteafd plan --deployment` publishes:

@@ -927,6 +927,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         if args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact { 0 }
         else { args.prefill_batch_tokens as usize });
     let whole = args.decode_share.decode_share == 0.0;
+    let shape = super::PrefillShape::from_args(args);
+    let call_rows = shape.rows * shape.waves;
     let mut times = super::prefill_target::V41PrefillTimes::default();
     // Keep pending owners outside the fallible loop so every fatal exit can drain them.
     let mut admitted = std::collections::VecDeque::<PackedAdmission>::new();
@@ -1253,14 +1255,17 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             }
         }
         // A prefill round at a completed boundary (both decode lanes drained):
-        // one call of each waiting prompt, or every prompt whole with share 0.
-        if prefills.due(active.iter().any(Option::is_some)) {
+        // let one long prompt reach decode early instead of finishing a burst in lockstep.
+        let decoding = active.iter().any(Option::is_some);
+        if prefills.due(decoding) {
+            let lead = !whole && !decoding && queue::cold_burst(prefills.iter(), call_rows,
+                |waiting| waiting.prepared.prompt.len().saturating_sub(waiting.cached));
             stall::mark(stall::Phase::Admission, active.iter().flatten().count() + prefills.len());
             let mut round = Round { lib, args, runtime, first: &mut *first, first_transport: &mut *first_transport,
                 second_transport: second_transport.as_deref_mut(), requests: &mut *requests, prefill: &mut *prefill_slots,
                 draft: draft.as_deref_mut(), prefixes: &mut prefixes, times: &mut times, active: &mut active, whole };
             // The packed pass runs inside the round's timed window: its time is owed too.
-            let finished = prefills.round_with(&mut round, prepare_round::<P>,
+            let finished = prefills.round_with(&mut round, lead, prepare_round::<P>,
                 |round, entry| queue::chunk(round, entry))?;
             for (_, result) in finished { result?; }
             prefills.settle(active.iter().any(Option::is_some));

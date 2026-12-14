@@ -16,6 +16,8 @@
 //! Share 0 is the previous rule: a round prefills every waiting prompt whole
 //! before the next step. What a chunk computes never changes: a prompt's
 //! chunks are cut at the same rows; only when other sequences step moves.
+//!
+//! A cold burst can give one prompt a bounded lead before the first decode.
 //! After Hugh Madden's glm53f-afd decode share (MIT, v1.1.0 49392af).
 use anyhow::Result;
 use std::cell::{Cell, RefCell};
@@ -83,6 +85,9 @@ pub(crate) fn run_to_end<D: PrefillDriver>(driver: &mut D, cursor: &mut D::Curso
 /// a burst of short prompts prefills in one round, a long prompt gets one
 /// chunk per round.
 pub(crate) const ROUND_S: f64 = 1.0;
+
+/// Total chunk budget for a leading prompt, including its normal turn.
+pub(crate) const LEAD_BUDGET: usize = 4;
 
 #[derive(Debug, Clone, Copy, clap::Args)]
 pub(crate) struct DecodeShareArgs {
@@ -219,13 +224,13 @@ impl<P> PrefillQueue<P> {
     /// Returns the prompts that finished (`Ok`) or failed (`Err`); call
     /// [`Self::settle`] once the finished ones joined the running requests.
     pub fn round(&mut self, chunk: impl FnMut(&mut P) -> Result<Chunk>) -> Vec<(P, Result<()>)> {
-        self.round_since(Instant::now(), &Cell::default(), chunk)
+        self.round_since(Instant::now(), &Cell::default(), false, chunk)
     }
 
     /// `excluded` tracks time spent on non-prefill owners between chunks of this round.
     pub(crate) fn round_excluding(&mut self, excluded: &Cell<Duration>, chunk: impl FnMut(&mut P) -> Result<Chunk>)
         -> Vec<(P, Result<()>)> {
-        self.round_since(Instant::now(), excluded, chunk)
+        self.round_since(Instant::now(), excluded, false, chunk)
     }
 
     /// [`Self::round`] after `prepare` (e.g. a family's packed pass over the
@@ -233,17 +238,23 @@ impl<P> PrefillQueue<P> {
     /// the round, so the running requests are owed their share of it too.
     /// `context` is lent to both steps in turn. A `prepare` error ends the
     /// round before any chunk runs.
-    pub fn round_with<C>(&mut self, context: &mut C, prepare: impl FnOnce(&mut C, &mut Self) -> Result<()>,
+    /// With `lead`, keep the front prompt ahead of the rotation until a
+    /// prompt finishes. The rotation itself still serves at least one peer.
+    pub fn round_with<C>(&mut self, context: &mut C, lead: bool,
+        prepare: impl FnOnce(&mut C, &mut Self) -> Result<()>,
         mut chunk: impl FnMut(&mut C, &mut P) -> Result<Chunk>) -> Result<Vec<(P, Result<()>)>> {
         let started = Instant::now();
         prepare(context, self)?;
-        Ok(self.round_since(started, &Cell::default(), |prompt| chunk(context, prompt)))
+        Ok(self.round_since(started, &Cell::default(), lead, |prompt| chunk(context, prompt)))
     }
 
-    fn round_since(&mut self, started: Instant, excluded: &Cell<Duration>, mut chunk: impl FnMut(&mut P) -> Result<Chunk>) -> Vec<(P, Result<()>)> {
+    fn round_since(&mut self, started: Instant, excluded: &Cell<Duration>, lead: bool,
+        mut chunk: impl FnMut(&mut P) -> Result<Chunk>) -> Vec<(P, Result<()>)> {
         let whole = self.share == 0.0;
         let mut out = Vec::new();
         let mut ran = VecDeque::new();
+        let mut leader = None;
+        let mut lead = lead && !whole && self.waiting.len() > 1;
         while let Some(mut prompt) = self.waiting.pop_front() {
             if !whole && (!ran.is_empty() || !out.is_empty()) && started.elapsed().saturating_sub(excluded.get()).as_secs_f64() >= self.round_s {
                 self.waiting.push_front(prompt);
@@ -253,14 +264,27 @@ impl<P> PrefillQueue<P> {
                 match chunk(&mut prompt) {
                     Ok(Chunk::Done) => out.push((prompt, Ok(()))),
                     Ok(Chunk::More) if whole => continue,
+                    Ok(Chunk::More) if lead => leader = Some(prompt),
                     Ok(Chunk::More) => ran.push_back(prompt),
                     Err(error) => out.push((prompt, Err(error))),
                 }
                 break;
             }
+            lead = false;
         }
-        let prompts = (out.len() + ran.len()) as u64;
+        let prompts = (out.len() + ran.len() + usize::from(leader.is_some())) as u64;
         self.waiting.extend(ran);
+        if let Some(mut prompt) = leader {
+            // Don't delay an answer (or recovery) once any peer has finished.
+            let mut remaining = if out.is_empty() { LEAD_BUDGET - 1 } else { 0 };
+            loop {
+                if remaining == 0 { self.waiting.push_front(prompt); break; }
+                match chunk(&mut prompt) {
+                    Ok(Chunk::More) => remaining -= 1,
+                    result => { out.push((prompt, result.map(|_| ()))); break; }
+                }
+            }
+        }
         self.last_round = started.elapsed().saturating_sub(excluded.get()).as_secs_f64();
         self.stats.record_round(self.last_round, prompts);
         out
@@ -596,7 +620,7 @@ mod tests {
         let mut queue = PrefillQueue::new(0.5);
         queue.push(Prompt { id: 0, left: 2 });
         let mut log = Vec::new();
-        let finished = queue.round_with(&mut log, |log, queue| {
+        let finished = queue.round_with(&mut log, false, |log, queue| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             log.push(queue.len());
             Ok(())
@@ -606,7 +630,7 @@ mod tests {
         queue.settle(true);
         // Share 0.5 owes the round's time, preparation included.
         assert!(queue.decode_seconds() >= 0.02, "{}", queue.decode_seconds());
-        let failed = queue.round_with(&mut log, |_, _| anyhow::bail!("prepare failed"), |_, _| panic!("no chunk"));
+        let failed = queue.round_with(&mut log, false, |_, _| anyhow::bail!("prepare failed"), |_, _| panic!("no chunk"));
         assert!(failed.is_err() && queue.len() == 1);
     }
 
@@ -895,5 +919,19 @@ mod tests {
             }
             assert!(paired.is_empty());
         }
+    }
+
+    #[test]
+    fn a_leader_never_starves_the_rotation_even_with_a_one_wave_budget() {
+        let mut queue = PrefillQueue::new(0.2).one_wave_rounds();
+        for id in 0..4 { queue.push(id); }
+        let mut served = Vec::new();
+        for _ in 0..3 {
+            queue.round_with(&mut served, true, |_, _| Ok(()), |log, &mut id| {
+                log.push(id);
+                Ok(Chunk::More)
+            }).unwrap();
+        }
+        assert_eq!(served.into_iter().filter(|&id| id != 0).collect::<Vec<_>>(), [1, 2, 3]);
     }
 }

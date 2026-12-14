@@ -10,6 +10,13 @@
 //! whose client left is answered and released in its own chunk, so the next
 //! prompt's call starts on reset connections, as before.
 //!
+//! A cold burst of equally long prompts gives the oldest a bounded lead: while
+//! nothing decodes and every waiting prompt is in its size class, it runs up
+//! to the queue's lead chunks after the round, so the first answer starts
+//! while the burst still prefills; every other prompt still runs a call in its
+//! rotation. Once anything decodes (or a far shorter prompt waits) rounds are
+//! the plain one-call rotation again.
+//!
 //! Links are reset only when a call could have left a wave in flight: a failed
 //! call (or a failed packed pass, recovered once in the round's prologue). A
 //! client that left is answered at a drained boundary, never mid-call, so it
@@ -31,6 +38,18 @@ pub(in crate::families::deepseek_v41::v41_native_serve) struct Queued<T, C> {
 
 impl<T, C> Queued<T, C> {
     pub fn request(&self) -> Option<&T> { self.request.as_ref() }
+}
+
+/// Keep the normal rotation for a short arrival or a nearly complete cache hit.
+/// Use original uncached lengths so the leader stays eligible as it progresses.
+pub(super) fn cold_burst<'a, T: 'a, C: 'a>(waiting: impl Iterator<Item = &'a Queued<T, C>>,
+    call_rows: usize, uncached: impl Fn(&T) -> usize) -> bool {
+    // For short bursts, splitting decode into smaller batches costs more
+    // than the head start saves. Require more than a full lead round.
+    let budget = call_rows.saturating_mul(crate::shared::prefill_share::LEAD_BUDGET);
+    let mut spans = waiting.map(|q| q.request().map_or(0, &uncached));
+    let Some(first) = spans.next() else { return false };
+    first > budget && spans.all(|n| n > budget && first <= n.saturating_mul(2) && n <= first.saturating_mul(2))
 }
 
 /// What a round's chunk does with a prompt, implemented by the serve loop
@@ -420,5 +439,95 @@ mod tests {
         assert_eq!(host.admitted, [(11, 1)]);
         assert_eq!(host.resets, 0);
         assert!(host.log.borrow().is_empty(), "packed members make no call of their own");
+    }
+
+    /// A cold-burst round as the serve loop runs it: the oldest waiting prompt
+    /// leads while nothing decodes, and only when every waiting prompt is in
+    /// its size class (within a factor of two of its prompt tokens).
+    fn lead_round(queue: &mut PrefillQueue<Queued<Prompt, Cursor>>, host: &mut FakeHost, decoding: bool) {
+        let lead = !decoding && cold_burst(queue.iter(), host.rows * host.waves, |p| p.tokens);
+        for (entry, result) in queue.round_with(host, lead, |_, _| Ok(()),
+            |host, entry| chunk(host, entry)).unwrap() {
+            result.unwrap();
+            assert!(entry.request.is_none() && entry.cursor.suffix.is_none(), "a left prompt holds nothing");
+        }
+    }
+
+    #[test]
+    fn a_burst_that_fits_one_lead_budget_keeps_the_batch_together() {
+        let mut host = host(0.2, 768, 3);
+        let mut queue = queue(&mut host, 0.2, &[8192; 8], &Rc::default());
+        lead_round(&mut queue, &mut host, false);
+        assert_eq!(host.log.borrow().iter().map(|(id, _)| *id).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cold_burst_lead_starts_the_first_answer_and_keeps_the_rest_progressing() {
+        let mut host = host(0.2, 2752, 3);
+        let closed = Rc::default();
+        let tokens = 40000;
+        let mut queue = queue(&mut host, 0.2, &[tokens; 8], &closed);
+        let mut rounds = 0;
+        while host.admitted.is_empty() && !queue.is_empty() {
+            lead_round(&mut queue, &mut host, false);
+            rounds += 1;
+        }
+        assert_eq!(host.admitted, [(10, 0)], "the oldest answered before the rest");
+        let first: Vec<Range<usize>> = host.log.borrow().iter().filter(|(id, _)| *id == 0)
+            .map(|(_, span)| span.clone()).collect();
+        assert_eq!(first, super::super::super::prefill_target::one_call_spans(tokens, 0, 2752, 3));
+        let others: Vec<usize> = host.log.borrow().iter().filter(|(id, _)| *id != 0).map(|(id, _)| *id).collect();
+        assert_eq!(others, (0..rounds).flat_map(|_| 1..8).collect::<Vec<_>>(), "the lead replaced no peer's turn");
+        let before = host.log.borrow().len();
+        lead_round(&mut queue, &mut host, true);
+        assert_eq!(host.log.borrow()[before..].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (1..8).collect::<Vec<_>>(), "decoding: the plain rotation, no lead");
+        while !queue.is_empty() { lead_round(&mut queue, &mut host, true); }
+        assert_eq!(host.admitted.iter().map(|&(_, id)| id).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        for id in 0..8 {
+            let spans: Vec<Range<usize>> = host.log.borrow().iter().filter(|(i, _)| *i == id)
+                .map(|(_, span)| span.clone()).collect();
+            assert_eq!(spans, super::super::super::prefill_target::one_call_spans(tokens, 0, 2752, 3),
+                "the lead kept prompt {id}'s call plan");
+        }
+    }
+
+    /// A far shorter prompt queued behind a cold long burst ends the lead: the
+    /// round is the plain rotation, so that prompt runs its call in the same
+    /// round instead of behind lead calls, and the lead resumes once it left.
+    #[test]
+    fn a_far_shorter_arrival_ends_the_lead_and_runs_in_the_same_round() {
+        let mut host = host(0.2, 2752, 3);
+        let closed = Rc::default();
+        let mut queue = queue(&mut host, 0.2, &[60000, 60000, 900], &closed);
+        lead_round(&mut queue, &mut host, false);
+        assert_eq!(host.log.borrow().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0, 1, 2],
+            "no lead call before the short prompt");
+        assert!(host.admitted.is_empty());
+        lead_round(&mut queue, &mut host, false);
+        assert_eq!(host.admitted, [(12, 2)], "the short prompt answers after two calls");
+        assert_eq!(host.log.borrow()[3..].iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0, 1, 2],
+            "still the plain rotation while the short prompt waits");
+        lead_round(&mut queue, &mut host, false);
+        assert_eq!(host.log.borrow()[6..].iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0, 1, 0, 0, 0],
+            "the lead resumes once the short prompt left");
+    }
+
+    /// A client that leaves while leading is answered at its next chunk: the
+    /// lead stops, no other prompt takes its place, and the rest rotate.
+    #[test]
+    fn a_departed_leader_stops_the_lead_without_delaying_the_rest() {
+        let mut host = host(0.2, 2752, 3);
+        let closed: Rc<RefCell<BTreeSet<usize>>> = Rc::default();
+        let mut queue = queue(&mut host, 0.2, &[60000, 60000, 60000], &closed);
+        lead_round(&mut queue, &mut host, false);
+        let before = host.log.borrow().len();
+        closed.borrow_mut().insert(0);
+        lead_round(&mut queue, &mut host, false);
+        assert_eq!(host.failed, [(0, "client disconnected".to_owned())]);
+        assert!(!host.leases.contains(&0));
+        assert_eq!(queue.iter().map(|entry| entry.slot).collect::<Vec<_>>(), [11, 12]);
+        let round: Vec<usize> = host.log.borrow()[before..].iter().map(|(id, _)| *id).collect();
+        assert_eq!(round, [1, 2], "the departed leader made no call; the rest ran once");
     }
 }
