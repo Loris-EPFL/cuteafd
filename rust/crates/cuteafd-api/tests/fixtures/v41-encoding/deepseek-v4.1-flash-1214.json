@@ -1,0 +1,4727 @@
+{
+ "checkpoint": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+ "snapshot_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+ "encoding_sha256": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f",
+ "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+ "cases": [
+  {
+   "id": "drop_thinking_tool_result_continues_turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r2",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "value"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     148
+    ],
+    [
+     173,
+     175
+    ],
+    [
+     214,
+     216
+    ],
+    [
+     240,
+     242
+    ],
+    [
+     250,
+     253
+    ],
+    [
+     263,
+     272
+    ],
+    [
+     282,
+     308
+    ],
+    [
+     318,
+     329
+    ],
+    [
+     339,
+     346
+    ],
+    [
+     385,
+     417
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    83,
+    19,
+    128804,
+    128822,
+    67,
+    19,
+    1,
+    128803,
+    83,
+    20,
+    128804,
+    128821,
+    84,
+    20,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    5197,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "drop_thinking_next_user_turn",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r2",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "value"
+     },
+     {
+      "role": "assistant",
+      "content": "a3",
+      "reasoning_content": "r3"
+     },
+     {
+      "role": "user",
+      "content": "q3"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜></think>a3<｜end▁of▁sentence｜><｜User｜>q3<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     148
+    ],
+    [
+     173,
+     175
+    ],
+    [
+     214,
+     216
+    ],
+    [
+     241,
+     244
+    ],
+    [
+     254,
+     263
+    ],
+    [
+     273,
+     299
+    ],
+    [
+     309,
+     320
+    ],
+    [
+     330,
+     337
+    ],
+    [
+     376,
+     408
+    ],
+    [
+     433,
+     435
+    ],
+    [
+     474,
+     476
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    83,
+    19,
+    128804,
+    128822,
+    67,
+    19,
+    1,
+    128803,
+    83,
+    20,
+    128804,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    5197,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128822,
+    67,
+    21,
+    1,
+    128803,
+    83,
+    21,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "tools_keep_reasoning_across_turns",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r2",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "value"
+     },
+     {
+      "role": "assistant",
+      "content": "a3",
+      "reasoning_content": "r3"
+     },
+     {
+      "role": "user",
+      "content": "q3"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50,
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "lookup",
+       "description": "Look up a value",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "limit": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"lookup\", \"description\": \"Look up a value\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>q1<｜Assistant｜><think>r1</think>a1<｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>r3</think>a3<｜end▁of▁sentence｜><｜User｜>q3<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     252
+    ],
+    [
+     262,
+     299
+    ],
+    [
+     309,
+     318
+    ],
+    [
+     328,
+     356
+    ],
+    [
+     366,
+     438
+    ],
+    [
+     448,
+     466
+    ],
+    [
+     476,
+     486
+    ],
+    [
+     496,
+     530
+    ],
+    [
+     540,
+     551
+    ],
+    [
+     561,
+     796
+    ],
+    [
+     803,
+     853
+    ],
+    [
+     860,
+     863
+    ],
+    [
+     871,
+     947
+    ],
+    [
+     955,
+     1280
+    ],
+    [
+     1292,
+     1294
+    ],
+    [
+     1318,
+     1320
+    ],
+    [
+     1328,
+     1330
+    ],
+    [
+     1369,
+     1371
+    ],
+    [
+     1395,
+     1397
+    ],
+    [
+     1405,
+     1408
+    ],
+    [
+     1418,
+     1427
+    ],
+    [
+     1437,
+     1463
+    ],
+    [
+     1473,
+     1484
+    ],
+    [
+     1494,
+     1501
+    ],
+    [
+     1540,
+     1572
+    ],
+    [
+     1596,
+     1598
+    ],
+    [
+     1606,
+     1608
+    ],
+    [
+     1647,
+     1649
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    86262,
+    372,
+    27193,
+    271,
+    3476,
+    611,
+    3278,
+    304,
+    260,
+    1341,
+    294,
+    6704,
+    304,
+    1694,
+    3287,
+    270,
+    3967,
+    734,
+    3417,
+    16,
+    2042,
+    588,
+    34756,
+    6704,
+    513,
+    4985,
+    260,
+    38322,
+    128825,
+    10699,
+    48902,
+    5603,
+    1277,
+    270,
+    2502,
+    979,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    84476,
+    46630,
+    4130,
+    61729,
+    35044,
+    4,
+    3418,
+    1281,
+    11476,
+    94,
+    19836,
+    3320,
+    6,
+    46630,
+    4130,
+    61729,
+    56909,
+    1718,
+    128825,
+    10767,
+    1018,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    20,
+    3816,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    4697,
+    3524,
+    8252,
+    1531,
+    366,
+    12038,
+    412,
+    344,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    11476,
+    4,
+    37419,
+    1884,
+    710,
+    915,
+    4815,
+    343,
+    62896,
+    14,
+    2631,
+    2065,
+    634,
+    14,
+    31939,
+    14,
+    8435,
+    754,
+    2281,
+    270,
+    1990,
+    295,
+    26639,
+    8786,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    19836,
+    4,
+    108526,
+    3575,
+    6892,
+    71144,
+    344,
+    22104,
+    343,
+    89944,
+    284,
+    513,
+    223,
+    128821,
+    754,
+    440,
+    74366,
+    5238,
+    782,
+    5553,
+    22805,
+    6352,
+    223,
+    128821,
+    1613,
+    128822,
+    119907,
+    1117,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    13079,
+    6922,
+    14,
+    5238,
+    6578,
+    1561,
+    223,
+    128822,
+    418,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    795,
+    17829,
+    28249,
+    13178,
+    8380,
+    271,
+    24313,
+    2852,
+    3362,
+    582,
+    12533,
+    1425,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    18948,
+    890,
+    260,
+    1990,
+    1760,
+    582,
+    46172,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    10325,
+    1760,
+    582,
+    68838,
+    3362,
+    28612,
+    12066,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    87928,
+    582,
+    39673,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    39648,
+    4,
+    3831,
+    33236,
+    3476,
+    74366,
+    29851,
+    1605,
+    270,
+    3554,
+    6428,
+    4105,
+    2329,
+    305,
+    10767,
+    5815,
+    8380,
+    304,
+    34756,
+    4105,
+    10699,
+    603,
+    128803,
+    83,
+    19,
+    128804,
+    128821,
+    84,
+    19,
+    128822,
+    67,
+    19,
+    1,
+    128803,
+    83,
+    20,
+    128804,
+    128821,
+    84,
+    20,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    5197,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128821,
+    84,
+    21,
+    128822,
+    67,
+    21,
+    1,
+    128803,
+    83,
+    21,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "drop_thinking_tool_results_then_user_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "r1",
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "b",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": "rb"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": "ra"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>ra</tool_result>\n\n<tool_result>rb</tool_result>\n\nq2<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     148
+    ],
+    [
+     173,
+     176
+    ],
+    [
+     186,
+     195
+    ],
+    [
+     205,
+     231
+    ],
+    [
+     241,
+     251
+    ],
+    [
+     261,
+     287
+    ],
+    [
+     297,
+     308
+    ],
+    [
+     318,
+     325
+    ],
+    [
+     364,
+     428
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    83,
+    19,
+    128804,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    337,
+    1718,
+    72461,
+    46148,
+    4697,
+    30,
+    72461,
+    46148,
+    32,
+    41045,
+    1718,
+    72461,
+    46148,
+    4697,
+    83,
+    20,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "mid_conversation_system_message",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "sys"
+     },
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "r1"
+     },
+     {
+      "role": "system",
+      "content": "mid sys"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 88
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>mid sys<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     137
+    ],
+    [
+     149,
+     151
+    ],
+    [
+     176,
+     178
+    ],
+    [
+     219,
+     226
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    2851,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    44489,
+    128803,
+    83,
+    19,
+    128804,
+    128822,
+    67,
+    19,
+    1,
+    128799,
+    14062,
+    22832,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "leading_system_message",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "hello"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>hello<｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     43,
+     71
+    ],
+    [
+     83,
+     88
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    3476,
+    477,
+    260,
+    11502,
+    22896,
+    16,
+    128803,
+    33310,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "chat_mode_no_effort",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hello"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     46
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    33310,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "reasoning_effort_1",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "question"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 1
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 1 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>question<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     133
+    ],
+    [
+     145,
+     153
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    19,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    20072,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "reasoning_effort_42",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "question"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 42
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 42 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>question<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     154
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    3180,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    20072,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "reasoning_effort_75",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "question"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 75
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>question<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     154
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    2402,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    20072,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "reasoning_effort_100",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "question"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 100
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>question<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     135
+    ],
+    [
+     147,
+     155
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1457,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    20072,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "tool_instructions_chat_mode",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "system"
+     },
+     {
+      "role": "user",
+      "content": "question"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    },
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "lookup",
+       "description": "Look up a value",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "limit": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>system\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"lookup\", \"description\": \"Look up a value\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\"}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>question<｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     43,
+     167
+    ],
+    [
+     177,
+     214
+    ],
+    [
+     224,
+     233
+    ],
+    [
+     243,
+     271
+    ],
+    [
+     281,
+     353
+    ],
+    [
+     363,
+     381
+    ],
+    [
+     391,
+     401
+    ],
+    [
+     411,
+     445
+    ],
+    [
+     455,
+     466
+    ],
+    [
+     476,
+     711
+    ],
+    [
+     718,
+     768
+    ],
+    [
+     775,
+     778
+    ],
+    [
+     786,
+     862
+    ],
+    [
+     870,
+     1195
+    ],
+    [
+     1207,
+     1215
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    27824,
+    271,
+    372,
+    27193,
+    271,
+    3476,
+    611,
+    3278,
+    304,
+    260,
+    1341,
+    294,
+    6704,
+    304,
+    1694,
+    3287,
+    270,
+    3967,
+    734,
+    3417,
+    16,
+    2042,
+    588,
+    34756,
+    6704,
+    513,
+    4985,
+    260,
+    38322,
+    128825,
+    10699,
+    48902,
+    5603,
+    1277,
+    270,
+    2502,
+    979,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    84476,
+    46630,
+    4130,
+    61729,
+    35044,
+    4,
+    3418,
+    1281,
+    11476,
+    94,
+    19836,
+    3320,
+    6,
+    46630,
+    4130,
+    61729,
+    56909,
+    1718,
+    128825,
+    10767,
+    1018,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    20,
+    3816,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    4697,
+    3524,
+    8252,
+    1531,
+    366,
+    12038,
+    412,
+    344,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    11476,
+    4,
+    37419,
+    1884,
+    710,
+    915,
+    4815,
+    343,
+    62896,
+    14,
+    2631,
+    2065,
+    634,
+    14,
+    31939,
+    14,
+    8435,
+    754,
+    2281,
+    270,
+    1990,
+    295,
+    26639,
+    8786,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    19836,
+    4,
+    108526,
+    3575,
+    6892,
+    71144,
+    344,
+    22104,
+    343,
+    89944,
+    284,
+    513,
+    223,
+    128821,
+    754,
+    440,
+    74366,
+    5238,
+    782,
+    5553,
+    22805,
+    6352,
+    223,
+    128821,
+    1613,
+    128822,
+    119907,
+    1117,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    13079,
+    6922,
+    14,
+    5238,
+    6578,
+    1561,
+    223,
+    128822,
+    418,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    795,
+    17829,
+    28249,
+    13178,
+    8380,
+    271,
+    24313,
+    2852,
+    3362,
+    582,
+    12533,
+    1425,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    18948,
+    890,
+    260,
+    1990,
+    1760,
+    582,
+    46172,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    10325,
+    1760,
+    582,
+    68838,
+    3362,
+    28612,
+    12066,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    87928,
+    582,
+    39673,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    39648,
+    4,
+    3831,
+    33236,
+    3476,
+    74366,
+    29851,
+    1605,
+    270,
+    3554,
+    6428,
+    4105,
+    2329,
+    305,
+    10767,
+    5815,
+    8380,
+    304,
+    34756,
+    4105,
+    10699,
+    603,
+    128803,
+    20072,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "renders_images",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "inspect"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       }
+      ]
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>inspect\n\n<｜deepseek_image｜><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     50
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    261,
+    25133,
+    271,
+    129264,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "tool_result_images_follow_call_order",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "id": "a",
+        "type": "function",
+        "function": {
+         "name": "a",
+         "arguments": "{}"
+        }
+       },
+       {
+        "id": "b",
+        "type": "function",
+        "function": {
+         "name": "b",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "b",
+      "content": [
+       {
+        "type": "text",
+        "text": "result b"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AQ=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "a",
+      "content": [
+       {
+        "type": "text",
+        "text": "result a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AQ=="
+        }
+       }
+      ]
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜><｜deepseek_image｜><｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"a\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"b\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>result a\n\n<｜deepseek_image｜></tool_result>\n\n<tool_result>result b\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     88,
+     91
+    ],
+    [
+     101,
+     110
+    ],
+    [
+     120,
+     141
+    ],
+    [
+     151,
+     161
+    ],
+    [
+     171,
+     192
+    ],
+    [
+     202,
+     213
+    ],
+    [
+     223,
+     230
+    ],
+    [
+     269,
+     292
+    ],
+    [
+     314,
+     353
+    ],
+    [
+     375,
+     389
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    129264,
+    128804,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    67,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    68,
+    32572,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    9001,
+    260,
+    271,
+    129264,
+    1718,
+    72461,
+    46148,
+    4697,
+    30,
+    72461,
+    46148,
+    32,
+    9001,
+    291,
+    271,
+    129264,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "test_input_1",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What's the weather like in Beijing?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "The user wants the weather in Beijing. I should call get_weather.",
+      "content": "",
+      "tool_calls": [
+       {
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"location\": \"Beijing\", \"unit\": \"celsius\"}"
+        },
+        "id": "call_0"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_0",
+      "content": "{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 75,
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a specific location",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "location": {
+          "type": "string",
+          "description": "The city name"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "celsius",
+           "fahrenheit"
+          ],
+          "description": "Temperature unit"
+         }
+        },
+        "required": [
+         "location"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web for information",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string",
+          "description": "Search query"
+         },
+         "num_results": {
+          "type": "integer",
+          "description": "Number of results to return"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful assistant.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a specific location\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"The city name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"description\": \"Temperature unit\"}}, \"required\": [\"location\"]}}\n{\"name\": \"search\", \"description\": \"Search the web for information\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Search query\"}, \"num_results\": {\"type\": \"integer\", \"description\": \"Number of results to return\"}}, \"required\": [\"query\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What's the weather like in Beijing?<｜Assistant｜><think>The user wants the weather in Beijing. I should call get_weather.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"location\" string=\"true\">Beijing</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}</tool_result><｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     280
+    ],
+    [
+     290,
+     327
+    ],
+    [
+     337,
+     346
+    ],
+    [
+     356,
+     384
+    ],
+    [
+     394,
+     466
+    ],
+    [
+     476,
+     494
+    ],
+    [
+     504,
+     514
+    ],
+    [
+     524,
+     558
+    ],
+    [
+     568,
+     579
+    ],
+    [
+     589,
+     824
+    ],
+    [
+     831,
+     881
+    ],
+    [
+     888,
+     891
+    ],
+    [
+     899,
+     975
+    ],
+    [
+     983,
+     1749
+    ],
+    [
+     1761,
+     1796
+    ],
+    [
+     1820,
+     1885
+    ],
+    [
+     1893,
+     1896
+    ],
+    [
+     1906,
+     1915
+    ],
+    [
+     1925,
+     1954
+    ],
+    [
+     1964,
+     2014
+    ],
+    [
+     2024,
+     2037
+    ],
+    [
+     2047,
+     2093
+    ],
+    [
+     2103,
+     2117
+    ],
+    [
+     2127,
+     2138
+    ],
+    [
+     2148,
+     2155
+    ],
+    [
+     2194,
+     2278
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    2402,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    3476,
+    477,
+    260,
+    11502,
+    22896,
+    339,
+    372,
+    27193,
+    271,
+    3476,
+    611,
+    3278,
+    304,
+    260,
+    1341,
+    294,
+    6704,
+    304,
+    1694,
+    3287,
+    270,
+    3967,
+    734,
+    3417,
+    16,
+    2042,
+    588,
+    34756,
+    6704,
+    513,
+    4985,
+    260,
+    38322,
+    128825,
+    10699,
+    48902,
+    5603,
+    1277,
+    270,
+    2502,
+    979,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    84476,
+    46630,
+    4130,
+    61729,
+    35044,
+    4,
+    3418,
+    1281,
+    11476,
+    94,
+    19836,
+    3320,
+    6,
+    46630,
+    4130,
+    61729,
+    56909,
+    1718,
+    128825,
+    10767,
+    1018,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    20,
+    3816,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    4697,
+    3524,
+    8252,
+    1531,
+    366,
+    12038,
+    412,
+    344,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    11476,
+    4,
+    37419,
+    1884,
+    710,
+    915,
+    4815,
+    343,
+    62896,
+    14,
+    2631,
+    2065,
+    634,
+    14,
+    31939,
+    14,
+    8435,
+    754,
+    2281,
+    270,
+    1990,
+    295,
+    26639,
+    8786,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    19836,
+    4,
+    108526,
+    3575,
+    6892,
+    71144,
+    344,
+    22104,
+    343,
+    89944,
+    284,
+    513,
+    223,
+    128821,
+    754,
+    440,
+    74366,
+    5238,
+    782,
+    5553,
+    22805,
+    6352,
+    223,
+    128821,
+    1613,
+    128822,
+    119907,
+    1117,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    13079,
+    6922,
+    14,
+    5238,
+    6578,
+    1561,
+    223,
+    128822,
+    418,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    795,
+    17829,
+    28249,
+    13178,
+    8380,
+    271,
+    24313,
+    2852,
+    3362,
+    582,
+    1133,
+    65,
+    50219,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    6287,
+    270,
+    9670,
+    362,
+    260,
+    3549,
+    6830,
+    1760,
+    582,
+    46172,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    10325,
+    1760,
+    582,
+    68838,
+    3362,
+    28612,
+    33182,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    671,
+    4593,
+    2329,
+    87928,
+    582,
+    15165,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    1760,
+    582,
+    47002,
+    3362,
+    20584,
+    69,
+    33030,
+    1760,
+    582,
+    72,
+    37988,
+    45390,
+    582,
+    20855,
+    3362,
+    582,
+    78130,
+    4761,
+    4,
+    55695,
+    582,
+    24486,
+    3362,
+    20584,
+    33182,
+    13747,
+    30316,
+    24313,
+    2852,
+    3362,
+    582,
+    14346,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    12386,
+    270,
+    6545,
+    362,
+    1951,
+    1760,
+    582,
+    46172,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    10325,
+    1760,
+    582,
+    68838,
+    3362,
+    28612,
+    12066,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    12386,
+    13607,
+    87928,
+    582,
+    10064,
+    80757,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    39648,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    7501,
+    294,
+    3083,
+    304,
+    1354,
+    4,
+    55695,
+    582,
+    24486,
+    3362,
+    20584,
+    12066,
+    13747,
+    33236,
+    3476,
+    74366,
+    29851,
+    1605,
+    270,
+    3554,
+    6428,
+    4105,
+    2329,
+    305,
+    10767,
+    5815,
+    8380,
+    304,
+    34756,
+    4105,
+    10699,
+    603,
+    128803,
+    3085,
+    734,
+    270,
+    9670,
+    1277,
+    295,
+    29660,
+    33,
+    128804,
+    128821,
+    671,
+    3967,
+    10059,
+    270,
+    9670,
+    295,
+    29660,
+    16,
+    342,
+    1531,
+    1926,
+    1178,
+    65,
+    50219,
+    16,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    1133,
+    65,
+    50219,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    33182,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    121458,
+    1718,
+    128825,
+    10767,
+    1018,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    15165,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    69,
+    33030,
+    1718,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    24313,
+    88634,
+    3362,
+    223,
+    1302,
+    14,
+    582,
+    22526,
+    3362,
+    582,
+    69958,
+    2928,
+    1760,
+    582,
+    34859,
+    13168,
+    3362,
+    223,
+    1883,
+    24568,
+    72461,
+    46148,
+    32,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "test_input_2",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "The user said hello, I should greet back.",
+      "content": "Hi there! How can I help you?"
+     },
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     43,
+     71
+    ],
+    [
+     83,
+     88
+    ],
+    [
+     113,
+     142
+    ],
+    [
+     181,
+     211
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    3476,
+    477,
+    260,
+    11502,
+    22896,
+    16,
+    128803,
+    19923,
+    128804,
+    128822,
+    23166,
+    1031,
+    3,
+    1730,
+    588,
+    342,
+    1694,
+    440,
+    33,
+    1,
+    128803,
+    3085,
+    344,
+    270,
+    6102,
+    294,
+    8760,
+    33,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "test_input_5",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful vision assistant."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "请按“第一张、第二张”的顺序回答：第一张图"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "和第二张图"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "中分别是什么食材？它们通常食用的部位分别是什么？"
+       }
+      ]
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 100
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful vision assistant.<｜User｜>请按“第一张、第二张”的顺序回答：第一张图\n\n<｜deepseek_image｜>\n\n和第二张图\n\n<｜deepseek_image｜>\n\n中分别是什么食材？它们通常食用的部位分别是什么？<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     170
+    ],
+    [
+     182,
+     247
+    ],
+    [
+     269,
+     288
+    ],
+    [
+     310,
+     384
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1457,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    3476,
+    477,
+    260,
+    11502,
+    10048,
+    22896,
+    16,
+    128803,
+    2788,
+    2635,
+    428,
+    2879,
+    2353,
+    410,
+    3854,
+    2353,
+    430,
+    95952,
+    9090,
+    768,
+    2879,
+    2353,
+    1620,
+    271,
+    129264,
+    271,
+    110399,
+    2353,
+    1620,
+    271,
+    129264,
+    271,
+    525,
+    6831,
+    9416,
+    37958,
+    1148,
+    7174,
+    9168,
+    2695,
+    8093,
+    17285,
+    6831,
+    9416,
+    1148,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "literal_user_tokens_keep_template_boundaries",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Explain <think>, ｜DSML｜ and <｜ref｜>."
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Explain <think>, ｜DSML｜ and <｜ref｜>.<｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     85
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    65106,
+    818,
+    37947,
+    27594,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    305,
+    818,
+    28217,
+    5044,
+    28217,
+    43386,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "previous_prompt_as_literal_input",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
+     },
+     {
+      "role": "assistant",
+      "content": "acknowledged",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{\"query\": \"<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜><｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think><｜Assistant｜></think>acknowledged\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"query\" string=\"true\"><｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think></tool_result><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     112
+    ],
+    [
+     137,
+     152
+    ],
+    [
+     162,
+     171
+    ],
+    [
+     181,
+     205
+    ],
+    [
+     215,
+     326
+    ],
+    [
+     336,
+     350
+    ],
+    [
+     360,
+     371
+    ],
+    [
+     381,
+     388
+    ],
+    [
+     427,
+     525
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    30,
+    28217,
+    8277,
+    5487,
+    226,
+    2154,
+    5487,
+    226,
+    85,
+    51015,
+    28217,
+    5451,
+    28217,
+    6756,
+    28217,
+    32,
+    33310,
+    30,
+    28217,
+    88031,
+    28217,
+    7339,
+    37947,
+    32,
+    128804,
+    128822,
+    714,
+    949,
+    98668,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    12066,
+    4,
+    3418,
+    1281,
+    11476,
+    15073,
+    28217,
+    8277,
+    5487,
+    226,
+    2154,
+    5487,
+    226,
+    85,
+    51015,
+    28217,
+    5451,
+    28217,
+    6756,
+    28217,
+    32,
+    33310,
+    30,
+    28217,
+    88031,
+    28217,
+    7339,
+    37947,
+    7339,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    5451,
+    28217,
+    8277,
+    5487,
+    226,
+    2154,
+    5487,
+    226,
+    85,
+    51015,
+    28217,
+    5451,
+    28217,
+    6756,
+    28217,
+    32,
+    33310,
+    30,
+    28217,
+    88031,
+    28217,
+    7339,
+    37947,
+    7339,
+    72461,
+    46148,
+    32,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "grounding_tokens_preserved_only_in_assistant_chat",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+     },
+     {
+      "role": "assistant",
+      "content": "<｜box｜>1,2<｜/box｜>",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{\"target\": \"<｜ref｜>item<｜/ref｜> <think> ｜DSML｜\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜><｜ref｜>item<｜/ref｜> <think> ｜DSML｜<｜Assistant｜></think><｜box｜>1,2<｜/box｜>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"target\" string=\"true\"><｜ref｜>item<｜/ref｜> <think> ｜DSML｜</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><｜ref｜>item<｜/ref｜> <think> ｜DSML｜</tool_result><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     87
+    ],
+    [
+     123,
+     126
+    ],
+    [
+     138,
+     141
+    ],
+    [
+     151,
+     160
+    ],
+    [
+     170,
+     194
+    ],
+    [
+     204,
+     243
+    ],
+    [
+     254,
+     258
+    ],
+    [
+     270,
+     291
+    ],
+    [
+     301,
+     315
+    ],
+    [
+     325,
+     336
+    ],
+    [
+     346,
+     353
+    ],
+    [
+     392,
+     465
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    30,
+    28217,
+    5044,
+    28217,
+    32,
+    6813,
+    30,
+    28217,
+    17,
+    5044,
+    28217,
+    32,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    128804,
+    128822,
+    129276,
+    19,
+    14,
+    20,
+    129275,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    28292,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    129278,
+    6813,
+    129277,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    1718,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    5451,
+    28217,
+    5044,
+    28217,
+    32,
+    6813,
+    30,
+    28217,
+    17,
+    5044,
+    28217,
+    32,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "grounding_tokens_all_eight_and_tool_schema_isolation",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "System <｜User｜> <think> ｜DSML｜ <｜ref｜>"
+     },
+     {
+      "role": "user",
+      "content": "User <｜Assistant｜> <｜polygon｜>0,0<｜/polygon｜>"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Check <｜point｜>3,4<｜/point｜> and <think> ｜DSML｜ <｜end▁of▁sentence｜>",
+      "content": "Found <｜ref｜>a<｜/ref｜><｜box｜>1,2<｜/box｜> not </think>",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{\"target\": \"<｜ref｜>item<｜/ref｜> <think> ｜DSML｜\", \"key<｜point｜>\": \"<｜/point｜> literal </think>\", \"boxes\": [\"<｜box｜>1,2<｜/box｜>\", \"<｜polygon｜>0,0<｜/polygon｜>\", \"<｜User｜>\"]}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "Tool <｜box｜>1,2<｜/box｜> <｜point｜>3,4<｜/point｜> <｜Assistant｜></think>"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 75,
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "lookup",
+       "description": "Returns <｜ref｜> matches and <think> or ｜DSML｜ notes",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "target": {
+          "type": "string",
+          "description": "Accepts <｜User｜> and </think> literally"
+         },
+         "boxes": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nSystem <｜User｜> <think> ｜DSML｜ <｜ref｜>\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"lookup\", \"description\": \"Returns <｜ref｜> matches and <think> or ｜DSML｜ notes\", \"parameters\": {\"type\": \"object\", \"properties\": {\"target\": {\"type\": \"string\", \"description\": \"Accepts <｜User｜> and </think> literally\"}, \"boxes\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>User <｜Assistant｜> <｜polygon｜>0,0<｜/polygon｜><｜Assistant｜><think>Check <｜point｜>3,4<｜/point｜> and <think> ｜DSML｜ <｜end▁of▁sentence｜></think>Found <｜ref｜>a<｜/ref｜><｜box｜>1,2<｜/box｜> not </think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"target\" string=\"true\"><｜ref｜>item<｜/ref｜> <think> ｜DSML｜</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"key<｜point｜>\" string=\"true\"><｜/point｜> literal </think></｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"boxes\" string=\"false\">[\"<｜box｜>1,2<｜/box｜>\", \"<｜polygon｜>0,0<｜/polygon｜>\", \"<｜User｜>\"]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Tool <｜box｜>1,2<｜/box｜> <｜point｜>3,4<｜/point｜> <｜Assistant｜></think></tool_result><｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     302
+    ],
+    [
+     312,
+     349
+    ],
+    [
+     359,
+     368
+    ],
+    [
+     378,
+     406
+    ],
+    [
+     416,
+     488
+    ],
+    [
+     498,
+     516
+    ],
+    [
+     526,
+     536
+    ],
+    [
+     546,
+     580
+    ],
+    [
+     590,
+     601
+    ],
+    [
+     611,
+     846
+    ],
+    [
+     853,
+     903
+    ],
+    [
+     910,
+     913
+    ],
+    [
+     921,
+     997
+    ],
+    [
+     1005,
+     1464
+    ],
+    [
+     1476,
+     1533
+    ],
+    [
+     1557,
+     1563
+    ],
+    [
+     1576,
+     1579
+    ],
+    [
+     1593,
+     1644
+    ],
+    [
+     1652,
+     1658
+    ],
+    [
+     1669,
+     1670
+    ],
+    [
+     1693,
+     1696
+    ],
+    [
+     1708,
+     1724
+    ],
+    [
+     1734,
+     1743
+    ],
+    [
+     1753,
+     1777
+    ],
+    [
+     1787,
+     1826
+    ],
+    [
+     1837,
+     1841
+    ],
+    [
+     1853,
+     1874
+    ],
+    [
+     1884,
+     1897
+    ],
+    [
+     1907,
+     1927
+    ],
+    [
+     1940,
+     1956
+    ],
+    [
+     1970,
+     1989
+    ],
+    [
+     1999,
+     2012
+    ],
+    [
+     2022,
+     2063
+    ],
+    [
+     2074,
+     2077
+    ],
+    [
+     2089,
+     2093
+    ],
+    [
+     2108,
+     2111
+    ],
+    [
+     2127,
+     2147
+    ],
+    [
+     2157,
+     2171
+    ],
+    [
+     2181,
+     2192
+    ],
+    [
+     2202,
+     2209
+    ],
+    [
+     2248,
+     2363
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    2402,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    8375,
+    818,
+    28217,
+    6756,
+    28217,
+    32,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    818,
+    28217,
+    5044,
+    28217,
+    4697,
+    372,
+    27193,
+    271,
+    3476,
+    611,
+    3278,
+    304,
+    260,
+    1341,
+    294,
+    6704,
+    304,
+    1694,
+    3287,
+    270,
+    3967,
+    734,
+    3417,
+    16,
+    2042,
+    588,
+    34756,
+    6704,
+    513,
+    4985,
+    260,
+    38322,
+    128825,
+    10699,
+    48902,
+    5603,
+    1277,
+    270,
+    2502,
+    979,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    84476,
+    46630,
+    4130,
+    61729,
+    35044,
+    4,
+    3418,
+    1281,
+    11476,
+    94,
+    19836,
+    3320,
+    6,
+    46630,
+    4130,
+    61729,
+    56909,
+    1718,
+    128825,
+    10767,
+    1018,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    84476,
+    6792,
+    5896,
+    35044,
+    20,
+    3816,
+    7835,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    4697,
+    3524,
+    8252,
+    1531,
+    366,
+    12038,
+    412,
+    344,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    11476,
+    4,
+    37419,
+    1884,
+    710,
+    915,
+    4815,
+    343,
+    62896,
+    14,
+    2631,
+    2065,
+    634,
+    14,
+    31939,
+    14,
+    8435,
+    754,
+    2281,
+    270,
+    1990,
+    295,
+    26639,
+    8786,
+    305,
+    1341,
+    3608,
+    4463,
+    1281,
+    19836,
+    4,
+    108526,
+    3575,
+    6892,
+    71144,
+    344,
+    22104,
+    343,
+    89944,
+    284,
+    513,
+    223,
+    128821,
+    754,
+    440,
+    74366,
+    5238,
+    782,
+    5553,
+    22805,
+    6352,
+    223,
+    128821,
+    1613,
+    128822,
+    119907,
+    1117,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    13079,
+    6922,
+    14,
+    5238,
+    6578,
+    1561,
+    223,
+    128822,
+    418,
+    4105,
+    10699,
+    469,
+    4087,
+    4256,
+    339,
+    795,
+    17829,
+    28249,
+    13178,
+    8380,
+    271,
+    24313,
+    2852,
+    3362,
+    582,
+    12533,
+    1425,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    22500,
+    818,
+    28217,
+    5044,
+    28217,
+    32,
+    18445,
+    305,
+    818,
+    37947,
+    32,
+    469,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    9575,
+    1760,
+    582,
+    46172,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    10325,
+    1760,
+    582,
+    68838,
+    3362,
+    28612,
+    28292,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    1760,
+    582,
+    20855,
+    3362,
+    582,
+    14283,
+    59754,
+    818,
+    28217,
+    6756,
+    28217,
+    32,
+    305,
+    2728,
+    37947,
+    32,
+    22954,
+    87928,
+    582,
+    67849,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    7386,
+    1760,
+    582,
+    17173,
+    3362,
+    28612,
+    4611,
+    3362,
+    582,
+    4463,
+    4,
+    91428,
+    2365,
+    3476,
+    74366,
+    29851,
+    1605,
+    270,
+    3554,
+    6428,
+    4105,
+    2329,
+    305,
+    10767,
+    5815,
+    8380,
+    304,
+    34756,
+    4105,
+    10699,
+    603,
+    128803,
+    6756,
+    818,
+    28217,
+    88031,
+    28217,
+    32,
+    818,
+    28217,
+    59799,
+    22115,
+    28217,
+    32,
+    18,
+    14,
+    18,
+    30,
+    28217,
+    17,
+    59799,
+    22115,
+    28217,
+    32,
+    128804,
+    128821,
+    15205,
+    223,
+    129274,
+    21,
+    14,
+    22,
+    129273,
+    305,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    818,
+    28217,
+    523,
+    5487,
+    226,
+    2154,
+    5487,
+    226,
+    85,
+    51015,
+    28217,
+    32,
+    128822,
+    20951,
+    223,
+    129278,
+    67,
+    129277,
+    129276,
+    19,
+    14,
+    20,
+    129275,
+    554,
+    2728,
+    37947,
+    4697,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    28292,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    129278,
+    6813,
+    129277,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    1718,
+    128825,
+    10767,
+    1018,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    4989,
+    129274,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    129273,
+    39248,
+    2728,
+    37947,
+    7339,
+    128825,
+    10767,
+    1018,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    67849,
+    4,
+    3418,
+    1281,
+    19836,
+    3320,
+    10931,
+    129276,
+    19,
+    14,
+    20,
+    129275,
+    1760,
+    582,
+    129272,
+    18,
+    14,
+    18,
+    129271,
+    1760,
+    38322,
+    28217,
+    6756,
+    28217,
+    32,
+    13747,
+    1718,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    42639,
+    818,
+    28217,
+    7353,
+    28217,
+    32,
+    19,
+    14,
+    20,
+    30,
+    28217,
+    17,
+    7353,
+    28217,
+    32,
+    818,
+    28217,
+    7736,
+    28217,
+    32,
+    21,
+    14,
+    22,
+    30,
+    28217,
+    17,
+    7736,
+    28217,
+    32,
+    818,
+    28217,
+    88031,
+    28217,
+    7339,
+    37947,
+    7339,
+    72461,
+    46148,
+    32,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "literal_tokens_with_real_images",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Compare <think> and <｜ref｜>:"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       }
+      ]
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>Compare <think> and <｜ref｜>:\n\n<｜deepseek_image｜>\n\n<｜deepseek_image｜><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     75
+    ],
+    [
+     97,
+     99
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    43651,
+    818,
+    37947,
+    32,
+    305,
+    818,
+    28217,
+    5044,
+    28217,
+    32,
+    979,
+    129264,
+    271,
+    129264,
+    128804,
+    128822
+   ]
+  },
+  {
+   "id": "grounding_and_literal_across_dropped_and_kept_turns",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1 <｜ref｜>u1<｜/ref｜>"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r1 <｜point｜>0<｜/point｜>",
+      "content": "a1 <｜box｜>3,4<｜/box｜> <｜User｜>"
+     },
+     {
+      "role": "user",
+      "content": "q2 <think>"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r2 <｜point｜>1,2<｜/point｜> <think>",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "{\"query\":\"<｜ref｜>q<｜/ref｜>\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": [
+       {
+        "type": "text",
+        "text": "result <｜ref｜>t<｜/ref｜> <｜Assistant｜>"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,AA=="
+        }
+       }
+      ]
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q1 <｜ref｜>u1<｜/ref｜><｜Assistant｜></think>a1 <｜box｜>3,4<｜/box｜> <｜User｜><｜end▁of▁sentence｜><｜User｜>q2 <think><｜Assistant｜><think>r2 <｜point｜>1,2<｜/point｜> <think></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"query\" string=\"true\"><｜ref｜>q<｜/ref｜></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>result <｜ref｜>t<｜/ref｜> <｜Assistant｜>\n\n<｜deepseek_image｜></tool_result><｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     134
+    ],
+    [
+     146,
+     174
+    ],
+    [
+     199,
+     202
+    ],
+    [
+     213,
+     216
+    ],
+    [
+     228,
+     241
+    ],
+    [
+     280,
+     290
+    ],
+    [
+     314,
+     317
+    ],
+    [
+     330,
+     333
+    ],
+    [
+     347,
+     355
+    ],
+    [
+     363,
+     366
+    ],
+    [
+     376,
+     385
+    ],
+    [
+     395,
+     419
+    ],
+    [
+     429,
+     467
+    ],
+    [
+     478,
+     479
+    ],
+    [
+     491,
+     493
+    ],
+    [
+     503,
+     517
+    ],
+    [
+     527,
+     538
+    ],
+    [
+     548,
+     555
+    ],
+    [
+     594,
+     658
+    ],
+    [
+     680,
+     694
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    128803,
+    83,
+    19,
+    818,
+    28217,
+    5044,
+    28217,
+    32,
+    87,
+    19,
+    30,
+    28217,
+    17,
+    5044,
+    28217,
+    32,
+    128804,
+    128822,
+    67,
+    19,
+    223,
+    129276,
+    21,
+    14,
+    22,
+    129275,
+    818,
+    28217,
+    6756,
+    28217,
+    32,
+    1,
+    128803,
+    83,
+    20,
+    818,
+    37947,
+    32,
+    128804,
+    128821,
+    84,
+    20,
+    223,
+    129274,
+    19,
+    14,
+    20,
+    129273,
+    818,
+    37947,
+    32,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    12066,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    129278,
+    83,
+    129277,
+    1718,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    9001,
+    818,
+    28217,
+    5044,
+    28217,
+    32,
+    86,
+    30,
+    28217,
+    17,
+    5044,
+    28217,
+    32,
+    818,
+    28217,
+    88031,
+    28217,
+    4697,
+    129264,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "mid_system_literal_tokens",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Lead <｜User｜> <think> ｜DSML｜ <｜ref｜>"
+     },
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r1",
+      "content": "a1 <｜polygon｜>1<｜/polygon｜>"
+     },
+     {
+      "role": "system",
+      "content": "Mid </think> <｜Assistant｜> <｜box｜>9<｜/box｜>"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 60
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 60 (range 1-100, the higher the value, the more thorough the reasoning)\n\nLead <｜User｜> <think> ｜DSML｜ <｜ref｜><｜User｜>q1<｜Assistant｜></think>a1 <｜polygon｜>1<｜/polygon｜><｜end▁of▁sentence｜><｜System｜>Mid </think> <｜Assistant｜> <｜box｜>9<｜/box｜><｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     182
+    ],
+    [
+     194,
+     196
+    ],
+    [
+     221,
+     224
+    ],
+    [
+     239,
+     240
+    ],
+    [
+     297,
+     352
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1683,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    868,
+    59974,
+    818,
+    28217,
+    6756,
+    28217,
+    32,
+    818,
+    37947,
+    32,
+    223,
+    28217,
+    10525,
+    7398,
+    28217,
+    818,
+    28217,
+    5044,
+    28217,
+    32,
+    128803,
+    83,
+    19,
+    128804,
+    128822,
+    67,
+    19,
+    223,
+    129272,
+    19,
+    129271,
+    1,
+    128799,
+    51268,
+    2728,
+    37947,
+    32,
+    818,
+    28217,
+    88031,
+    28217,
+    32,
+    818,
+    28217,
+    7353,
+    28217,
+    32,
+    27,
+    30,
+    28217,
+    17,
+    7353,
+    28217,
+    32,
+    128804,
+    128821
+   ]
+  }
+ ]
+}

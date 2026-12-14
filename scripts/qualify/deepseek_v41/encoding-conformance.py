@@ -3,10 +3,13 @@
 
 Imports SNAPSHOT/encoding/encoding.py (the checkpoint's reference encoder) and
 renders a fixed set of OpenAI chat cases through `encode_messages`: the render
-cases of DeepSeek-V4.1-Flash-1017's encoding/test_encoding.py that the
+cases of DeepSeek-V4.1-Flash-1017 / 1214's encoding/test_encoding.py that the
 OpenAI chat API can express, plus the checkpoint's encoding/tests fixtures
 truncated to their last user or tool turn (an API request always ends there).
-Writes JSON {checkpoint, encoding_sha256, cases: [{id, request, prompt}]}
+When the checkpoint exposes `tokenize_prompt` (1214+), also records the
+control-token isolation cases, exact UTF-8 literal byte spans, and reference
+token IDs from `tokenize_prompt(prompt, tokenizer)`.
+Writes JSON {checkpoint, encoding_sha256, cases: [{id, request, prompt, ...}]}
 for cuteafd-api's conformance test (rust/crates/cuteafd-api/tests/fixtures/).
 
     encoding-conformance.py --snapshot SNAP --checkpoint ORG/NAME --out FILE.json
@@ -23,9 +26,24 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 LOOKUP = {"type": "function", "function": {"name": "lookup", "description": "Look up a value",
           "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}}}
+LOOKUP_LITERAL_TOKENS = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "description": "Returns <｜ref｜> matches and <think> or ｜DSML｜ notes",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Accepts <｜User｜> and </think> literally"},
+                "boxes": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+}
 
 
 def call(call_id: str, name: str = "lookup", arguments: str = "{}") -> dict:
@@ -91,6 +109,101 @@ def unit_cases() -> list[dict]:
 PIXEL = "data:image/png;base64,AA=="
 
 
+def isolation_cases() -> list[dict]:
+    """Control-token isolation cases mirrored from 1214's encoding/test_encoding.py."""
+    quoted_prompt = "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
+    grounding_and_ctrl = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+    all_eight_args = json.dumps({
+        "target": grounding_and_ctrl,
+        "key<｜point｜>": "<｜/point｜> literal </think>",
+        "boxes": ["<｜box｜>1,2<｜/box｜>", "<｜polygon｜>0,0<｜/polygon｜>", "<｜User｜>"],
+    }, ensure_ascii=False)
+    return [
+        # test_literal_user_tokens_keep_template_boundaries.
+        dict(id="literal_user_tokens_keep_template_boundaries", thinking=False,
+             messages=[{"role": "user", "content": "Explain <think>, ｜DSML｜ and <｜ref｜>."}]),
+        # test_previous_prompt_can_be_inspected_as_literal_input (valid OpenAI tool turn).
+        dict(id="previous_prompt_as_literal_input", thinking=False,
+             messages=[
+                 {"role": "user", "content": quoted_prompt},
+                 {"role": "assistant", "content": "acknowledged",
+                  "tool_calls": [call("call_1", "lookup", json.dumps({"query": quoted_prompt}, ensure_ascii=False))]},
+                 {"role": "tool", "tool_call_id": "call_1", "content": quoted_prompt},
+             ]),
+        # test_grounding_tokens_are_preserved_only_in_assistant_content.
+        dict(id="grounding_tokens_preserved_only_in_assistant_chat", thinking=False,
+             messages=[
+                 {"role": "user", "content": grounding_and_ctrl},
+                 {"role": "assistant", "content": "<｜box｜>1,2<｜/box｜>",
+                  "tool_calls": [call("call_1", "lookup", json.dumps({"target": grounding_and_ctrl}, ensure_ascii=False))]},
+                 {"role": "tool", "tool_call_id": "call_1", "content": grounding_and_ctrl},
+             ]),
+        # All 8 grounding tokens in assistant reasoning, content, and string/non-string tool args,
+        # plus literal control spellings in system, tool schema, user, assistant, and tool results.
+        dict(id="grounding_tokens_all_eight_and_tool_schema_isolation", thinking=True, effort=75,
+             tools=[LOOKUP_LITERAL_TOKENS],
+             messages=[
+                 {"role": "system", "content": "System <｜User｜> <think> ｜DSML｜ <｜ref｜>"},
+                 {"role": "user", "content": "User <｜Assistant｜> <｜polygon｜>0,0<｜/polygon｜>"},
+                 {"role": "assistant",
+                  "reasoning_content": "Check <｜point｜>3,4<｜/point｜> and <think> ｜DSML｜ <｜end▁of▁sentence｜>",
+                  "content": "Found <｜ref｜>a<｜/ref｜><｜box｜>1,2<｜/box｜> not </think>",
+                  "tool_calls": [call("call_1", "lookup", all_eight_args)]},
+                 {"role": "tool", "tool_call_id": "call_1",
+                  "content": "Tool <｜box｜>1,2<｜/box｜> <｜point｜>3,4<｜/point｜> <｜Assistant｜></think>"},
+             ]),
+        # test_literal_tokenization_preserves_real_image_placeholders.
+        dict(id="literal_tokens_with_real_images", thinking=False,
+             messages=[{"role": "user", "content": [
+                 {"type": "text", "text": "Compare <think> and <｜ref｜>:"},
+                 {"type": "image_url", "image_url": {"url": PIXEL}},
+                 {"type": "image_url", "image_url": {"url": PIXEL}},
+             ]}]),
+        # Dropped completed turn still preserves assistant grounding tokens in content
+        # while keeping its fake control spellings literal; active turn keeps reasoning grounding tokens.
+        dict(id="grounding_and_literal_across_dropped_and_kept_turns", thinking=True, effort=50,
+             messages=[
+                 {"role": "user", "content": "q1 <｜ref｜>u1<｜/ref｜>"},
+                 {"role": "assistant", "reasoning_content": "r1 <｜point｜>0<｜/point｜>",
+                  "content": "a1 <｜box｜>3,4<｜/box｜> <｜User｜>"},
+                 {"role": "user", "content": "q2 <think>"},
+                 {"role": "assistant", "reasoning_content": "r2 <｜point｜>1,2<｜/point｜> <think>",
+                  "content": "", "tool_calls": [call("c1", "lookup", '{"query":"<｜ref｜>q<｜/ref｜>"}')]},
+                 {"role": "tool", "tool_call_id": "c1", "content": [
+                     {"type": "text", "text": "result <｜ref｜>t<｜/ref｜> <｜Assistant｜>"},
+                     {"type": "image_url", "image_url": {"url": PIXEL}},
+                 ]},
+             ]),
+        # Mid-conversation system message containing literal control and grounding spellings.
+        dict(id="mid_system_literal_tokens", thinking=True, effort=60,
+             messages=[
+                 {"role": "system", "content": "Lead <｜User｜> <think> ｜DSML｜ <｜ref｜>"},
+                 {"role": "user", "content": "q1"},
+                 {"role": "assistant", "reasoning_content": "r1", "content": "a1 <｜polygon｜>1<｜/polygon｜>"},
+                 {"role": "system", "content": "Mid </think> <｜Assistant｜> <｜box｜>9<｜/box｜>"},
+             ]),
+    ]
+
+
+def literal_byte_spans(prompt: str) -> list[list[int]]:
+    """Complement of `_Prompt.special_spans` in UTF-8 byte offsets."""
+    offsets = [0] * (len(prompt) + 1)
+    byte_pos = 0
+    for idx, ch in enumerate(prompt):
+        byte_pos += len(ch.encode("utf-8"))
+        offsets[idx + 1] = byte_pos
+    spans: list[list[int]] = []
+    cursor = 0
+    for start, end in prompt.special_spans:
+        assert start >= cursor and end > start, f"invalid special span {(start, end)} after {cursor}"
+        if start > cursor:
+            spans.append([offsets[cursor], offsets[start]])
+        cursor = end
+    if cursor < len(prompt):
+        spans.append([offsets[cursor], offsets[len(prompt)]])
+    return spans
+
+
 def data_urls(value):
     """Image sources render as placeholders; the API accepts only http(s) or data URLs."""
     if isinstance(value, dict):
@@ -135,8 +248,17 @@ def main() -> None:
     enc = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = enc
     spec.loader.exec_module(enc)
+    has_isolation = hasattr(enc, "tokenize_prompt")
+    tokenizer = None
+    tokenizer_sha256 = None
+    if has_isolation:
+        from tokenizers import Tokenizer
+        tokenizer_path = a.snapshot / "tokenizer.json"
+        tokenizer_sha256 = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
+        tokenizer = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(str(tokenizer_path)))
+    cases_in = unit_cases() + fixture_cases(encoding_dir) + (isolation_cases() if has_isolation else [])
     out = []
-    for case in unit_cases() + fixture_cases(encoding_dir):
+    for case in cases_in:
         messages = copy.deepcopy(case["messages"])
         if case.get("tools"):
             # encoding.py renders tools on a leading system message; an API
@@ -151,10 +273,24 @@ def main() -> None:
             request["reasoning_effort"] = case["effort"]
         if case.get("tools"):
             request["tools"] = case["tools"]
-        out.append({"id": case["id"], "request": request, "prompt": prompt})
-    a.out.write_text(json.dumps({"checkpoint": a.checkpoint, "snapshot_revision": a.snapshot.name,
+        entry: dict = {"id": case["id"], "request": request, "prompt": str(prompt)}
+        if has_isolation:
+            token_ids = enc.tokenize_prompt(prompt, tokenizer)
+            assert tokenizer.backend_tokenizer.decode(token_ids, skip_special_tokens=False) == str(prompt), (
+                f"{case['id']}: tokenize_prompt decode mismatch"
+            )
+            entry["literal_spans"] = literal_byte_spans(prompt)
+            entry["token_ids"] = token_ids
+        out.append(entry)
+    doc: dict = {
+        "checkpoint": a.checkpoint,
+        "snapshot_revision": a.snapshot.name,
         "encoding_sha256": hashlib.sha256((encoding_dir / "encoding.py").read_bytes()).hexdigest(),
-        "cases": out}, ensure_ascii=False, indent=1) + "\n")
+    }
+    if tokenizer_sha256 is not None:
+        doc["tokenizer_sha256"] = tokenizer_sha256
+    doc["cases"] = out
+    a.out.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n")
     print(f"{a.out}: {len(out)} cases")
 
 

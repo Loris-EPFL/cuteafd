@@ -853,6 +853,9 @@ pub(crate) struct Built {
 impl Built {
     /// The rendered prompt text (before media placeholder expansion).
     pub(crate) fn prompt(&self) -> &str { &self.prompt }
+    /// Byte spans encoded without the added-token vocabulary.
+    #[cfg(test)]
+    pub(crate) fn literal_spans(&self) -> &[std::ops::Range<usize>] { &self.literal_spans }
     /// Whether any image or audio source must be prepared.
     pub(crate) fn has_media(&self) -> bool {
         !self.work.images.is_empty() || !self.work.media.is_empty() || !self.work.audio.is_empty()
@@ -901,12 +904,20 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             return Err(Rejection::bad("probe audio requires a loaded encoder"));
         }
     }
+    let v41_isolated = matches!(profile.encoding, ModelEncoding::DeepseekV41)
+        && profile.v41_turns.isolates_control_tokens();
     let mut shield = literals::Shield::new(&body);
-    // Kimi shields while rendering. ERNIE's renderer keeps every caller-sourced
-    // string (text, tool names, arguments, results and declarations) one
-    // literal run, as the checkpoint encodes it; marker-only spans would split
-    // those BPE runs at marker boundaries.
-    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
+    let v41_image_escape = if v41_isolated {
+        deepseek::v41_turns::escape_recipe_image_token(&mut body)
+    } else {
+        None
+    };
+    // Kimi shields while rendering. ERNIE's renderer and DeepSeek V4.1 1214's
+    // isolated renderer keep every non-control segment one uninterrupted
+    // literal run, as their checkpoints encode it; marker-only spans would
+    // split those BPE runs at marker boundaries. Ergo shields the final
+    // template inputs, including tool definitions, without touching tool-result ids.
+    if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
     let audio_sources = if profile.capabilities.audio {
@@ -1268,6 +1279,20 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             } else {
             let rendered = if matches!(profile.encoding, ModelEncoding::DeepseekV4) {
                 DeepseekV4Encoding::new().render_conversation(&converted.conversation)
+            } else if v41_isolated {
+                let budget = converted.conversation.thinking_mode.then(|| {
+                    v41_budget.unwrap_or_else(|| v41_effort_budget(converted.conversation.reasoning_effort))
+                });
+                let isolated = deepseek::v41_turns::render_isolated(
+                    &converted.conversation,
+                    budget,
+                    v41_image_escape.as_deref(),
+                );
+                direct_literals = Some(isolated.literal_spans);
+                deepseek_recipe_encoding::RenderedPrompt {
+                    prompt: isolated.prompt,
+                    image_sources: isolated.image_sources,
+                }
             } else {
                 let mut rendered = deepseek::v41_turns::render(&converted.conversation, profile.v41_turns)
                     .map_err(Rejection::bad)?;

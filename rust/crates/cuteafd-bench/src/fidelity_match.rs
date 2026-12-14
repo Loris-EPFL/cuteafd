@@ -59,6 +59,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
+    ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &["deepseek-ai/DeepSeek-V4.1-Flash-1214"]),
 ];
 
 pub fn official_root(model: &str) -> Option<&'static str> {
@@ -591,6 +592,23 @@ mod tests {
         }
         let original = resolve_in("deepseek-ai/DeepSeek-V4.1-Flash", None, hub).unwrap();
         assert_eq!((original.reference_root.as_str(), original.config.as_str()), ("deepseek-ai/DeepSeek-V4.1-Flash", dataset::CONFIG));
+    }
+
+    #[test]
+    fn v41_1214_and_its_quants_never_score_against_earlier_releases() {
+        let tmp = tempfile::tempdir().unwrap(); let hub = tmp.path();
+        let root = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+        assert_eq!(official_root(root), Some(root));
+        let quant = add(hub, "org/V41-1214-EXL3", "base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214\nbase_model_relation: quantized");
+        assert_eq!(lineage_in("org/V41-1214-EXL3", Some(&quant), hub), ["org/V41-1214-EXL3", root]);
+        for model in [root, "org/V41-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-NVFP4"] {
+            let path = local_snapshot(hub, model);
+            match (official(root), resolve_in(model, path.as_deref(), hub)) {
+                (Some(p), Ok(r)) => assert_eq!((r.reference_root.as_str(), r.config.as_str()), (root, p.config), "{model}"),
+                (None, result) => assert!(result.is_err(), "{model} must fail closed before 1214 is published"),
+                (Some(_), Err(e)) => panic!("{model}: {e}"),
+            }
+        }
     }
 
     #[test]

@@ -251,8 +251,8 @@ pub fn unavailable(model: &str) -> Option<String> {
 fn base_model(model: &str) -> Option<&'static str> {
     // Served IDs may retain the HF namespace or its cache-directory spelling.
     let name = model.rsplit('/').next()?.rsplit("--").next()?;
-    // Longer bases first: a DeepSeek-V4.1-Flash-1017 quant is not an original-V4.1 quant.
-    for base in ["Qwen3.8-Flash-Next", "GLM-5.3-Flash", "DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash",
+    // Longer bases first: a DeepSeek-V4.1-Flash-1214 or -1017 quant is not an original-V4.1 quant.
+    for base in ["Qwen3.8-Flash-Next", "GLM-5.3-Flash", "DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash",
         "DeepSeek-V4-Flash-0731", "DeepSeek-V4-Pro-0813", "GLM-5.3"] {
         if name == base || name.strip_prefix(base).is_some_and(|suffix|
             suffix.starts_with('-') && !suffix.starts_with("-BF16") && !suffix.starts_with("-FP8")
@@ -291,6 +291,8 @@ pub(crate) fn named_publication(model: &str) -> Option<(&'static str, &'static s
         Some("GLM-5.3") => return Some((GLM_REVISION, GLM_CONFIG)),
         Some("DeepSeek-V4.1-Flash") => return Some((REVISION, CONFIG)),
         // Its own published reference, once pinned in PUBLICATIONS; never the original's.
+        Some("DeepSeek-V4.1-Flash-1214") => return crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1214")
+            .map(|p| (p.revision, p.config)),
         Some("DeepSeek-V4.1-Flash-1017") => return crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1017")
             .map(|p| (p.revision, p.config)),
         _ => {},
@@ -1550,6 +1552,13 @@ mod tests {
             assert_eq!(default_publication(quant), crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1017")
                 .map(|p| (p.revision, p.config)), "{quant}");
             assert_ne!(default_publication(quant), Some((REVISION, CONFIG)), "{quant}");
+        }
+        // 1214 and 1214-named quants map to 1214's own publication (None until pinned), never original/1017.
+        for quant in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "org/DeepSeek-V4.1-Flash-1214-EXL3"] {
+            assert_eq!(default_publication(quant), crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1214")
+                .map(|p| (p.revision, p.config)), "{quant}");
+            assert_ne!(default_publication(quant), Some((REVISION, CONFIG)), "{quant}");
+            assert_ne!(default_publication(quant), Some((V41_1017_REVISION, V41_1017_CONFIG)), "{quant}");
         }
         for other in ["deepseek-ai/DeepSeek-V4.1-Flashlight", "deepseek-ai/DeepSeek-V4.1",
             "other/DeepSeek-V4.1-Flash-speculator", "other/DeepSeek-V4.1-Flash-DFlash2"] {
