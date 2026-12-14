@@ -114,16 +114,45 @@ def test_top1024_storage_uses_stable_f16_ties_and_normalized_target():
 
 def test_public_panel_preserves_tokens_and_generation_identity_not_deployment():
     source = dict(set_sha256='sealed', windows=[dict(tokens=[1, 2], roles=['ctx', 'gen'], score_from=1)],
-                  generation_server=dict(build=dict(commit='a' * 40), model='Qwen/model', family='qwen4',
+                  generation_server=dict(build=dict(commit='a' * 40, remote='https://github.com/example/private-repo.git'),
+                                         model='Qwen/model', family='qwen4',
                                          settings=[dict(name='snapshot', value='/home/tj/private')]))
     public = packager.public_panel(source)
     assert public['windows'] == source['windows']
     assert public['generation_server'] == dict(build=dict(commit='a' * 40), model='Qwen/model', family='qwen4')
     assert 'settings' in source['generation_server']
+    assert 'remote' in source['generation_server']['build']
     assert public['publication_provenance']['source_set_sha256'] == 'sealed'
     source['windows'][0]['provenance'] = 'ghp_' + 'a' * 30
     with pytest.raises(ValueError, match='credential'):
         packager.public_panel(source)
+
+
+def test_public_panel_strips_engine_server_deployment_metadata_and_remote():
+    engine_server = dict(
+        build=dict(commit='b' * 40, dirty=False, remote='https://github.com/example/private-repo.git', version='0.1.0'),
+        executor='serve-native',
+        family='deepseek_v41',
+        model='deepseek-ai/DeepSeek-V4.1-Flash-1214',
+        settings=[dict(name='peers', value='192.0.2.1:19881'), dict(name='CONSOLE_URL', value='http://private-host.internal:8781')],
+        snapshot='/private/cache/snapshot',
+    )
+    source = dict(
+        set_sha256='sealed',
+        windows=[dict(
+            tokens=[1, 2], roles=['ctx', 'gen'], score_from=1,
+            provenance=dict(generation=dict(text_source='engine', engine_server=engine_server)),
+        )],
+        generation_server=dict(family='deepseek_v41', model='deepseek-ai/DeepSeek-V4.1-Flash-1214'),
+    )
+    public = packager.public_panel(source)
+    cleaned = public['windows'][0]['provenance']['generation']['engine_server']
+    assert cleaned == dict(
+        build=dict(commit='b' * 40, dirty=False, version='0.1.0'),
+        family='deepseek_v41',
+        model='deepseek-ai/DeepSeek-V4.1-Flash-1214',
+    )
+    assert 'settings' in source['windows'][0]['provenance']['generation']['engine_server']
 
 
 def test_seal_paths_cannot_escape(tmp_path):

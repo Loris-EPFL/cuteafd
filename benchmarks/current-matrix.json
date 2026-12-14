@@ -3,14 +3,14 @@
   "cells": [
     {
       "family": "deepseek_v41",
-      "checkpoint": "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE",
+      "checkpoint": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "1rtx": {
-        "status": "current",
-        "report": "benchmarks/deepseek_v41/2026-12-05-smoke-deepseek-v4-1-flash-1017-stridedple-1rtx-3spark-v41-flash-strided-min"
+        "status": "pending",
+        "reason": "Pending v9 card (official 1214 MXFP4, 1x RTX + 3 Sparks, ENGRAM_PLACEMENT=auto local / mmap classic)"
       },
       "2rtx": {
-        "status": "current",
-        "report": "benchmarks/deepseek_v41/2026-12-04-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max"
+        "status": "pending",
+        "reason": "Pending v9 card (official 1214 MXFP4, 2x RTX + 6 Sparks, ENGRAM_PLACEMENT=auto spark)"
       }
     },
     {
@@ -625,6 +625,55 @@
       "report": "benchmarks/qwen3_5/2026-11-19-smoke-qwen3-8-27b-fp8-1rtx-qwen38-27b-fp8-min",
       "release": "v6.0.0",
       "release_note": "retired for v7 (TJ 2026-11-24)"
+    },
+    {
+      "name": "kimi-k3-max",
+      "config": "examples/configs/kimi-k3-exl3-k6-max.config",
+      "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max",
+      "release": "v8.0.0",
+      "release_note": "Retired from the v9 card set (TJ 2026-12-13); Kimi K3.1 carries the family's cards. Serving support remains."
+    },
+    {
+      "name": "glmf-mc-k8-compact-min",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min",
+      "release": "v9 dev 2026-12-12",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-mc-k8-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-12-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max",
+      "release": "v9 dev 2026-12-12",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-k325-mc-k8-compact-min",
+      "config": "examples/configs/glm53-flash-exl3-k325-mc-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min",
+      "release": "v9 dev 2026-12-11",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "glmf-k325-mc-k8-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k325-mc-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-11-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max",
+      "release": "v9 dev 2026-12-11",
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-13); K4 MUL1 and K4 FITQ carry GLM 5.3 Flash's v9 cards. Serving support remains."
+    },
+    {
+      "name": "v41-flash-strided-min",
+      "config": "examples/configs/v41-flash-strided-min.config",
+      "report": "benchmarks/deepseek_v41/2026-12-05-smoke-deepseek-v4-1-flash-1017-stridedple-1rtx-3spark-v41-flash-strided-min",
+      "release": "v8.0.0",
+      "release_note": "Retired from the v9 card set (TJ 2026-12-15); official DeepSeek-V4.1-Flash-1214 carries the family's v9 cards. Serving support remains."
+    },
+    {
+      "name": "v41-flash-strided-max",
+      "config": "examples/configs/v41-flash-strided-max.config",
+      "report": "benchmarks/deepseek_v41/2026-12-04-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max",
+      "release": "v8.0.0",
+      "release_note": "Retired from the v9 card set (TJ 2026-12-15); official DeepSeek-V4.1-Flash-1214 carries the family's v9 cards. Serving support remains."
     }
   ],
   "supplemental": [

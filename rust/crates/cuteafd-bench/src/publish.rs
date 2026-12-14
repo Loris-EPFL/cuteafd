@@ -1737,7 +1737,14 @@ mod tests {
             !matches!(name.as_str(), "ml4-exl3-min" | "ml4-exl3-max")).collect();
         let current_pins = pins(&current.retired);
         let published_pins = pins(&matrix.retired);
-        assert_eq!(published_pins, current_pins);
+        for (name, report) in &current_pins { assert_eq!(published_pins.get(name), Some(report)); }
+        let v9_retirements = published_pins.keys().filter(|name| !current_pins.contains_key(*name))
+            .map(String::as_str).collect::<BTreeSet<_>>();
+        assert_eq!(v9_retirements, BTreeSet::from([
+            "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+            "v41-flash-strided-min", "v41-flash-strided-max",
+        ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
             .map(String::as_str).collect::<BTreeSet<_>>();
@@ -1753,7 +1760,11 @@ mod tests {
             "glm53f-exl3-min", "glm53f-exl3-max",
             // v7 retirements.
             "v41-flash-min", "v41-flash-max", "v4-flash-min", "glm53-exlr8-min", "glmf-exlr8-k4-max",
-            "inkling2-nvfp4-min", "inkling2-mxfp8-max", "qwen35-9b-bf16-min", "qwen38-27b-bf16-min", "qwen38-27b-fp8-min"]));
+            "inkling2-nvfp4-min", "inkling2-mxfp8-max", "qwen35-9b-bf16-min", "qwen38-27b-bf16-min", "qwen38-27b-fp8-min",
+            // v9 retirements.
+            "kimi-k3-max", "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+            "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+            "v41-flash-strided-min", "v41-flash-strided-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

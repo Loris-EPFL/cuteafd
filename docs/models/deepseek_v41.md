@@ -1,8 +1,11 @@
 # DeepSeek V4.1 Flash
 
-The v7 release keeps the Strided PLE cards and retires both original
-Flash-1017 cards. The original checkpoint, example configs and historical
-measurements remain available.
+The v9 card set moves to the official `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+checkpoint with `ENGRAM_PLACEMENT=auto` (`local` / `mmap classic` on min `1×3`,
+`spark` RemoteArena offload on max `2×6`) and retires both v8 StridedPLE cards
+(alongside the earlier v6 Flash-1017 cards). The 1017 and StridedPLE
+checkpoints, example configs, serving support, and historical measurements
+remain available.
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
@@ -20,8 +23,8 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   (E2M1 + UE8M0 per 32). `1214` keeps the identical checkpoint geometry and
   adds span-isolated chat control-token encoding (`encoding/encoding.py`
   `tokenize_prompt`), running directly from the official checkpoint with
-  `ENGRAM_PLACEMENT=auto` (resolves to `local` on both 3-Spark and 6-Spark
-  starting layouts until `#810` enables fit-driven Spark auto promotion) and
+  `ENGRAM_PLACEMENT=auto` (resolves to `local` / `mmap classic` on the 3-Spark
+  min layout and `spark` RemoteArena offload on the 6-Spark max layout) and
   `HOST_CACHE_PLACEMENT=auto` (no StridedPLE repack).
 - EXL3 K2–K4 routed-expert quants of the same checkpoint.
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
@@ -37,8 +40,8 @@ Release-only limited-bandwidth showcases keep the same max topology and checkpoi
 [NVFP4/NVFP4 replies](../../examples/configs/deepseek-v41-mxfp4-max-nvfp4-reply.config)
 (prefill/decode). The standard configs keep BF16 replies; development artifacts
 omit these optional combined compressed producers and reject explicit selection.
-Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`, resolving to `local` on both
-min/max until `#810` fit-driven Spark promotion; `HOST_CACHE_PLACEMENT=auto`):
+Official 1214 MXFP4 (`ENGRAM_PLACEMENT=auto`: `local` / `mmap classic` on min,
+`spark` on max; `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).

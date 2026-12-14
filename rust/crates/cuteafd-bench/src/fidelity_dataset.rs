@@ -42,6 +42,9 @@ pub const STEP5_MANIFEST_SHA256: &str = "dd0f964a891e24570bcbf5840f6398a06c9dd03
 pub const V41_1017_REVISION: &str = "9fc394f9b7e847cedb49578072082e9a56ba8e57";
 pub const V41_1017_CONFIG: &str = "deepseek_v41-v2_20261017_1017";
 pub const V41_1017_MANIFEST_SHA256: &str = "0eb4afedef4561ac86876d6c8285e2e0ab73a2643eb08d0efc6547fb4a0c65bd";
+pub const V41_1214_REVISION: &str = "11ae471b0ff4220d442b94824f351002aa3978ef";
+pub const V41_1214_CONFIG: &str = "deepseek_v41-v2_20261214_1214";
+pub const V41_1214_MANIFEST_SHA256: &str = "18dfc2b366116110a80e41cfeb32bc91af7b567b531c89ec1d122322545d613f";
 pub const KIMI_K3_REVISION: &str = "a98e1b9d6b622eec1ccc66fd21b5d48ff11d7c01";
 pub const KIMI_K3_CONFIG: &str = "kimi-k3-v2_20261019_own-text-effort-matched-mxfp4-f32";
 pub const KIMI_K3_MANIFEST_SHA256: &str = "815442612c25cd1fb5c3b1eb9dde2deb93e395b7d98bcbbdd5a52c829c9fd5cd";
@@ -376,6 +379,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (QWEN38_27B_REVISION, QWEN38_27B_CONFIG) => Some(QWEN38_27B_MANIFEST_SHA256),
         (STEP5_REVISION, STEP5_CONFIG) => Some(STEP5_MANIFEST_SHA256),
         (V41_1017_REVISION, V41_1017_CONFIG) => Some(V41_1017_MANIFEST_SHA256),
+        (V41_1214_REVISION, V41_1214_CONFIG) => Some(V41_1214_MANIFEST_SHA256),
         (KIMI_K3_REVISION, KIMI_K3_CONFIG) => Some(KIMI_K3_MANIFEST_SHA256),
         (KIMI_K31_REVISION, KIMI_K31_CONFIG) => Some(KIMI_K31_MANIFEST_SHA256),
         (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG) => Some(MUSE_SPARK_MANIFEST_SHA256),
@@ -1563,15 +1567,13 @@ mod tests {
                 .map(|p| (p.revision, p.config)), "{quant}");
             assert_ne!(default_publication(quant), Some((REVISION, CONFIG)), "{quant}");
         }
-        // 1214 and 1214-named quants map to 1214's own publication (None until pinned), never original/1017.
+        // 1214 and 1214-named quants map to 1214's own published reference, never original/1017.
         let empty_hub = tempfile::tempdir().unwrap();
         for quant in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "org/DeepSeek-V4.1-Flash-1214-EXL3",
             "org/DeepSeek-V4.1-Flash-1214-NVFP4"] {
             assert_eq!(base_model(quant), Some("DeepSeek-V4.1-Flash-1214"), "{quant}");
-            assert_eq!(named_publication(quant), crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1214")
-                .map(|p| (p.revision, p.config)), "{quant}");
-            assert_eq!(default_publication_in(quant, empty_hub.path()),
-                crate::fidelity_match::official("deepseek-ai/DeepSeek-V4.1-Flash-1214").map(|p| (p.revision, p.config)), "{quant}");
+            assert_eq!(named_publication(quant), Some((V41_1214_REVISION, V41_1214_CONFIG)), "{quant}");
+            assert_eq!(default_publication_in(quant, empty_hub.path()), Some((V41_1214_REVISION, V41_1214_CONFIG)), "{quant}");
             assert_ne!(default_publication_in(quant, empty_hub.path()), Some((REVISION, CONFIG)), "{quant}");
             assert_ne!(default_publication_in(quant, empty_hub.path()), Some((V41_1017_REVISION, V41_1017_CONFIG)), "{quant}");
         }
@@ -1777,7 +1779,8 @@ mod tests {
         for (revision, config) in [(MIMO_PRO_REVISION, MIMO_PRO_CONFIG),
             (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG), (QWEN35_9B_REVISION, QWEN35_9B_CONFIG),
             (QWEN38_27B_REVISION, QWEN38_27B_CONFIG), (STEP5_REVISION, STEP5_CONFIG),
-            (V41_1017_REVISION, V41_1017_CONFIG), (KIMI_K3_REVISION, KIMI_K3_CONFIG),
+            (V41_1017_REVISION, V41_1017_CONFIG), (V41_1214_REVISION, V41_1214_CONFIG),
+            (KIMI_K3_REVISION, KIMI_K3_CONFIG),
             (KIMI_K31_REVISION, KIMI_K31_CONFIG),
             (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
@@ -1942,6 +1945,16 @@ mod tests {
             assert_eq!(identity["qualification"], "reference");
             assert_eq!(identity["text_checkpoint"], "deepseek-ai/DeepSeek-V4.1-Flash");
             assert_eq!((reference.expect.top1_min, reference.expect.kl_max), (0.90, 0.06));
+        }
+        if commit == V41_1214_REVISION && config == V41_1214_CONFIG {
+            assert_eq!(reference.checkpoint, "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+            assert_eq!(reference.windows.len(), 64);
+            assert_eq!(identity["qualification"], "reference");
+            assert_eq!(identity["text_checkpoint"], "deepseek-ai/DeepSeek-V4.1-Flash-1214");
+            assert_eq!((reference.expect.top1_min, reference.expect.kl_max), (0.90, 0.06));
+            let balance = standard_balance(&reference);
+            assert_eq!(balance["decode"]["generated_positions"], 11463);
+            assert_eq!(balance["prefill"]["generated_positions"], 10647);
         }
         assert_eq!(quick_windows(&reference).unwrap().len(),8);
         let halves: Vec<usize> = ["decode", "prefill"].iter()

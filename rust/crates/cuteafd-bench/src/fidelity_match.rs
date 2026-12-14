@@ -37,6 +37,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "stepfun-ai/Step-5-Preview-BF16", siblings: &["stepfun-ai/Step-5-Preview-BF16", "stepfun-ai/Step-5-Preview", "stepfun-ai/Step-5-Preview-NVFP4"], revision: dataset::STEP5_REVISION, config: dataset::STEP5_CONFIG },
     Publication { root: "deepseek-ai/DeepSeek-V4.1-Flash", siblings: &["deepseek-ai/DeepSeek-V4.1-Flash"], revision: dataset::REVISION, config: dataset::CONFIG },
     Publication { root: "deepseek-ai/DeepSeek-V4.1-Flash-1017", siblings: &["deepseek-ai/DeepSeek-V4.1-Flash-1017"], revision: dataset::V41_1017_REVISION, config: dataset::V41_1017_CONFIG },
+    Publication { root: "deepseek-ai/DeepSeek-V4.1-Flash-1214", siblings: &["deepseek-ai/DeepSeek-V4.1-Flash-1214"], revision: dataset::V41_1214_REVISION, config: dataset::V41_1214_CONFIG },
     Publication { root: "deepseek-ai/DeepSeek-V4-Flash-0731", siblings: &["deepseek-ai/DeepSeek-V4-Flash-0731"], revision: dataset::V4FLASH_REVISION, config: dataset::V4FLASH_CONFIG },
     Publication { root: "deepseek-ai/DeepSeek-V4-Pro-0813", siblings: &["deepseek-ai/DeepSeek-V4-Pro-0813"], revision: dataset::V4PRO_REVISION, config: dataset::V4PRO_CONFIG },
     Publication { root: "XiaomiMiMo/MiMo-V2.6-Flash-MOPD", siblings: &["XiaomiMiMo/MiMo-V2.6-Flash-MOPD"], revision: dataset::FLASH_REVISION, config: dataset::FLASH_CONFIG },
@@ -59,7 +60,6 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
-    ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &["deepseek-ai/DeepSeek-V4.1-Flash-1214"]),
 ];
 
 pub fn official_root(model: &str) -> Option<&'static str> {
@@ -607,15 +607,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap(); let hub = tmp.path();
         let root = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
         assert_eq!(official_root(root), Some(root));
+        assert_eq!(official(root).map(|p| (p.revision, p.config)), Some((dataset::V41_1214_REVISION, dataset::V41_1214_CONFIG)));
         let quant = add(hub, "org/V41-1214-EXL3", "base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214\nbase_model_relation: quantized");
         assert_eq!(lineage_in("org/V41-1214-EXL3", Some(&quant), hub), ["org/V41-1214-EXL3", root]);
         for model in [root, "org/V41-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-NVFP4"] {
             let path = local_snapshot(hub, model);
-            match (official(root), resolve_in(model, path.as_deref(), hub)) {
-                (Some(p), Ok(r)) => assert_eq!((r.reference_root.as_str(), r.config.as_str()), (root, p.config), "{model}"),
-                (None, result) => assert!(result.is_err(), "{model} must fail closed before 1214 is published"),
-                (Some(_), Err(e)) => panic!("{model}: {e}"),
-            }
+            let r = resolve_in(model, path.as_deref(), hub).unwrap_or_else(|e| panic!("{model}: {e}"));
+            assert_eq!((r.reference_root.as_str(), r.revision.as_str(), r.config.as_str()),
+                (root, dataset::V41_1214_REVISION, dataset::V41_1214_CONFIG), "{model}");
         }
         for excluded in [
             "org/DeepSeek-V4.1-Flash-1214-FP8",
@@ -624,6 +623,9 @@ mod tests {
         ] {
             assert!(resolve_in(excluded, None, hub).is_err(), "{excluded} must fail closed without a card");
         }
+        let fp8_1214 = add(hub, "org/DeepSeek-V4.1-Flash-1214-FP8", "base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214\nbase_model_relation: quantized");
+        let resolved_fp8 = resolve_in("org/DeepSeek-V4.1-Flash-1214-FP8", Some(&fp8_1214), hub).unwrap();
+        assert_eq!((resolved_fp8.reference_root.as_str(), resolved_fp8.config.as_str()), (root, dataset::V41_1214_CONFIG));
     }
 
     #[test]

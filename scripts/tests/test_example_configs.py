@@ -842,8 +842,39 @@ V7_MC = MC_CHECKPOINTS | {HY4_MC, HY4_FULL_MC, GLMF_MUL1}
 # TJ 2026-11-28: the v7 compact comparison set keeps only these four checkpoints.
 V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY4_FULL_MC}
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
-# Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
-POST_V7 = {("ernie55_flash", ERNIE_MC)}
+ERGO_MXFP4 = "Amazon-FMR/Ergo"
+ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
+LFM3_NVFP4 = "LiquidAI/LFM3-1.7B-NVFP4"
+QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+QWEN4_MOE_MUL1_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC"
+QWEN4_MOE_FITQ_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC"
+QWEN4_MOE_FITQ_K3 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC"
+KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
+KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
+GLMF_FITQ = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ"
+V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+V9_RETIREMENTS = {
+    "kimi-k3-max",
+    "glmf-mc-k8-compact-min", "glmf-mc-k8-compact-max",
+    "glmf-k325-mc-k8-compact-min", "glmf-k325-mc-k8-compact-max",
+    "v41-flash-strided-min", "v41-flash-strided-max",
+}
+V9_RETIRED_CELLS = {
+    ("kimi_k3", "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6"),
+    ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
+    ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
+    ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
+}
+# Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
+POST_V7 = {
+    ("deepseek_v41", V41_FLASH_1214),
+    ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
+    ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
+    ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
+    ("qwen4_moe", QWEN4_MOE_FITQ_K4), ("qwen4_moe", QWEN4_MOE_FITQ_K3),
+    ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
+    ("glm5_flash", GLMF_FITQ),
+}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -1079,12 +1110,23 @@ def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
     values = keys(path)
     assert values == expected
     assert not {"ENGRAM_PLACEMENT", "HOST_CACHE_PLACEMENT", "MAPPED_SCALE_PRELOAD_GIB", "ENGRAM_WARM"} & set(values)
-    # StridedPLE configs and current-matrix rows stay intact until 1214 hardware cards pass.
+    # #808 Part 3: StridedPLE configs remain available for serving; v8 cards retire in favor of 1214.
     assert (EXAMPLES / f"v41-flash-strided-{profile}.config").is_file()
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    strided_row, = [row for row in published["cells"]
-                    if row["checkpoint"] == "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"]
-    assert strided_row["1rtx"]["status"] == strided_row["2rtx"]["status"] == "current"
+    assert not any(row["checkpoint"] == "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"
+                   for row in published["cells"])
+    retired_entry = next(entry for entry in published["retired"] if entry["name"] == f"v41-flash-strided-{profile}")
+    assert retired_entry["release"] == "v8.0.0"
+    assert retired_entry["config"] == f"examples/configs/v41-flash-strided-{profile}.config"
+    v41_row, = [row for row in published["cells"] if row["family"] == "deepseek_v41"]
+    assert v41_row["checkpoint"] == V41_FLASH_1214
+    assert v41_row["1rtx"]["status"] == v41_row["2rtx"]["status"] == "pending"
+    gate = json.loads((ROOT / GATE_KIT).read_text())
+    gate_entry = next(entry for entry in gate["entries"] if entry["name"] == f"v41-flash-1214-{profile}")
+    assert gate_entry["config"] == f"examples/configs/{name}"
+    assert gate_entry["set"]["MODEL_ID"] == V41_FLASH_1214
+    assert gate_entry["set"]["MODEL_REVISION"] == "8108c1f477ea07125394e8be834696f6f9b13cfe"
+    assert not any(entry["name"] == f"v41-flash-strided-{profile}" for entry in gate["entries"])
     # WIP AOT scope derivation resolves 1214 offline without any local config.json via V41_RELEASES.
     spec = importlib.util.spec_from_file_location("wip_aot_scopes_v41_1214", ROOT / "scripts/lib/wip_aot_scopes.py")
     wip_scopes = importlib.util.module_from_spec(spec)

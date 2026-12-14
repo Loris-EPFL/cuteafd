@@ -384,11 +384,31 @@ def sealed_runtime(source, inventory):
     return validate_runtime_platform(json.loads(contained(source, names[0]).read_bytes()))
 
 
+def _public_server(server):
+    if not isinstance(server, dict):
+        return server
+    cleaned = {k: copy.deepcopy(server[k]) for k in ('build', 'family', 'model') if k in server}
+    if isinstance(cleaned.get('build'), dict):
+        cleaned['build'].pop('remote', None)
+    return cleaned
+
+
 def public_panel(panel):
     public = copy.deepcopy(panel)
-    # Keep immutable generation identity, not deployment arguments or local paths.
-    server = public.get('generation_server', {})
-    public['generation_server'] = {k: server[k] for k in ('build', 'family', 'model') if k in server}
+    # Keep immutable generation identity, not deployment arguments, git remotes, or local paths.
+    public['generation_server'] = _public_server(public.get('generation_server', {}))
+    for window in public.get('windows', []):
+        if not isinstance(window, dict):
+            continue
+        provenance = window.get('provenance')
+        if not isinstance(provenance, dict):
+            continue
+        generation = provenance.get('generation')
+        if isinstance(generation, dict) and 'engine_server' in generation:
+            generation['engine_server'] = _public_server(generation['engine_server'])
+        win_server = provenance.get('server')
+        if isinstance(win_server, dict) and any(k in win_server for k in ('settings', 'executor', 'snapshot', 'build')):
+            provenance['server'] = _public_server(win_server)
     # Superseded internal allocation record of early top-up sets (the window ids and per-block
     # counts carry the allocation); never consumed.
     public.pop('topup', None)
