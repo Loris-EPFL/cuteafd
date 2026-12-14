@@ -31,6 +31,8 @@ pub struct LoadedTokenizer {
     /// Long texts by pieces between added tokens; `None` when this tokenizer does not extract
     /// its added tokens by content alone.
     pieces: Option<pieces::Pieces>,
+    /// Bounded LRU cache of long encoded pieces, keyed separately for normal vs literal runs.
+    kept: pieces::PieceCache,
     literal: OnceLock<tokenizers::Tokenizer>,
 }
 
@@ -157,6 +159,7 @@ impl LoadedTokenizer {
             tokenizer_path: tokenizer_path.display().to_string(),
             tokenizer,
             pieces,
+            kept: pieces::PieceCache::default(),
             literal: OnceLock::new(),
         })
     }
@@ -166,7 +169,13 @@ impl LoadedTokenizer {
         let tokenizer = tokenizers::Tokenizer::from_file(path)
             .map_err(|error| anyhow::anyhow!("loading tokenizer {}: {error}", path.display()))?;
         let pieces = pieces::Pieces::new(&tokenizer);
-        Ok(Self { tokenizer_path: path.display().to_string(), tokenizer, pieces, literal: OnceLock::new() })
+        Ok(Self {
+            tokenizer_path: path.display().to_string(),
+            tokenizer,
+            pieces,
+            kept: pieces::PieceCache::default(),
+            literal: OnceLock::new(),
+        })
     }
 
     /// The loaded vocabulary and byte-decoder metadata consumed by native grammar compilation.
@@ -197,32 +206,67 @@ impl LoadedTokenizer {
                 .to_vec())
         };
         match &self.pieces {
-            Some(pieces) if text.len() >= pieces::LONG_TEXT => pieces.encode(text, whole),
+            Some(pieces) if text.len() >= pieces::LONG_TEXT => pieces.encode(&self.kept, text, whole),
             _ => whole(text),
         }
+    }
+
+    /// Tokenize one checkpoint encoder data segment; an added-token spelling is ordinary text here.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        self.encode_literal_into(text, &mut ids)?;
+        Ok(ids)
+    }
+
+    fn ordinary_tokenizer(&self) -> &tokenizers::Tokenizer {
+        self.literal.get_or_init(|| {
+            let mut tokenizer = self.tokenizer.clone();
+            tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+            tokenizer
+        })
+    }
+
+    fn encode_literal_into(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let literal = self.ordinary_tokenizer();
+        self.kept.encode_piece(
+            pieces::PieceKind::Literal,
+            text,
+            |slice| {
+                Ok(literal
+                    .encode_fast(slice, false)
+                    .map_err(|error| PromptEncodingError(error.to_string()))?
+                    .get_ids()
+                    .to_vec())
+            },
+            ids,
+        )
     }
 
     /// Encode template control tokens normally, and literal spans with no added
     /// vocabulary. `add_special_tokens=false` only disables BOS/EOS insertion;
     /// it still recognizes added tokens, including GLM's non-special image token.
+    /// Long literal runs keep their ids in the shared LRU cache under a distinct
+    /// literal key so repeated or growing isolated prompts reuse cached runs
+    /// without colliding with normal-piece lookups.
     pub fn encode_prompt(&self, text: &str, literals: &[std::ops::Range<usize>]) -> Result<Vec<u32>> {
         if literals.is_empty() { return self.encode_ids(text); }
-        let literal = self.literal.get_or_init(|| {
-            let mut tokenizer = self.tokenizer.clone();
-            tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
-            tokenizer
-        });
         let mut ids = Vec::new();
         let mut end = 0;
         for span in literals {
             anyhow::ensure!(span.start >= end && span.end >= span.start && text.get(span.clone()).is_some(),
                 "invalid literal prompt span");
-            ids.extend(self.encode_ids(&text[end..span.start])?);
-            ids.extend_from_slice(literal.encode_fast(&text[span.clone()], false)
-                .map_err(|error| PromptEncodingError(error.to_string()))?.get_ids());
+            if span.start > end {
+                ids.extend(self.encode_ids(&text[end..span.start])?);
+            }
+            self.encode_literal_into(&text[span.clone()], &mut ids)?;
             end = span.end;
         }
-        ids.extend(self.encode_ids(&text[end..])?);
+        if end < text.len() {
+            ids.extend(self.encode_ids(&text[end..])?);
+        }
         Ok(ids)
     }
 

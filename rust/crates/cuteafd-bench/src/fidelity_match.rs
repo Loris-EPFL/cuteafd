@@ -590,6 +590,14 @@ mod tests {
                 (Some(_), Err(e)) => panic!("{model}: {e}"),
             }
         }
+        // Card-less -FP8/-BF16 1017 names fail closed (never fall through to original V4.1),
+        // while a valid 1017 card on such a name is accepted without name-mismatch conflict.
+        for excluded in ["org/DeepSeek-V4.1-Flash-1017-FP8", "org/DeepSeek-V4.1-Flash-1017-BF16"] {
+            assert!(resolve_in(excluded, None, hub).is_err(), "{excluded} must fail closed without a card");
+        }
+        let fp8_1017 = add(hub, "org/DeepSeek-V4.1-Flash-1017-FP8", "base_model: deepseek-ai/DeepSeek-V4.1-Flash-1017\nbase_model_relation: quantized");
+        let resolved_fp8 = resolve_in("org/DeepSeek-V4.1-Flash-1017-FP8", Some(&fp8_1017), hub).unwrap();
+        assert_eq!((resolved_fp8.reference_root.as_str(), resolved_fp8.config.as_str()), (root, dataset::V41_1017_CONFIG));
         let original = resolve_in("deepseek-ai/DeepSeek-V4.1-Flash", None, hub).unwrap();
         assert_eq!((original.reference_root.as_str(), original.config.as_str()), ("deepseek-ai/DeepSeek-V4.1-Flash", dataset::CONFIG));
     }
@@ -601,13 +609,20 @@ mod tests {
         assert_eq!(official_root(root), Some(root));
         let quant = add(hub, "org/V41-1214-EXL3", "base_model: deepseek-ai/DeepSeek-V4.1-Flash-1214\nbase_model_relation: quantized");
         assert_eq!(lineage_in("org/V41-1214-EXL3", Some(&quant), hub), ["org/V41-1214-EXL3", root]);
-        for model in [root, "org/V41-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-NVFP4"] {
+        for model in [root, "org/V41-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-EXL3", "org/DeepSeek-V4.1-Flash-1214-NVFP4"] {
             let path = local_snapshot(hub, model);
             match (official(root), resolve_in(model, path.as_deref(), hub)) {
                 (Some(p), Ok(r)) => assert_eq!((r.reference_root.as_str(), r.config.as_str()), (root, p.config), "{model}"),
                 (None, result) => assert!(result.is_err(), "{model} must fail closed before 1214 is published"),
                 (Some(_), Err(e)) => panic!("{model}: {e}"),
             }
+        }
+        for excluded in [
+            "org/DeepSeek-V4.1-Flash-1214-FP8",
+            "org/DeepSeek-V4.1-Flash-1214-BF16",
+            "org/DeepSeek-V4.1-Flash-1214-FP8-MC",
+        ] {
+            assert!(resolve_in(excluded, None, hub).is_err(), "{excluded} must fail closed without a card");
         }
     }
 

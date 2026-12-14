@@ -12,9 +12,23 @@
 //!   grounding markers in assistant content/reasoning/tool arguments tokenize
 //!   as added tokens; all other text tokenizes as uninterrupted ordinary BPE runs.
 //!
-//! Each checkpoint renders as its own reference does, so the rule is selected
-//! from the checkpoint's identity (its repository id or `base_model` chain),
-//! never by a launch flag.
+//! For standard OpenAI chat histories (assistant turns following user/tool/mid-
+//! system turns, ending on a user/tool/mid-system turn), each checkpoint matches
+//! its own reference `encoding.py`, selected from the checkpoint's identity (its
+//! repository id, `base_model` chain, or `encoding/encoding.py` digest), never
+//! by a launch flag.
+//!
+//! Inherited `deepseek-recipe-encoding` / `1017` turn-header differences that
+//! `1214` preserves for API consistency:
+//! - Every historical `assistant` message emits `<｜Assistant｜><think>…</think>`
+//!   or `<｜Assistant｜></think>` even in non-standard `system -> assistant`,
+//!   `assistant -> assistant`, or assistant-first histories (where reference
+//!   `encoding.py` only emits `<｜Assistant｜>` as a transition suffix after a
+//!   `user` or mid-conversation `system` message).
+//! - Chat-completion requests always end with the assistant generation header
+//!   (`<｜Assistant｜><think>` or `<｜Assistant｜></think>`), including for
+//!   leading-system-only or assistant-final histories where `encoding.py` omits
+//!   it.
 use std::borrow::Cow;
 
 use cuteafd_loader::LiteralSpans;
@@ -94,30 +108,118 @@ fn release_by_encoding(sha256: &str) -> Option<&'static str> {
         })
 }
 
-/// The checkpoint a snapshot directory holds, from the checkpoint's own files:
-/// the Hugging Face id its hub path names, else (with `lineage` listing the
-/// base_model ancestors its own model card names) that ancestry, else its
-/// `encoding/encoding.py` matched against the known V4.1 releases. `explicit`
-/// (`--model-id`) names the checkpoint when none of these can.
-pub fn identify(snapshot: &std::path::Path, hub_id: Option<String>, card_ancestors: &[String],
-    explicit: Option<&str>) -> Result<Vec<String>, IdentifyError> {
-    if let Some(id) = hub_id { return Ok(vec![id]); }
-    if !card_ancestors.is_empty() { return Ok(card_ancestors.to_vec()); }
+fn is_official_v41_id(id: &str) -> bool {
+    matches!(id, V41_1214_MODEL_ID | V41_1017_MODEL_ID | V41_ORIGINAL_MODEL_ID)
+}
+
+/// Whether `snapshot/README.md` has YAML front matter declaring a non-empty
+/// top-level `base_model` entry, so hub-cached snapshots with card ancestry
+/// continue following their model card instead of falling back to `encoding.py`.
+fn card_has_base_model(snapshot: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(snapshot.join("README.md")) else { return false; };
+    let mut text = String::new();
+    if file.take(1024 * 1024 + 1).read_to_string(&mut text).is_err() || text.len() > 1024 * 1024 {
+        return false;
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    let mut front_matter = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        front_matter.push(line);
+    }
+    if !closed {
+        return false;
+    }
+    let mut iter = front_matter.iter().copied().peekable();
+    while let Some(line) = iter.next() {
+        if let Some(rest) = line.strip_prefix("base_model:") {
+            let value = rest.split('#').next().unwrap_or("").trim();
+            if !value.is_empty() {
+                return !matches!(value, "null" | "~" | "[]" | "\"\"" | "''");
+            }
+            while let Some(&next) = iter.peek() {
+                let trimmed = next.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    iter.next();
+                    continue;
+                }
+                if !next.starts_with([' ', '\t']) && !trimmed.starts_with('-') {
+                    break;
+                }
+                iter.next();
+                if let Some(item) = trimmed.strip_prefix('-') {
+                    let item = item.split('#').next().unwrap_or("").trim();
+                    if !item.is_empty() && !matches!(item, "null" | "~" | "\"\"" | "''") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn identify_by_encoding(
+    snapshot: &std::path::Path,
+    release_lookup: impl Fn(&str) -> Option<&'static str>,
+) -> Result<(Option<&'static str>, String), IdentifyError> {
     let path = snapshot.join("encoding").join("encoding.py");
-    let encoding = match std::fs::read(&path) {
+    match std::fs::read(&path) {
         Ok(bytes) => {
             use sha2::Digest;
             let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
-            if let Some(release) = release_by_encoding(&hash) { return Ok(vec![release.to_owned()]); }
-            hash
+            let release = release_lookup(&hash);
+            Ok((release, hash))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_owned(),
-        Err(source) => return Err(IdentifyError::Read { path, source }),
-    };
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, "absent".to_owned())),
+        Err(source) => Err(IdentifyError::Read { path, source }),
+    }
+}
+
+fn identify_with_lookup(
+    snapshot: &std::path::Path,
+    hub_id: Option<String>,
+    card_ancestors: &[String],
+    explicit: Option<&str>,
+    release_lookup: impl Fn(&str) -> Option<&'static str>,
+) -> Result<Vec<String>, IdentifyError> {
+    if let Some(id) = hub_id {
+        if !is_official_v41_id(&id) && card_ancestors.is_empty() && !card_has_base_model(snapshot) {
+            if let (Some(release), _) = identify_by_encoding(snapshot, release_lookup)? {
+                return Ok(vec![id, release.to_owned()]);
+            }
+        }
+        return Ok(vec![id]);
+    }
+    if !card_ancestors.is_empty() { return Ok(card_ancestors.to_vec()); }
+    let (release, encoding) = identify_by_encoding(snapshot, release_lookup)?;
+    if let Some(release) = release {
+        return Ok(vec![release.to_owned()]);
+    }
     match explicit {
         Some(id) => Ok(vec![id.to_owned()]),
         None => Err(IdentifyError::Unknown { snapshot: snapshot.to_owned(), encoding }),
     }
+}
+
+/// The checkpoint a snapshot directory holds, from the checkpoint's own files:
+/// the Hugging Face id its hub path names (plus its `encoding/encoding.py`
+/// official release when a non-official hub repo's model card has no
+/// `base_model`), else (with `card_ancestors` listing the `base_model`
+/// ancestors its own model card names) that ancestry, else its
+/// `encoding/encoding.py` matched against the known V4.1 releases. `explicit`
+/// (`--model-id`) names the checkpoint when none of these can.
+pub fn identify(snapshot: &std::path::Path, hub_id: Option<String>, card_ancestors: &[String],
+    explicit: Option<&str>) -> Result<Vec<String>, IdentifyError> {
+    identify_with_lookup(snapshot, hub_id, card_ancestors, explicit, release_by_encoding)
 }
 
 /// How a V4.1 checkpoint renders thinking-mode history and isolates control tokens.
@@ -219,6 +321,20 @@ pub(crate) fn escape_recipe_image_token(body: &mut Value) -> Option<String> {
         }
     }
     Some(marker)
+}
+
+/// Restore caller-supplied `<｜image｜>` across converted tool definitions
+/// immediately after `deepseek-recipe` conversion so `ToolConstraints`, schema
+/// validators, parsers, and prompt rendering never observe the internal escape
+/// marker.
+pub(crate) fn unescape_recipe_image_token_tools(tools: &mut [ToolDefinition], marker: &str) {
+    for tool in tools {
+        replace_in_string(&mut tool.name, marker, IMAGE_SPECIAL_TOKEN);
+        if let Some(description) = &mut tool.description {
+            replace_in_string(description, marker, IMAGE_SPECIAL_TOKEN);
+        }
+        replace_in_value(&mut tool.parameters, marker, IMAGE_SPECIAL_TOKEN);
+    }
 }
 
 fn value_contains(value: &Value, needle: &str) -> bool {
@@ -425,6 +541,10 @@ pub fn render_isolated(
                 out.control(LATEST_REMINDER_SP_TOKEN);
                 out.literal_unescaped(content, image_escape);
             }
+            // Inherited `deepseek-recipe-encoding` / `1017` behavior: always emit
+            // `<｜Assistant｜><think>…</think>` or `<｜Assistant｜></think>` for
+            // historical assistant turns (including system->assistant,
+            // assistant->assistant, and assistant-first histories).
             InputMessage::Assistant { content, reasoning_content, tool_calls } => {
                 let keep_reasoning = conversation.thinking_mode
                     && index > 0
@@ -643,18 +763,22 @@ fn sort_tool_results_by_call_order(messages: &mut [InputMessage]) {
 // string is refused rather than rendered ambiguously.
 const DROPPED: &str = "\u{e000}\u{e001}cuteafd-v41-dropped-turn\u{e002}";
 
-/// Render `conversation` for a V4.1 checkpoint with the given turn rule.
+/// Render `conversation` for a non-isolated V4.1 checkpoint (`KeepReasoning`
+/// or `DropCompleted`). `DropCompletedIsolated` must use [`render_isolated`]
+/// so control-token byte spans are preserved.
 pub fn render(conversation: &Conversation, turns: V41Turns) -> Result<RenderedPrompt, RenderError> {
     let encoding = DeepseekV41Encoding::new();
     // `encoding.py` keeps every turn's reasoning when tools are rendered.
     let tools_rendered = conversation.tool_choice != ToolChoice::None && !conversation.tools.is_empty();
     let boundary = match turns {
-        V41Turns::DropCompleted | V41Turns::DropCompletedIsolated
-            if conversation.thinking_mode && !tools_rendered =>
-        {
+        V41Turns::KeepReasoning => None,
+        V41Turns::DropCompleted if conversation.thinking_mode && !tools_rendered => {
             last_turn_start(&conversation.messages)
         }
-        _ => None,
+        V41Turns::DropCompleted => None,
+        V41Turns::DropCompletedIsolated => {
+            unreachable!("V41Turns::DropCompletedIsolated must use render_isolated()")
+        }
     };
     let Some(boundary) = boundary.filter(|&b| conversation.messages[..b].iter()
         .any(|m| matches!(m, InputMessage::Assistant { .. }))) else {
@@ -760,7 +884,7 @@ mod tests {
             .with_v41_turns(V41Turns::for_lineage([V41_1214_MODEL_ID]));
         assert_eq!(profile.v41_turns, V41Turns::DropCompletedIsolated);
         let cases = cases("deepseek-v4.1-flash-1214.json");
-        assert!(cases.len() >= 24);
+        assert!(cases.len() >= 26);
         let mut failed = Vec::new();
         for case in &cases {
             let id = case["id"].as_str().unwrap();
@@ -846,25 +970,16 @@ mod tests {
         if let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") {
             candidates.push(std::path::PathBuf::from(home).join("hub").join(&rel));
         }
-        if let Some(hub) = std::env::var_os("HF_HUB_CACHE") {
-            candidates.push(std::path::PathBuf::from(hub).join(&rel));
-        }
         if let Some(home) = std::env::var_os("HF_HOME") {
             candidates.push(std::path::PathBuf::from(home).join("hub").join(&rel));
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = std::path::PathBuf::from(home);
-            candidates.push(home.join(".cache/huggingface/hub").join(&rel));
-            candidates.push(home.join(".gemini/agy2-home/.cache/huggingface/hub").join(&rel));
         }
         candidates.push(std::path::PathBuf::from("/mnt/sparknest/hf-home/hub").join(&rel));
         candidates.into_iter().find(|p| p.join("tokenizer.json").is_file())
     }
 
     /// 1214 control-token isolation preserves uninterrupted BPE merges across
-    /// literal boundaries, keeps grounding tokens active only in assistant
-    /// content/reasoning/tool-args, and matches `tokenize_prompt()` token-for-token
-    /// against the real 1214 `tokenizer.json` when cached.
+    /// literal boundaries and keeps grounding tokens active only in assistant
+    /// content/reasoning/tool-args (offline synthetic BPE check).
     #[test]
     fn checkpoint_1214_tokenizes_identically_to_reference() {
         let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
@@ -909,48 +1024,71 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&id| id == tok_ids[USER_SP_TOKEN]).count(), 2);
         assert_eq!(ids.iter().filter(|&&id| id == tok_ids[EOS_TOKEN]).count(), 1);
         assert_eq!(synthetic.decode_ids(&ids, false).unwrap().text, got.prompt());
+    }
 
-        // 3. Real 1214 tokenizer.json: 100% token-for-token parity across all 24 fixture cases,
-        //    plus exact turn-end prefix-cache reuse when an assistant reply carries grounding tokens.
+    /// Real 1214 `tokenizer.json`: 100% token-for-token parity across all 26
+    /// conformance cases (including `response_format` and double-encoded args),
+    /// exact turn-end prefix-cache reuse with grounding tokens, and real
+    /// `encoding.py` identification for card-less hub-cached quants. Fails
+    /// loudly rather than skipping silently if the 1214 snapshot is unavailable.
+    #[test]
+    fn checkpoint_1214_real_tokenizer_matches_reference_and_prefix_cache() {
+        use cuteafd_core::prefix::{Retention, ReuseRule, SnapshotKind};
+        let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
+            .with_v41_turns(V41Turns::DropCompletedIsolated);
+        let fixture = cases_file("deepseek-v4.1-flash-1214.json");
         let revision = fixture["snapshot_revision"].as_str().unwrap();
-        if let Some(real_snapshot) = cached_1214_snapshot(revision) {
-            use cuteafd_core::prefix::{Retention, ReuseRule, SnapshotKind};
-            let real_tok = cuteafd_loader::LoadedTokenizer::from_snapshot(&real_snapshot).unwrap();
-            let cases = fixture["cases"].as_array().unwrap();
-            for case in cases {
-                let id = case["id"].as_str().unwrap();
-                let got = built(&profile, &case["request"]);
-                let actual = real_tok.encode_prompt(got.prompt(), got.literal_spans()).unwrap();
-                let expected: Vec<u32> = case["token_ids"].as_array().unwrap().iter()
-                    .map(|v| v.as_u64().unwrap() as u32).collect();
-                assert_eq!(actual, expected, "1214 token_ids mismatch on case {id}");
-            }
-            assert_eq!(cases.len(), 24);
-            // Prefix cache roundtrip: Turn 1 prompt + generated answer (with grounding tokens)
-            // is an exact token prefix of Turn 2's isolated encoding.
-            let turn1 = built(&profile, &json!({
-                "thinking": {"type": "disabled"},
-                "messages": [{"role": "user", "content": "Locate <think> in the image."}]
-            }));
-            let mut turn1_plus_reply = real_tok.encode_prompt(turn1.prompt(), turn1.literal_spans()).unwrap();
-            let reply = "Found <｜ref｜>target<｜/ref｜> at <｜box｜>10,20<｜/box｜>.";
-            turn1_plus_reply.extend(real_tok.encode_ids(reply).unwrap());
-            let mut cache = Retention::with_rule(4, ReuseRule::EXACT);
-            cache.bank_mut(SnapshotKind::Turn).insert(&turn1_plus_reply, "turn1");
-            let turn2 = built(&profile, &json!({
-                "thinking": {"type": "disabled"},
-                "messages": [
-                    {"role": "user", "content": "Locate <think> in the image."},
-                    {"role": "assistant", "content": reply},
-                    {"role": "user", "content": "Next question"},
-                ]
-            }));
-            let turn2_ids = real_tok.encode_prompt(turn2.prompt(), turn2.literal_spans()).unwrap();
-            assert_eq!(
-                cache.lookup_reusable(&turn2_ids),
-                Some((turn1_plus_reply.len(), turn1_plus_reply.len(), &"turn1"))
-            );
+        let real_snapshot = cached_1214_snapshot(revision).unwrap_or_else(|| {
+            panic!(
+                "DeepSeek-V4.1-Flash-1214 snapshot ({revision}) is required; set CUTEAFD_V41_1214_SNAPSHOT, \
+                 CUTEAFD_DEPLOYMENT_TEST_HF_HOME, or HF_HOME (or cache under /mnt/sparknest/hf-home)"
+            )
+        });
+        let real_tok = cuteafd_loader::LoadedTokenizer::from_snapshot(&real_snapshot).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        for case in cases {
+            let id = case["id"].as_str().unwrap();
+            let got = built(&profile, &case["request"]);
+            let actual = real_tok.encode_prompt(got.prompt(), got.literal_spans()).unwrap();
+            let expected: Vec<u32> = case["token_ids"].as_array().unwrap().iter()
+                .map(|v| v.as_u64().unwrap() as u32).collect();
+            assert_eq!(actual, expected, "1214 token_ids mismatch on case {id}");
         }
+        assert_eq!(cases.len(), 26);
+
+        // Prefix cache roundtrip: Turn 1 prompt + generated answer (with grounding tokens)
+        // is an exact token prefix of Turn 2's isolated encoding.
+        let turn1 = built(&profile, &json!({
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "Locate <think> in the image."}]
+        }));
+        let mut turn1_plus_reply = real_tok.encode_prompt(turn1.prompt(), turn1.literal_spans()).unwrap();
+        let reply = "Found <｜ref｜>target<｜/ref｜> at <｜box｜>10,20<｜/box｜>.";
+        turn1_plus_reply.extend(real_tok.encode_ids(reply).unwrap());
+        let mut cache = Retention::with_rule(4, ReuseRule::EXACT);
+        cache.bank_mut(SnapshotKind::Turn).insert(&turn1_plus_reply, "turn1");
+        let turn2 = built(&profile, &json!({
+            "thinking": {"type": "disabled"},
+            "messages": [
+                {"role": "user", "content": "Locate <think> in the image."},
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": "Next question"},
+            ]
+        }));
+        let turn2_ids = real_tok.encode_prompt(turn2.prompt(), turn2.literal_spans()).unwrap();
+        assert_eq!(
+            cache.lookup_reusable(&turn2_ids),
+            Some((turn1_plus_reply.len(), turn1_plus_reply.len(), &"turn1"))
+        );
+
+        // Real 1214 encoding.py identifies both a plain directory and a card-less hub-cached quant.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("encoding")).unwrap();
+        std::fs::copy(real_snapshot.join("encoding/encoding.py"), dir.path().join("encoding/encoding.py")).unwrap();
+        assert_eq!(identify(dir.path(), None, &[], Some("alias")).unwrap(), [V41_1214_MODEL_ID]);
+        let hub_identity = identify(dir.path(), Some("org/V41-1214-EXL3".into()), &[], None).unwrap();
+        assert_eq!(hub_identity, ["org/V41-1214-EXL3", V41_1214_MODEL_ID]);
+        assert_eq!(V41Turns::for_lineage(hub_identity.iter().map(String::as_str)), V41Turns::DropCompletedIsolated);
     }
 
     /// Literal `<｜image｜>` (recipe placeholder) and `<｜deepseek_image｜>` in
@@ -995,6 +1133,43 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&id| id == tok_ids["<｜/ref｜>"]).count(), 1);
         assert!(got.prompt().contains(tricky));
         assert_eq!(synthetic.decode_ids(&ids, false).unwrap().text, got.prompt());
+    }
+
+    /// Unescaping `converted.conversation.tools` right after recipe conversion
+    /// ensures strict tool schemas and `ToolConstraints` grammars keep literal
+    /// `<｜image｜>` and never leak the internal `CUTEAFD_V41_IMG_END` marker.
+    #[test]
+    fn checkpoint_1214_unescapes_strict_tool_schema_and_grammar() {
+        let profile = ModelProfile::new(V41_1214_MODEL_ID, ModelEncoding::DeepseekV41)
+            .with_v41_turns(V41Turns::DropCompletedIsolated);
+        let got = built(&profile, &json!({
+            "thinking": {"type": "disabled"},
+            "tool_choice": "required",
+            "messages": [{"role": "user", "content": "mark the token"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "mark",
+                    "description": "Emit <｜image｜> when matched",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "tag": {"type": "string", "enum": ["<｜image｜>", "b"]}
+                        },
+                        "required": ["tag"]
+                    }
+                }
+            }]
+        }));
+        assert!(got.prompt().contains("<｜image｜>"), "prompt must contain <｜image｜>: {}", got.prompt());
+        assert!(!got.prompt().contains("CUTEAFD_V41_IMG_END"), "escape marker leaked into prompt: {}", got.prompt());
+        let grammar = &got.constraint.as_ref().expect("strict required tool must emit ToolConstraints grammar").0;
+        assert!(grammar.contains("<｜image｜>"), "grammar must contain <｜image｜>: {grammar}");
+        assert!(!grammar.contains("CUTEAFD_V41_IMG_END"), "escape marker leaked into grammar: {grammar}");
+        assert!(grammar.contains(r#""enum":["<｜image｜>","b"]"#) || grammar.contains(r#""enum": ["<｜image｜>", "b"]"#),
+            "enum constraint must preserve <｜image｜>: {grammar}");
     }
 
     /// Double-encoded tool arguments, `json_object` response format without a
@@ -1134,19 +1309,53 @@ mod tests {
         assert_eq!(identify(path, Some("org/hub".into()), &[], Some("alias")).unwrap(), ["org/hub"]);
         assert_eq!(identify(path, None, &[V41_1017_MODEL_ID.into()], Some("alias")).unwrap(), [V41_1017_MODEL_ID]);
         assert_eq!(identify(path, None, &[V41_1214_MODEL_ID.into()], Some("alias")).unwrap(), [V41_1214_MODEL_ID]);
-        // The real 1017 encoding.py, when cached, identifies 1017.
+        // Hub-cached non-official repo without a card `base_model` checks `encoding/encoding.py`
+        // before falling back, so card-less 1214/1017 quants carrying encoding.py still get
+        // the right V41Turns mode while preserving their served hub repo id.
+        let stub_hash = {
+            use sha2::Digest;
+            format!("{:x}", sha2::Sha256::digest(b"# edited\n"))
+        };
+        let lookup_1214 = |h: &str| (h == stub_hash).then_some(V41_1214_MODEL_ID);
+        let lookup_1017 = |h: &str| (h == stub_hash).then_some(V41_1017_MODEL_ID);
+        let hub_1214 = identify_with_lookup(path, Some("org/V41-1214-EXL3".into()), &[], None, lookup_1214).unwrap();
+        assert_eq!(hub_1214, ["org/V41-1214-EXL3", V41_1214_MODEL_ID]);
+        assert_eq!(V41Turns::for_lineage(hub_1214.iter().map(String::as_str)), V41Turns::DropCompletedIsolated);
+        let hub_1017 = identify_with_lookup(path, Some("org/V41-1017-EXL3".into()), &[], None, lookup_1017).unwrap();
+        assert_eq!(hub_1017, ["org/V41-1017-EXL3", V41_1017_MODEL_ID]);
+        assert_eq!(V41Turns::for_lineage(hub_1017.iter().map(String::as_str)), V41Turns::DropCompleted);
+        // A card without `base_model` (or null/empty `base_model`) still falls back to encoding.py.
+        std::fs::write(path.join("README.md"), "---\nlicense: mit\nbase_model: []\n---\n# Model\n").unwrap();
+        assert!(!card_has_base_model(path));
+        assert_eq!(
+            identify_with_lookup(path, Some("org/V41-1214-EXL3".into()), &[], None, lookup_1214).unwrap(),
+            ["org/V41-1214-EXL3", V41_1214_MODEL_ID]
+        );
+        // Once the card declares a real `base_model`, card ancestry wins over encoding.py.
+        std::fs::write(path.join("README.md"), "---\nbase_model: deepseek-ai/DeepSeek-V4.1-Flash-1017\n---\n# Model\n").unwrap();
+        assert!(card_has_base_model(path));
+        assert_eq!(
+            identify_with_lookup(path, Some("org/V41-1214-EXL3".into()), &[], None, lookup_1214).unwrap(),
+            ["org/V41-1214-EXL3"]
+        );
+        // Block-list `base_model:` in YAML front matter is also recognized.
+        std::fs::write(path.join("README.md"), "---\nbase_model:\n- deepseek-ai/DeepSeek-V4.1-Flash-1017\n---\n").unwrap();
+        assert!(card_has_base_model(path));
+        std::fs::remove_file(path.join("README.md")).unwrap();
+        // Official hub IDs never consult encoding.py.
+        assert_eq!(
+            identify_with_lookup(path, Some(V41_ORIGINAL_MODEL_ID.into()), &[], None, lookup_1214).unwrap(),
+            [V41_ORIGINAL_MODEL_ID]
+        );
+        // The real 1017 encoding.py, when cached, identifies 1017 for both plain dir and card-less hub quant.
         let real = std::path::Path::new("/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170");
         if real.join("encoding/encoding.py").is_file() {
             std::fs::copy(real.join("encoding/encoding.py"), path.join("encoding/encoding.py")).unwrap();
             assert_eq!(identify(path, None, &[], Some("alias")).unwrap(), [V41_1017_MODEL_ID]);
-        }
-        // The real 1214 encoding.py, when cached, identifies 1214.
-        let rev_1214 = cases_file("deepseek-v4.1-flash-1214.json")["snapshot_revision"].as_str().unwrap().to_owned();
-        if let Some(real_1214) = cached_1214_snapshot(&rev_1214) {
-            if real_1214.join("encoding/encoding.py").is_file() {
-                std::fs::copy(real_1214.join("encoding/encoding.py"), path.join("encoding/encoding.py")).unwrap();
-                assert_eq!(identify(path, None, &[], Some("alias")).unwrap(), [V41_1214_MODEL_ID]);
-            }
+            assert_eq!(
+                identify(path, Some("org/V41-1017-EXL3".into()), &[], None).unwrap(),
+                ["org/V41-1017-EXL3", V41_1017_MODEL_ID]
+            );
         }
     }
 

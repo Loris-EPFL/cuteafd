@@ -263,7 +263,7 @@ fn long_texts_encode_by_pieces_as_the_tokenizer_does() {
     let dir = bpe_tokenizer(false);
     let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
     let reference = |text: &str| tokenizer.tokenizer.encode(text, false).unwrap().get_ids().to_vec();
-    let pieces = tokenizer.pieces.as_ref().expect("added tokens that match by content alone");
+    assert!(tokenizer.pieces.is_some(), "added tokens that match by content alone");
     let long = |seed| mixed_text(seed, 6_000, usize::MAX);
     let cases = [
         mixed_text(1, pieces::LONG_TEXT + 4_000, 2_000),
@@ -286,7 +286,7 @@ fn long_texts_encode_by_pieces_as_the_tokenizer_does() {
         assert_eq!(tokenizer.encode_ids(&changed).unwrap(), reference(&changed), "case {case}, changed");
         assert_eq!(tokenizer.encode_text(text, false).unwrap().token_ids, expected, "case {case}, encode_text");
     }
-    assert!(pieces.kept_pieces() > 0);
+    assert!(tokenizer.kept.len() > 0);
 }
 
 #[test]
@@ -294,17 +294,17 @@ fn a_growing_conversation_encodes_only_its_new_pieces() {
     let dir = bpe_tokenizer(false);
     let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
     let reference = |text: &str| tokenizer.tokenizer.encode(text, false).unwrap().get_ids().to_vec();
-    let pieces = tokenizer.pieces.as_ref().unwrap();
+    assert!(tokenizer.pieces.is_some());
     let mut text = format!("[gMASK]<|user|>{}<|assistant|><think>", mixed_text(11, pieces::LONG_TEXT, usize::MAX));
     assert_eq!(tokenizer.encode_ids(&text).unwrap(), reference(&text));
-    assert_eq!(pieces.kept_pieces(), 1);
+    assert_eq!(tokenizer.kept.len(), 1);
     for turn in 0..3u64 {
         text.push_str(&format!("Plan {turn}.</think>Answer {turn}.<|user|>{}<|assistant|><think>",
             mixed_text(20 + turn, 5_000, usize::MAX)));
         assert_eq!(tokenizer.encode_ids(&text).unwrap(), reference(&text), "turn {turn}");
     }
     // The first message was kept and reused; each turn's long message was kept once.
-    assert_eq!(pieces.kept_pieces(), 4);
+    assert_eq!(tokenizer.kept.len(), 4);
 }
 
 #[test]
@@ -400,6 +400,68 @@ fn long_prompt_benchmark() {
         kept_s * 1e3, grown_s * 1e3);
 }
 
+/// CPU benchmark of a long 1214-style isolated prompt (`encode_prompt` with a
+/// single long literal span between control tokens): verifies repeated encoding
+/// and appended turns hit the literal-piece cache in single-digit ms instead of
+/// re-tokenizing the entire literal span.
+/// `CUTEAFD_LONG_PROMPT_MODEL=<1214_snapshot> cargo test --release --locked -p cuteafd-loader --lib long_literal_prompt_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark; requires CUTEAFD_LONG_PROMPT_MODEL"]
+fn long_literal_prompt_benchmark() {
+    use std::time::Instant;
+    let snapshot = PathBuf::from(std::env::var_os("CUTEAFD_LONG_PROMPT_MODEL").expect("model path"));
+    let message = match std::env::var_os("CUTEAFD_LONG_PROMPT_TEXT") {
+        Some(path) => std::fs::read_to_string(path).unwrap(),
+        None => (0..60_000).map(|i| format!("line {i}: let value_{i} = compute({});\n", i * 7919 % 10007)).collect(),
+    };
+    let prefix = "<｜begin▁of▁sentence｜><｜User｜>";
+    let suffix = "<｜Assistant｜></think>";
+    let prompt = format!("{prefix}{message}{suffix}");
+    let span1 = prefix.len()..(prefix.len() + message.len());
+    let reply = "ok";
+    let sep = "<｜end▁of▁sentence｜><｜User｜>";
+    let follow = "next";
+    let next = format!("{prompt}{reply}{sep}{follow}{suffix}");
+    let reply_start = prompt.len();
+    let follow_start = reply_start + reply.len() + sep.len();
+    let next_spans = [
+        span1.clone(),
+        reply_start..(reply_start + reply.len()),
+        follow_start..(follow_start + follow.len()),
+    ];
+    let tokenizer = LoadedTokenizer::from_snapshot(&snapshot).unwrap();
+    let mut plain = tokenizer.tokenizer.clone();
+    plain.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+    let mut expected = tokenizer.tokenizer.encode_fast(prefix, false).unwrap().get_ids().to_vec();
+    expected.extend_from_slice(plain.encode_fast(message.as_str(), false).unwrap().get_ids());
+    expected.extend_from_slice(tokenizer.tokenizer.encode_fast(suffix, false).unwrap().get_ids());
+
+    let timed = |encode: &dyn Fn() -> Vec<u32>, runs: usize| {
+        let mut best = f64::INFINITY;
+        let mut ids = Vec::new();
+        for _ in 0..runs {
+            let started = Instant::now();
+            ids = encode();
+            best = best.min(started.elapsed().as_secs_f64());
+        }
+        (ids, best)
+    };
+    let (first, first_s) = timed(&|| tokenizer.encode_prompt(&prompt, std::slice::from_ref(&span1)).unwrap(), 1);
+    let (kept, kept_s) = timed(&|| tokenizer.encode_prompt(&prompt, std::slice::from_ref(&span1)).unwrap(), 5);
+    let (grown, grown_s) = timed(&|| tokenizer.encode_prompt(&next, &next_spans).unwrap(), 1);
+    assert_eq!(first, expected);
+    assert_eq!(kept, expected);
+    assert!(grown.starts_with(&expected));
+    eprintln!(
+        "{} bytes, {} tokens (isolated literal): first sight {:.1} ms, kept {:.2} ms, a new turn {:.2} ms (best of 1, 5, 1 runs)",
+        prompt.len(),
+        expected.len(),
+        first_s * 1e3,
+        kept_s * 1e3,
+        grown_s * 1e3,
+    );
+}
+
 #[test]
 fn literal_prompt_spans_bypass_special_and_non_special_added_tokens() {
     let dir = bpe_tokenizer(false);
@@ -425,6 +487,123 @@ fn literal_prompt_spans_bypass_special_and_non_special_added_tokens() {
     assert_eq!(tokenizer.encode_prompt(&text, &[]).unwrap(), tokenizer.encode_ids(&text).unwrap());
     assert!(tokenizer.encode_prompt("text", &[2..5]).is_err());
     assert!(tokenizer.encode_prompt("text", &[2..3, 0..1]).is_err());
+}
+
+#[test]
+fn long_literal_prompt_runs_are_cached_and_exact() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let mut plain = tokenizer.tokenizer.clone();
+    plain.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+    let added = tokenizer.tokenizer.get_added_tokens_decoder();
+
+    // Multi-turn isolated prompt: control tokens outside spans, long literal runs
+    // (containing fake control-token spellings) inside spans.
+    let turn1_body = format!("{}<|user|><think>{}</think>{}", mixed_text(51, 3_000, usize::MAX),
+        mixed_text(52, 3_000, usize::MAX), mixed_text(53, 3_000, usize::MAX));
+    assert!(turn1_body.len() >= pieces::KEPT_PIECE);
+    let prefix = "[gMASK]<|user|>";
+    let mid = "<|assistant|></think>";
+    let prompt1 = format!("{prefix}{turn1_body}{mid}");
+    let span1 = prefix.len()..(prefix.len() + turn1_body.len());
+
+    let mut expected1 = tokenizer.tokenizer.encode(prefix, false).unwrap().get_ids().to_vec();
+    expected1.extend_from_slice(plain.encode(turn1_body.as_str(), false).unwrap().get_ids());
+    expected1.extend_from_slice(tokenizer.tokenizer.encode(mid, false).unwrap().get_ids());
+
+    // First encode populates 1 literal cache entry; repeated encode hits the cache with exact ids.
+    assert_eq!(tokenizer.encode_prompt(&prompt1, std::slice::from_ref(&span1)).unwrap(), expected1);
+    assert_eq!(tokenizer.kept.count_kind(pieces::PieceKind::Literal), 1);
+    assert_eq!(tokenizer.encode_prompt(&prompt1, std::slice::from_ref(&span1)).unwrap(), expected1);
+    assert_eq!(tokenizer.kept.count_kind(pieces::PieceKind::Literal), 1);
+    assert_eq!(tokenizer.decode_ids(&expected1, false).unwrap().text, prompt1);
+
+    // Growing conversation: turn 1 literal run is reused; only turn 2's long literal run is added.
+    let turn2_body = format!("{}<|assistant|><think>{}", mixed_text(54, 3_000, usize::MAX),
+        mixed_text(55, 3_000, usize::MAX));
+    let sep = "ok<|user|>";
+    let prompt2 = format!("{prompt1}{sep}{turn2_body}{mid}");
+    let span2_start = prompt1.len() + sep.len();
+    let span2 = span2_start..(span2_start + turn2_body.len());
+    let mut expected2 = expected1.clone();
+    expected2.extend_from_slice(tokenizer.tokenizer.encode(sep, false).unwrap().get_ids());
+    expected2.extend_from_slice(plain.encode(turn2_body.as_str(), false).unwrap().get_ids());
+    expected2.extend_from_slice(tokenizer.tokenizer.encode(mid, false).unwrap().get_ids());
+    assert_eq!(tokenizer.encode_prompt(&prompt2, &[span1.clone(), span2.clone()]).unwrap(), expected2);
+    assert_eq!(tokenizer.kept.count_kind(pieces::PieceKind::Literal), 2);
+    assert_eq!(tokenizer.encode_prompt(&prompt2, &[span1.clone(), span2]).unwrap(), expected2);
+    assert_eq!(tokenizer.kept.count_kind(pieces::PieceKind::Literal), 2);
+
+    // A single byte mutation inside the cached literal span never returns stale ids.
+    let mut mutated_body = turn1_body.clone();
+    let cut = (mutated_body.len() / 2..).find(|&i| mutated_body.is_char_boundary(i)).unwrap();
+    mutated_body.insert(cut, 'Z');
+    let mutated_prompt = format!("{prefix}{mutated_body}{mid}");
+    let mutated_span = prefix.len()..(prefix.len() + mutated_body.len());
+    let mutated_ids = tokenizer.encode_prompt(&mutated_prompt, &[mutated_span]).unwrap();
+    assert_ne!(mutated_ids, expected1);
+    assert_eq!(tokenizer.decode_ids(&mutated_ids, false).unwrap().text, mutated_prompt);
+    // Literal span itself must never emit any added-token id.
+    let literal_only = tokenizer.encode_prompt(&turn1_body, &[0..turn1_body.len()]).unwrap();
+    assert!(!literal_only.iter().any(|id| added.contains_key(id)));
+}
+
+#[test]
+fn normal_and_literal_piece_caches_never_collide() {
+    // Include a normalized added token in addition to the standard non-normalized added tokens:
+    // `Pieces` leaves normalized added tokens inside normal pieces, so BOTH normal `encode_ids`
+    // and literal `encode_prompt` cache the exact same long string — proving their keys are disjoint.
+    let dir = bpe_tokenizer(false);
+    let path = dir.path().join("tokenizer.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let norm_id = doc["model"]["vocab"].as_object().unwrap().len() + ADDED.len();
+    doc["added_tokens"].as_array_mut().unwrap().push(serde_json::json!({
+        "id": norm_id, "content": "<|norm_marker|>", "single_word": false,
+        "lstrip": false, "rstrip": false, "normalized": true, "special": false
+    }));
+    std::fs::write(&path, doc.to_string()).unwrap();
+
+    // 1. Literal cached first, then normal lookup on identical text containing `<|norm_marker|>`.
+    let tok_lit_first = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let norm_text = format!("{}<|norm_marker|>{}", mixed_text(61, pieces::LONG_TEXT / 2 + 1024, usize::MAX),
+        mixed_text(62, pieces::LONG_TEXT / 2 + 1024, usize::MAX));
+    assert!(norm_text.len() >= pieces::LONG_TEXT);
+    let norm_id = norm_id as u32;
+
+    let lit_ids = tok_lit_first.encode_prompt(&norm_text, &[0..norm_text.len()]).unwrap();
+    assert!(!lit_ids.contains(&norm_id), "literal encode must not emit normalized added token");
+    assert_eq!(tok_lit_first.kept.count_kind(pieces::PieceKind::Literal), 1);
+    assert_eq!(tok_lit_first.kept.count_kind(pieces::PieceKind::Normal), 0);
+
+    let normal_ids = tok_lit_first.encode_ids(&norm_text).unwrap();
+    assert!(normal_ids.contains(&norm_id), "normal encode must not be poisoned by literal cache");
+    assert_ne!(normal_ids, lit_ids);
+    assert_eq!(tok_lit_first.kept.count_kind(pieces::PieceKind::Literal), 1);
+    assert_eq!(tok_lit_first.kept.count_kind(pieces::PieceKind::Normal), 1);
+    // Repeat both: each hits its own distinct entry cleanly.
+    assert_eq!(tok_lit_first.encode_prompt(&norm_text, &[0..norm_text.len()]).unwrap(), lit_ids);
+    assert_eq!(tok_lit_first.encode_ids(&norm_text).unwrap(), normal_ids);
+
+    // 2. Normal cached first, then literal lookup on the exact same text.
+    let tok_norm_first = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    assert_eq!(tok_norm_first.encode_ids(&norm_text).unwrap(), normal_ids);
+    assert_eq!(tok_norm_first.kept.count_kind(pieces::PieceKind::Normal), 1);
+    assert_eq!(tok_norm_first.kept.count_kind(pieces::PieceKind::Literal), 0);
+    assert_eq!(tok_norm_first.encode_prompt(&norm_text, &[0..norm_text.len()]).unwrap(), lit_ids);
+    assert_eq!(tok_norm_first.kept.count_kind(pieces::PieceKind::Normal), 1);
+    assert_eq!(tok_norm_first.kept.count_kind(pieces::PieceKind::Literal), 1);
+
+    // 3. Non-normalized control spellings (`<|user|>`, `<think>`) in identical long text.
+    let ctrl_text = format!("{}<|user|><think>{}", mixed_text(63, pieces::LONG_TEXT / 2 + 1024, usize::MAX),
+        mixed_text(64, pieces::LONG_TEXT / 2 + 1024, usize::MAX));
+    let user_id = tok_lit_first.added_token_ids(&["<|user|>"])[0];
+    let think_id = tok_lit_first.added_token_ids(&["<think>"])[0];
+    let ctrl_lit = tok_lit_first.encode_prompt(&ctrl_text, &[0..ctrl_text.len()]).unwrap();
+    assert!(!ctrl_lit.contains(&user_id) && !ctrl_lit.contains(&think_id));
+    let ctrl_norm = tok_lit_first.encode_ids(&ctrl_text).unwrap();
+    assert!(ctrl_norm.contains(&user_id) && ctrl_norm.contains(&think_id));
+    assert_eq!(tok_lit_first.encode_prompt(&ctrl_text, &[0..ctrl_text.len()]).unwrap(), ctrl_lit);
+    assert_eq!(tok_lit_first.encode_ids(&ctrl_text).unwrap(), ctrl_norm);
 }
 
 #[test]

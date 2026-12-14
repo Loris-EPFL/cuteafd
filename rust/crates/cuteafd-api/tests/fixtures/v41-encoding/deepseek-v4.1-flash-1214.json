@@ -4722,6 +4722,291 @@
     128804,
     128821
    ]
+  },
+  {
+   "id": "response_format_json_object",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Return JSON for <think>"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r1 <｜point｜>0<｜/point｜>",
+      "content": "{\"ok\": true}"
+     },
+     {
+      "role": "user",
+      "content": "Return JSON for q2"
+     }
+    ],
+    "thinking": {
+     "type": "enabled"
+    },
+    "reasoning_effort": 50,
+    "response_format": {
+     "type": "json_object"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{\"type\": \"json_object\"}<｜User｜>Return JSON for <think><｜Assistant｜></think>{\"ok\": true}<｜end▁of▁sentence｜><｜User｜>Return JSON for q2<｜Assistant｜><think>",
+   "literal_spans": [
+    [
+     43,
+     239
+    ],
+    [
+     251,
+     274
+    ],
+    [
+     299,
+     311
+    ],
+    [
+     350,
+     368
+    ]
+   ],
+   "token_ids": [
+    0,
+    128799,
+    77666,
+    288,
+    9504,
+    482,
+    28,
+    223,
+    1328,
+    343,
+    16801,
+    223,
+    19,
+    15,
+    1457,
+    14,
+    270,
+    4077,
+    270,
+    1990,
+    14,
+    270,
+    850,
+    15146,
+    270,
+    22805,
+    86262,
+    372,
+    17038,
+    29478,
+    979,
+    3476,
+    74366,
+    29851,
+    42917,
+    304,
+    270,
+    2502,
+    37913,
+    304,
+    20430,
+    1137,
+    24313,
+    4611,
+    3362,
+    582,
+    14479,
+    55774,
+    62773,
+    128803,
+    25529,
+    26639,
+    362,
+    818,
+    37947,
+    32,
+    128804,
+    128822,
+    24313,
+    633,
+    3362,
+    3292,
+    95,
+    1,
+    128803,
+    25529,
+    26639,
+    362,
+    5618,
+    20,
+    128804,
+    128821
+   ]
+  },
+  {
+   "id": "double_encoded_tool_arguments",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "find"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "lookup",
+         "arguments": "\"{\\\"query\\\": \\\"<｜ref｜>target<｜/ref｜> <think>\\\", \\\"limit\\\": 3}\""
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "done"
+     }
+    ],
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜User｜>find<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"query\" string=\"true\"><｜ref｜>target<｜/ref｜> <think></｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>done</tool_result><｜Assistant｜></think>",
+   "literal_spans": [
+    [
+     41,
+     45
+    ],
+    [
+     70,
+     73
+    ],
+    [
+     83,
+     92
+    ],
+    [
+     102,
+     126
+    ],
+    [
+     136,
+     174
+    ],
+    [
+     185,
+     191
+    ],
+    [
+     203,
+     213
+    ],
+    [
+     223,
+     236
+    ],
+    [
+     246,
+     288
+    ],
+    [
+     298,
+     312
+    ],
+    [
+     322,
+     333
+    ],
+    [
+     343,
+     350
+    ],
+    [
+     389,
+     420
+    ]
+   ],
+   "token_ids": [
+    0,
+    128803,
+    17782,
+    128804,
+    128822,
+    271,
+    30,
+    128825,
+    10699,
+    1018,
+    30,
+    128825,
+    34756,
+    2329,
+    1281,
+    12533,
+    1425,
+    3816,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    12066,
+    4,
+    3418,
+    1281,
+    11476,
+    3320,
+    129278,
+    28292,
+    129277,
+    818,
+    37947,
+    7339,
+    128825,
+    10767,
+    1018,
+    30,
+    128825,
+    10767,
+    2329,
+    1281,
+    39673,
+    4,
+    3418,
+    1281,
+    19836,
+    3320,
+    21,
+    1718,
+    128825,
+    10767,
+    1018,
+    1718,
+    128825,
+    34756,
+    1018,
+    1718,
+    128825,
+    10699,
+    32,
+    1,
+    128803,
+    30,
+    72461,
+    46148,
+    32,
+    44629,
+    1718,
+    72461,
+    46148,
+    32,
+    128804,
+    128822
+   ]
   }
  ]
 }

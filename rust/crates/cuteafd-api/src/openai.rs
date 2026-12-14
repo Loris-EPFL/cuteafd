@@ -1055,6 +1055,9 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // thinking/effort settings retain the official conversion precedence.
     let mut converted = parsed.convert(ConversionOptions::default().with_default_thinking_mode(true))
         .map_err(Rejection::bad)?;
+    if let Some(marker) = v41_image_escape.as_deref() {
+        deepseek::v41_turns::unescape_recipe_image_token_tools(&mut converted.conversation.tools, marker);
+    }
     selection.apply(&mut converted.conversation.tools).map_err(Rejection::bad)?;
     if let Some((_, _, thinking)) = &glm_request {
         converted.conversation.thinking_mode = thinking.enabled;

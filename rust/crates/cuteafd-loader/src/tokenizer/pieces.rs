@@ -19,13 +19,72 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Texts shorter than this encode whole.
 pub(super) const LONG_TEXT: usize = 64 << 10;
 /// Pieces at least this long keep their ids.
-const KEPT_PIECE: usize = 4 << 10;
+pub(super) const KEPT_PIECE: usize = 4 << 10;
 /// Kept pieces' bytes (text and ids) before the least recently used goes.
 const KEPT_BYTES: usize = 256 << 20;
 
+/// Distinguishes pieces encoded with the tokenizer's added vocabulary from
+/// literal runs encoded with no added vocabulary so identical text containing
+/// added-token spellings can never collide in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PieceKind {
+    Normal,
+    Literal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    kind: PieceKind,
+    hash: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PieceCache {
+    kept: Mutex<Kept>,
+}
+
+impl PieceCache {
+    pub(super) fn encode_piece(
+        &self,
+        kind: PieceKind,
+        piece: &str,
+        whole: impl FnOnce(&str) -> Result<Vec<u32>>,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        if piece.len() < KEPT_PIECE {
+            if !piece.is_empty() {
+                ids.extend(whole(piece)?);
+            }
+            return Ok(());
+        }
+        let cache_key = CacheKey { kind, hash: key(piece) };
+        if let Some(kept) = self.kept().get(cache_key, piece) {
+            ids.extend_from_slice(&kept);
+            return Ok(());
+        }
+        let encoded: Arc<[u32]> = whole(piece)?.into();
+        ids.extend_from_slice(&encoded);
+        self.kept().insert(cache_key, piece, encoded);
+        Ok(())
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.kept().pieces.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn count_kind(&self, kind: PieceKind) -> usize {
+        self.kept().pieces.keys().filter(|k| k.kind == kind).count()
+    }
+}
+
 pub(super) struct Pieces {
     added: DoubleArrayAhoCorasick<u32>,
-    kept: Mutex<Kept>,
 }
 
 impl Pieces {
@@ -43,47 +102,25 @@ impl Pieces {
             .map(|(id, token)| (token.content, id)).collect();
         let added = DoubleArrayAhoCorasickBuilder::new().match_kind(MatchKind::LeftmostLongest)
             .build_with_values(patterns).ok()?;
-        Some(Self { added, kept: Mutex::new(Kept::default()) })
+        Some(Self { added })
     }
 
     /// `text`'s ids: each added token's id, and each piece's ids, kept or from `whole`.
-    pub(super) fn encode(&self, text: &str, whole: impl Fn(&str) -> Result<Vec<u32>>) -> Result<Vec<u32>> {
+    pub(super) fn encode(
+        &self,
+        cache: &PieceCache,
+        text: &str,
+        whole: impl Fn(&str) -> Result<Vec<u32>>,
+    ) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
         let mut start = 0;
         for found in self.added.leftmost_find_iter(text) {
-            self.piece(&text[start..found.start()], &whole, &mut ids)?;
+            cache.encode_piece(PieceKind::Normal, &text[start..found.start()], &whole, &mut ids)?;
             ids.push(found.value());
             start = found.end();
         }
-        self.piece(&text[start..], &whole, &mut ids)?;
+        cache.encode_piece(PieceKind::Normal, &text[start..], &whole, &mut ids)?;
         Ok(ids)
-    }
-
-    fn piece(&self, piece: &str, whole: &impl Fn(&str) -> Result<Vec<u32>>, ids: &mut Vec<u32>) -> Result<()> {
-        if piece.len() < KEPT_PIECE {
-            if !piece.is_empty() {
-                ids.extend(whole(piece)?);
-            }
-            return Ok(());
-        }
-        let key = key(piece);
-        if let Some(kept) = self.kept().get(key, piece) {
-            ids.extend_from_slice(&kept);
-            return Ok(());
-        }
-        let encoded: Arc<[u32]> = whole(piece)?.into();
-        ids.extend_from_slice(&encoded);
-        self.kept().insert(key, piece, encoded);
-        Ok(())
-    }
-
-    fn kept(&self) -> MutexGuard<'_, Kept> {
-        self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[cfg(test)]
-    pub(super) fn kept_pieces(&self) -> usize {
-        self.kept().pieces.len()
     }
 }
 
@@ -97,14 +134,14 @@ fn key(piece: &str) -> u64 {
 /// uses in order for least-recently-used eviction.
 #[derive(Default)]
 struct Kept {
-    pieces: HashMap<u64, (Box<str>, Arc<[u32]>, u64)>,
-    uses: BTreeMap<u64, u64>,
+    pieces: HashMap<CacheKey, (Box<str>, Arc<[u32]>, u64)>,
+    uses: BTreeMap<u64, CacheKey>,
     bytes: usize,
     clock: u64,
 }
 
 impl Kept {
-    fn get(&mut self, key: u64, piece: &str) -> Option<Arc<[u32]>> {
+    fn get(&mut self, key: CacheKey, piece: &str) -> Option<Arc<[u32]>> {
         let (text, ids, used) = self.pieces.get_mut(&key)?;
         if **text != *piece {
             return None;
@@ -116,7 +153,7 @@ impl Kept {
         Some(Arc::clone(ids))
     }
 
-    fn insert(&mut self, key: u64, piece: &str, ids: Arc<[u32]>) {
+    fn insert(&mut self, key: CacheKey, piece: &str, ids: Arc<[u32]>) {
         let size = size(piece, &ids);
         if size > KEPT_BYTES {
             return;
@@ -133,7 +170,7 @@ impl Kept {
         }
     }
 
-    fn remove(&mut self, key: u64) {
+    fn remove(&mut self, key: CacheKey) {
         if let Some((text, ids, used)) = self.pieces.remove(&key) {
             self.uses.remove(&used);
             self.bytes -= size(&text, &ids);

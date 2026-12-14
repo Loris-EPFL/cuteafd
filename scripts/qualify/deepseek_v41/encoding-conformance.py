@@ -182,6 +182,30 @@ def isolation_cases() -> list[dict]:
                  {"role": "assistant", "reasoning_content": "r1", "content": "a1 <｜polygon｜>1<｜/polygon｜>"},
                  {"role": "system", "content": "Mid </think> <｜Assistant｜> <｜box｜>9<｜/box｜>"},
              ]),
+        # response_format (json_object) without a leading system message:
+        # inserts an empty leading system block, keeps completed-turn drop,
+        # and isolates literal control spellings in user/assistant text.
+        dict(id="response_format_json_object", thinking=True, effort=50,
+             response_format={"type": "json_object"},
+             messages=[
+                 {"role": "user", "content": "Return JSON for <think>"},
+                 {"role": "assistant", "reasoning_content": "r1 <｜point｜>0<｜/point｜>",
+                  "content": '{"ok": true}'},
+                 {"role": "user", "content": "Return JSON for q2"},
+             ]),
+        # Double-encoded JSON tool arguments decode twice like encoding.py while
+        # preserving grounding tokens and isolating control spellings.
+        dict(id="double_encoded_tool_arguments", thinking=False,
+             messages=[
+                 {"role": "user", "content": "find"},
+                 {"role": "assistant", "content": "",
+                  "tool_calls": [call("call_1", "lookup",
+                                      json.dumps(json.dumps({
+                                          "query": "<｜ref｜>target<｜/ref｜> <think>",
+                                          "limit": 3,
+                                      }, ensure_ascii=False), ensure_ascii=False))]},
+                 {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+             ]),
     ]
 
 
@@ -260,12 +284,16 @@ def main() -> None:
     out = []
     for case in cases_in:
         messages = copy.deepcopy(case["messages"])
-        if case.get("tools"):
-            # encoding.py renders tools on a leading system message; an API
-            # request's tools render there too (an empty one when absent).
+        if case.get("tools") or case.get("response_format"):
+            # encoding.py renders tools and response_format on a leading system
+            # message; an API request's tools/response_format render there too
+            # (an empty one when absent).
             if messages[0]["role"] != "system":
                 messages.insert(0, {"role": "system", "content": ""})
-            messages[0] = {**messages[0], "tools": case["tools"]}
+            if case.get("tools"):
+                messages[0] = {**messages[0], "tools": case["tools"]}
+            if case.get("response_format"):
+                messages[0] = {**messages[0], "response_format": case["response_format"]}
         prompt = enc.encode_messages(messages, thinking_mode="thinking" if case["thinking"] else "chat",
                                      reasoning_effort=case.get("effort") if case["thinking"] else None)
         request = {"messages": case["messages"], "thinking": {"type": "enabled" if case["thinking"] else "disabled"}}
@@ -273,6 +301,8 @@ def main() -> None:
             request["reasoning_effort"] = case["effort"]
         if case.get("tools"):
             request["tools"] = case["tools"]
+        if case.get("response_format"):
+            request["response_format"] = case["response_format"]
         entry: dict = {"id": case["id"], "request": request, "prompt": str(prompt)}
         if has_isolation:
             token_ids = enc.tokenize_prompt(prompt, tokenizer)
