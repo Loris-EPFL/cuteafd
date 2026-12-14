@@ -83,8 +83,13 @@ cold 8,192-token prompt in the release smoke): `PREFILL_BATCH_TOKENS` 768 / 1536
 C4 / C8 decode unchanged within noise (120-125 / 122-128 / 151-161). The cost is
 KV pool: the planner admits 10.56M / 9.83M / 7.94M / 6.49M / 4.50M tokens at
 768 / 1024 / 1536 / 2048 / 2752 rows. At the pinned `POOL_TOKENS=8519680` (eight
-full 1M windows) the largest chunk that starts is 1024 (4,948 tok/s, +15%; 1280
-and 1536 are refused by 0.5-0.6 GB); pick 2752 only if four 1M windows are enough.
+full 1M windows) the largest chunk that starts under `GPU_MEMORY_CAP=30GiB` is 1024
+(4,948 tok/s, +15%); 1280 starts at 31GiB (5,004) and 1536 starts at 31.25GiB
+(5,373 tok/s, +25%; needs the desktop session off the card, about 0.4 GiB). At 128K
+/ 512K cold the 1536 chunk takes 32.2 s / 159 s against 39.8 s / 166 s at 1024:
+its gain shrinks with context because the per-chunk wall time grows on the
+coordinator while the Spark per-chunk busy time stays flat. Pick 2752 only if four
+1M windows are enough.
 The quick generated-row fidelity differed by chunk size only in the third digit
 (1024: KL 0.0372, top-1 0.9563; 768: KL 0.0349, top-1 0.9575).
 
