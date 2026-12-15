@@ -233,6 +233,18 @@ def compose(a):
     quant = json.loads(quant_json)
     if quant.get("quant_method") != "exl3":
         raise SystemExit("Mia quantization_config.json is not exl3")
+    # The loader checks the per-module map against the snapshot's headers. A full-model publication also
+    # maps attention, shared experts, indexers, head and MTP modules; the hybrid only carries the routed
+    # backbone experts, so the map keeps exactly those.
+    storage = quant.get("tensor_storage")
+    if storage is not None:
+        keep = re.compile(r"^layers\.(\d+)\.ffn\.experts\.\d+\.w[123]$")
+        pruned = {k: v for k, v in storage.items() if (m := keep.match(k)) and int(m.group(1)) < layers}
+        if len(pruned) != len(storage):
+            if len(pruned) != 3 * experts * layers:
+                raise SystemExit(f"module map keeps {len(pruned)} routed experts, expected {3 * experts * layers}")
+            quant["tensor_storage"] = pruned
+            quant_json = json.dumps(quant, separators=(",", ":")).encode()
     cfg["quantization_config"] = {k: v for k, v in quant.items() if k != "tensor_storage"}
     cfg_bytes = json.dumps(cfg, indent=2, sort_keys=True).encode()
     index_bytes = json.dumps({"metadata": {"format": "cuteafd-v41-exl3-hybrid"}, "weight_map": dict(sorted(weight_map.items()))},
