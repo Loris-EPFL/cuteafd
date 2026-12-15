@@ -1566,6 +1566,23 @@ experts, greedy text can differ from the unmodified build on multi-request steps
 fidelity panel, and read the union (`expert_usage`, the Spark's per-unit
 `distinct` experts) and per-wave `exchange.wave_ns_total` between arms.
 
+`CUTEAFD_DIAG_V41_EXPERT_TOPP=p[,raw]` (default unset = off, V4.1 A/B only) turns on
+row-local routed-expert top-p pruning, the counterpart of TensorFold's
+`EXPERT_TOPP=0.85`: a **lossy, opt-in** lever that drops each decode and verify row's
+lightest routed experts, so a Spark reads fewer distinct experts per layer even for
+a single request (OEA above needs two). Like OEA it is a coordinator-only diagnostic,
+not a launch key; pass `0 < p < 1`. Each row keeps its heaviest routed experts (by
+routing weight, lower slot first on ties) until their weights reach `p` of the row's
+total, at least one, and masks the rest as routes with id `u32::MAX` and an exact zero
+weight, which the Spark route pack reads no weights for. The kept weights are
+rescaled to the row's original total unless the `raw` mode is given. The rule reads
+only the row's own six weights, so a verify row prunes exactly as the same row
+decoded alone and `spec == decode` still holds; prefill rows and local (5090) layers
+are never pruned. It runs after the router graph, the batch rule and the usage
+record, in place on the wave's route planes, outside any captured graph. Pruned
+experts change the model's output on every step, so qualify a value with the
+generated-row fidelity verdict before using it; the key is not an accepted default.
+
 ## Family support: option values
 
 Attention placement (`ATTENTION_PLACEMENT`; `auto` resolves through the

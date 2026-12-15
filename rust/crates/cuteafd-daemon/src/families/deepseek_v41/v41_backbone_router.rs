@@ -7,7 +7,7 @@ use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41BatchRoute, V41ExpertInputQuantizer, V41Router,
+    CuteafdDeviceBuffer, NativeLibrary, V41BatchRoute, V41ExpertInputQuantizer, V41ExpertTopp, V41Router,
 };
 use cuteafd_loader::OfficialV41Catalog;
 use std::marker::PhantomData;
@@ -80,6 +80,55 @@ impl BatchRoute {
             }
         }
     }
+}
+
+/// `CUTEAFD_DIAG_V41_EXPERT_TOPP=p[,raw]` turns on row-local routed-expert top-p
+/// pruning (Mia's `EXPERT_TOPP`) for decode and verify rows: lossy, off by
+/// default. Each row keeps its heaviest routed experts until their weights
+/// reach `p` (0 < p < 1) of the row's total and masks the rest (the Spark reads
+/// no weights for a masked route). The kept weights are rescaled to the row's
+/// original total unless `raw` is given. The rule reads only the row's own
+/// weights, so a verify row prunes exactly as it would decoded alone.
+pub(crate) const EXPERT_TOPP_ENV: &str = "CUTEAFD_DIAG_V41_EXPERT_TOPP";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ExpertTopp {
+    pub p: f32,
+    pub renorm: bool,
+}
+impl ExpertTopp {
+    /// `None` when the key is unset, empty, `off` or `0`; an invalid value is an
+    /// error (never a silent fallback).
+    pub(crate) fn parse(raw: &str) -> Result<Option<Self>> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "off" || raw == "0" {
+            return Ok(None);
+        }
+        let mut fields = raw.split(',');
+        let (Some(p), mode, None) = (fields.next(), fields.next(), fields.next()) else {
+            anyhow::bail!("{EXPERT_TOPP_ENV}={raw:?} must be p or p,raw (e.g. 0.85) or unset");
+        };
+        let p: f32 = p.trim().parse().with_context(|| format!("{EXPERT_TOPP_ENV}={raw:?}: p must be a number"))?;
+        ensure!(p > 0.0 && p < 1.0, "{EXPERT_TOPP_ENV}={raw:?} needs 0 < p < 1");
+        let renorm = match mode.map(str::trim) {
+            None => true,
+            Some("raw") => false,
+            Some(other) => anyhow::bail!("{EXPERT_TOPP_ENV}={raw:?}: unknown mode {other:?} (only raw)"),
+        };
+        Ok(Some(Self { p, renorm }))
+    }
+    fn from_env() -> Result<Option<Self>> {
+        match std::env::var(EXPERT_TOPP_ENV) {
+            Ok(raw) => Self::parse(&raw),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{EXPERT_TOPP_ENV} is not valid unicode"),
+        }
+    }
+}
+/// Whether a launch prunes: a decode/verify pass on a full-request router (a
+/// prefill row must keep complete distinct routes).
+fn expert_topp_required(phase: Option<cuteafd_ffi::expert_usage::UsagePhase>, full_request: bool) -> bool {
+    phase == Some(cuteafd_ffi::expert_usage::UsagePhase::Decode) && full_request
 }
 
 /// Whether a launch re-routes, as a pure function of the armed rule, the pass
@@ -266,6 +315,15 @@ impl<'a> BackboneRouterWeights<'a> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.buffers[0].buffer.device_id == self.library.cuda_get_device()?, "router storage device/library differs");
         let capacity = storage.unit;
+        let expert_topp = ExpertTopp::from_env()?;
+        let expert_topp_kernel = match expert_topp {
+            Some(rule) => {
+                tracing::info!(p = rule.p, renorm = rule.renorm,
+                    "V4.1 row-local expert top-p pruning armed (opt-in, lossy: decode and verify rows)");
+                Some(self.library.v41_expert_topp()?)
+            }
+            None => None,
+        };
         let batch_route = BatchRoute::from_env()?;
         let batch_route_kernel = match batch_route {
             Some(rule) => {
@@ -302,6 +360,8 @@ impl<'a> BackboneRouterWeights<'a> {
             full_request: true,
             batch_route,
             batch_route_kernel,
+            expert_topp,
+            expert_topp_kernel,
             wave_rows: None,
             ready: None,
             origin: None,
@@ -590,6 +650,9 @@ pub(crate) struct BackboneRouterWave<'w, 'a> {
     /// Armed batch-aware re-routing rule (`CUTEAFD_DIAG_V41_BATCH_ROUTE`), else off.
     batch_route: Option<BatchRoute>,
     batch_route_kernel: Option<V41BatchRoute<'a>>,
+    /// Armed row-local expert top-p rule (`CUTEAFD_DIAG_V41_EXPERT_TOPP`), else off.
+    expert_topp: Option<ExpertTopp>,
+    expert_topp_kernel: Option<V41ExpertTopp<'a>>,
     /// The current launch's rows (request count and phase kinds), set by the
     /// block path before `execute_ffn*`; never read when the rule is off.
     wave_rows: Option<WaveRows>,
@@ -712,7 +775,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
     /// the router; the rule needs the phase kinds and the request count for
     /// its `>= 2 requests` trigger. Unused (and free) when the rule is off.
     pub fn set_wave_rows(&mut self, rows: &[ExpertRow]) -> Result<()> {
-        self.wave_rows = if self.batch_route.is_some() {
+        self.wave_rows = if self.batch_route.is_some() || self.expert_topp.is_some() {
             Some(WaveRows::of(rows)?)
         } else {
             None
@@ -730,8 +793,9 @@ impl<'a> BackboneRouterWave<'_, 'a> {
     /// Require this launch's rows when the armed rule would apply to it: a
     /// missing hook would silently disable the lever, so it is an error.
     fn require_wave_rows(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
-        let Some(rule) = self.batch_route else { return Ok(()) };
-        if !batch_route_required(rule, phase, self.full_request, rows) {
+        let needed = self.batch_route.is_some_and(|rule| batch_route_required(rule, phase, self.full_request, rows))
+            || (self.expert_topp.is_some() && expert_topp_required(phase, self.full_request));
+        if !needed {
             return Ok(());
         }
         let wave = self.wave_rows.context(
@@ -770,6 +834,20 @@ impl<'a> BackboneRouterWave<'_, 'a> {
                 self.stream().raw,
             )
         }
+    }
+    /// Mask the pruned routes of this decode/verify wave on the router's
+    /// stream, after the batch rule and the usage record and before the route
+    /// planes are downloaded or staged to the Sparks.
+    unsafe fn apply_expert_topp(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
+        let Some(rule) = self.expert_topp else { return Ok(()) };
+        if !expert_topp_required(phase, self.full_request) {
+            return Ok(());
+        }
+        let kernel = self.expert_topp_kernel.as_ref().context("expert top-p kernel absent")?;
+        // SAFETY: the selection for these rows completed earlier on this
+        // stream; ids/routing are this wave's live outputs, and `require_wave_rows`
+        // proved the wave holds no prefill rows (masked routes are refused there).
+        unsafe { kernel.launch(self.b(3), self.b(4), rows as usize, rule.p, rule.renorm, self.stream().raw) }
     }
     unsafe fn record_routes(&self, rows: u32, phase: Option<cuteafd_ffi::expert_usage::UsagePhase>) -> Result<()> {
         let (Some(usage), Some(phase)) = (&self.expert_usage, phase) else { return Ok(()); };
@@ -845,6 +923,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         let launched = unsafe { self.enqueue(rows) }
             .and_then(|()| unsafe { self.apply_batch_route(rows, phase) })
             .and_then(|()| unsafe { self.record_routes(rows, phase) })
+            .and_then(|()| unsafe { self.apply_expert_topp(rows, phase) })
             .and_then(|()| unsafe { self.ring_download(rows) });
         launched.and(self.synchronize())?;
         self.ready = Some(rows);
@@ -926,6 +1005,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         launched
             .and_then(|()| unsafe { self.apply_batch_route(rows, phase) })
             .and_then(|()| unsafe { self.record_routes(rows, phase) })
+            .and_then(|()| unsafe { self.apply_expert_topp(rows, phase) })
             .and_then(|()| unsafe { self.ring_download(rows) })
             .and_then(|()| if device_read { unsafe { crate::shared::memory::chain::finish(self.stream().library, self.stream().raw) } }
                 else { self.synchronize() })
@@ -1083,7 +1163,8 @@ impl<'a> BackboneRouterWave<'_, 'a> {
             if crate::shared::decode_graph::census::dispatch(library, stream, c"layer_row", rows as usize,
                 graph, || self.enqueue(rows))? { self.graphs.record_launch(); }
             self.apply_batch_route(rows, Some(phase))?;
-            self.record_routes(rows, Some(phase))
+            self.record_routes(rows, Some(phase))?;
+            self.apply_expert_topp(rows, Some(phase))
         })();
         if let Err(error) = launched { self.synchronize()?; return Err(error); }
         unsafe { self.ring_download(rows)?; }
@@ -1806,6 +1887,23 @@ mod batch_route_tests {
         assert_eq!(WaveRows::of(&[row(7, decode), row(7, decode)]).unwrap().requests, 1);
         assert!(WaveRows::of(&[row(7, ExpertV2SourceKind::Prefill)]).is_err());
         assert!(WaveRows::of(&[]).is_err());
+    }
+
+    #[test]
+    fn expert_topp_parses_p_and_mode_and_rejects_the_rest() {
+        use super::{expert_topp_required, ExpertTopp};
+        assert_eq!(ExpertTopp::parse("").unwrap(), None);
+        assert_eq!(ExpertTopp::parse("off").unwrap(), None);
+        assert_eq!(ExpertTopp::parse("0.85").unwrap(), Some(ExpertTopp { p: 0.85, renorm: true }));
+        assert_eq!(ExpertTopp::parse(" 0.9 , raw ").unwrap(), Some(ExpertTopp { p: 0.9, renorm: false }));
+        for bad in ["1", "1.5", "-0.2", "x", "0.8,norm", "0.8,raw,1"] {
+            assert!(ExpertTopp::parse(bad).is_err(), "{bad}");
+        }
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        assert!(expert_topp_required(Some(UsagePhase::Decode), true));
+        assert!(!expert_topp_required(Some(UsagePhase::Decode), false));
+        assert!(!expert_topp_required(Some(UsagePhase::Prefill), true));
+        assert!(!expert_topp_required(None, true));
     }
 
     #[test]

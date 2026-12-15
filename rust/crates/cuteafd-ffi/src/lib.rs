@@ -28,6 +28,7 @@ pub use families::deepseek_v41::v41_attention_ops::V41AttentionOps;
 pub use families::deepseek_v41::v41_dspark_cache::{V41DsparkCache, V41KvWrite};
 pub use shared::v41_router::V41Router;
 pub use shared::v41_batch_route::V41BatchRoute;
+pub use shared::v41_expert_topp::V41ExpertTopp;
 pub use families::deepseek_v41::v41_hc::V41Hc;
 pub use families::deepseek_v41::v41_dspark::{V41DraftStep, V41DsparkConfidence, V41VocabularyProjection};
 pub use families::deepseek_v41::v41_fp8::{V41Fp8Info, V41Fp8Kernel, V41SharedSwiGlu};
