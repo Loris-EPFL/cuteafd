@@ -32,9 +32,26 @@ verification command. The schema is:
   "schema": 1,
   "repository": "https://github.com/tpurtell/sparkinfer-glmrt.git",
   "revision": "<lowercase 40-hex commit>",
-  "source_tree_sha256": "<lowercase 64-hex digest>"
+  "source_tree_sha256": "<lowercase 64-hex digest of the patched tree>",
+  "patches": [
+    {
+      "path": "patches/sparkinfer/<ordered-name>.patch",
+      "sha256": "<lowercase 64-hex digest>"
+    }
+  ]
 }
 ```
+
+`patches` is optional and names an ordered patch series under
+`third_party/patches/`; `source_tree_sha256` is the digest of the tree after
+those patches apply. `scripts/build/sparkinfer-patches.py apply --source
+third_party/sparkinfer --lock third_party/sparkinfer.lock.json` restores a
+fresh checkout or metadata-free staged tree to the locked patched content.
+After editing the submodule from its locked base revision, record the diff as
+the locked series with `python3 scripts/build/sparkinfer-patches.py regenerate
+--source third_party/sparkinfer --lock third_party/sparkinfer.lock.json
+--patch patches/sparkinfer/<name>.patch` (it writes the patch and updates the
+lock's `source_tree_sha256` and `patches` entry, then re-verifies).
 
 Generate the digest from a clean checkout; full verification also rejects a
 wrong Git origin, a different `HEAD`, and tracked or non-ignored untracked

@@ -1016,6 +1016,8 @@ def _generated_projection_tensors(
     *,
     bits: int,
 ) -> list[OutputTensor]:
+    if bits == 25:
+        raise ValueError("EXL3 K2.5 tier 25 requires the mul1 codebook")
     specs = [
         ("trellis", "I16", (input_size // 16, output_size // 16, 16 * bits)),
         ("suh", "F16", (input_size,)),
@@ -1179,7 +1181,9 @@ def strict_tp4_source_layout(plan: ArtifactPlan) -> dict[str, Any]:
     for tensor in plan.generated_tensors:
         if not tensor.name.endswith(".trellis"):
             continue
-        bits = tensor.shape[-1] // 16 if len(tensor.shape) == 3 else 0
+        if len(tensor.shape) != 3 or tensor.shape[-1] <= 0 or tensor.shape[-1] % 16:
+            raise ValueError("EXL3 trellis has an invalid integer tier")
+        bits = tensor.shape[-1] // 16
         if bits not in {2, 3}:
             raise ValueError("EXL3 trellis has an invalid integer tier")
         tier_counts[bits] = tier_counts.get(bits, 0) + 1

@@ -55,6 +55,19 @@ fn bits(key: &str, value: &Value, max: usize) -> Result<usize> {
         .with_context(|| format!("EXL3 {key} must be an integer in 1..{max}"))? as usize)
 }
 
+/// Expert widths additionally accept the K2.5 tier code 25, which requires
+/// the MUL1 codebook.
+fn expert_bits(key: &str, value: &Value, codebook: Option<&str>) -> Result<usize> {
+    let width = value.as_f64().filter(|v| v.fract() == 0.0
+            && ((1.0..=8.0).contains(v) || *v == crate::K25 as f64))
+        .with_context(|| format!("EXL3 {key} must be an integer in 1..8 or 25 for K2.5"))? as usize;
+    if width == crate::K25 {
+        ensure!(codebook == Some("mul1"),
+            "EXL3 {key}=25 (K2.5) requires codebook mul1");
+    }
+    Ok(width)
+}
+
 pub(crate) fn check_header_widths(
     quant: &Value, derived: &Exl3StorageMap, backbone_layers: usize,
 ) -> Result<()> {
@@ -98,12 +111,14 @@ fn check_header_widths_with_role(
     }
     // Routed experts: `expert_bits_by_layer` overrides `expert_bits` per target layer.
     if quant.get("expert_bits").is_some() || quant.get("expert_bits_by_layer").is_some() {
-        let base = quant.get("expert_bits").map(|v| bits("expert_bits", v, 8)).transpose()?;
+        let codebook = quant.get("codebook").and_then(Value::as_str);
+        let base = quant.get("expert_bits").map(|v| expert_bits("expert_bits", v, codebook)).transpose()?;
         let by_layer = match quant.get("expert_bits_by_layer") {
             None => BTreeMap::new(),
             Some(map) => map.as_object().context("EXL3 expert_bits_by_layer must be an object")?.iter()
                 .map(|(layer, v)| Ok((layer.parse::<usize>().with_context(||
-                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?, bits("expert_bits_by_layer", v, 8)?)))
+                    format!("EXL3 expert_bits_by_layer key {layer} is not a layer"))?,
+                    expert_bits("expert_bits_by_layer", v, codebook)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?,
         };
         for (name, module) in derived.iter().filter(|(name, _)| routed(name) && !mtp(name, backbone_layers)) {
@@ -250,8 +265,10 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    ensure!(manifest["bits"].as_f64().is_some_and(|v| v.fract() == 0.0 && (2.0..=5.0).contains(&v)),
-        "EXL3 base bits must be an integer in 2..5");
+    ensure!(manifest["bits"].as_f64().is_some_and(|v| v.fract() == 0.0
+            && ((2.0..=5.0).contains(&v)
+                || (v == crate::K25 as f64 && manifest["codebook"] == "mul1"))),
+        "EXL3 base bits must be an integer in 2..5 or 25 for K2.5");
     let object = manifest.as_object().context("EXL3 manifest must be an object")?;
     for key in object.keys() {
         ensure!(matches!(key.as_str(),
@@ -501,6 +518,52 @@ mod tests {
             storage.insert(stem.into(), module);
             check_header_widths(&publication().0, &storage, 2).unwrap();
         }
+    }
+
+    #[test]
+    fn expert_bits_accept_k25_only_with_the_mul1_codebook() {
+        let module = |bits| Exl3Module { codebook: Exl3Codebook::Mul1, bits,
+            input_features: 128, output_features: 128, tensors: BTreeMap::new() };
+        let storage: Exl3StorageMap = BTreeMap::from([
+            ("model.layers.18.mlp.experts.0.gate_proj".into(), module(25)),
+            ("model.layers.18.mlp.experts.0.up_proj".into(), module(25)),
+            ("model.layers.18.mlp.experts.0.down_proj".into(), module(25)),
+            ("model.layers.0.mlp.experts.0.gate_proj".into(), module(3)),
+        ]);
+        let quant = serde_json::json!({"quant_method": "exl3", "bits": 2.92,
+            "codebook": "mul1", "expert_bits": 3,
+            "expert_bits_by_layer": {"18": 25}});
+        check_routed_header_widths(&quant, &storage, 40).unwrap();
+        let mut base25 = quant.clone();
+        base25["expert_bits"] = serde_json::json!(25);
+        base25["expert_bits_by_layer"] = serde_json::json!({"0": 3});
+        check_routed_header_widths(&base25, &storage, 40).unwrap();
+        for bad in [
+            serde_json::json!({"quant_method": "exl3", "bits": 2.92,
+                "codebook": "mcg", "expert_bits": 3,
+                "expert_bits_by_layer": {"18": 25}}),
+            serde_json::json!({"quant_method": "exl3", "bits": 2.92,
+                "codebook": "mul1", "expert_bits_by_layer": {"18": 26}}),
+            serde_json::json!({"quant_method": "exl3", "bits": 2.92,
+                "codebook": "mul1", "expert_bits_by_layer": {"18": 2.5}}),
+        ] {
+            assert!(check_routed_header_widths(&bad, &storage, 40).is_err(), "accepted {bad}");
+        }
+        let mut wrong = storage.clone();
+        wrong.get_mut("model.layers.0.mlp.experts.0.gate_proj").unwrap().bits = 4;
+        let error = check_routed_header_widths(&quant, &wrong, 40).unwrap_err();
+        assert!(error.to_string().contains("K3") && error.to_string().contains("K4"), "{error}");
+        let (compact, mut manifest) = publication();
+        manifest["codebook"] = serde_json::json!("mul1");
+        let mut full_storage = self::storage();
+        for module in full_storage.values_mut() { module.codebook = Exl3Codebook::Mul1; }
+        let mut compact25 = compact.clone();
+        compact25["bits"] = serde_json::json!(25);
+        manifest["bits"] = serde_json::json!(25);
+        check_gptqmodel_manifest(&compact25, &manifest, &full_storage, 2).unwrap();
+        manifest["codebook"] = serde_json::json!("mcg");
+        for module in full_storage.values_mut() { module.codebook = Exl3Codebook::Mcg; }
+        assert!(check_gptqmodel_manifest(&compact25, &manifest, &full_storage, 2).is_err());
     }
 
     #[test]

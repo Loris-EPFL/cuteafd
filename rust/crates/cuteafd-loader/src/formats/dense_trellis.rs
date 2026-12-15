@@ -64,7 +64,7 @@ impl DenseTrellisCheckpoint<'_> {
             TrellisSide::Output => (rank * local_n / 16, 0),
             TrellisSide::Input => (0, rank * local_k / 16),
         };
-        let tile_bytes = 32 * self.bits;
+        let tile_bytes = super::exl3_tiers::tile_bytes(self.bits);
         let mut payload = Vec::with_capacity(bytes / ranks);
         let mut append = |ki: usize, ni: usize| {
             let at = ((k0 + ki) * (n / 16) + n0 + ni) * tile_bytes;
@@ -140,7 +140,7 @@ mod tests {
         let suh = (0..k as u16).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
         let svh = (0..n as u16).map(|v| v | 0x8000).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
         for bits in [4, 6, 8] {
-            let tile_bytes = 32 * bits;
+            let tile_bytes = super::super::exl3_tiers::tile_bytes(bits);
             let payload = (0..n * k * bits / 8).map(|i| (i ^ (i >> 8)) as u8).collect::<Vec<_>>();
             let source = DenseTrellisCheckpoint { shape: [n, k], bits, payload: &payload, suh: &suh, svh: &svh };
             for side in [TrellisSide::Output, TrellisSide::Input] {
@@ -233,6 +233,9 @@ mod tests {
         assert!(s.native_shard(TrellisSide::Output, 0, 1).is_err());
         s.shape = [128, 128];
         s.bits = 7;
+        assert!(s.native_shard(TrellisSide::Output, 0, 1).is_err());
+        // K2.5 is an expert tier only; the dense trellis ABI stays K4/K6/K8.
+        s.bits = 25;
         assert!(s.native_shard(TrellisSide::Output, 0, 1).is_err());
     }
 }

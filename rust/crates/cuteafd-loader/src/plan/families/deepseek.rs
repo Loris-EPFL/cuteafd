@@ -106,7 +106,13 @@ impl Family for DeepSeek {
                 strided_parts.entry(stem.into()).or_default().push((tensor.meta.name.clone(), tensor.meta.shape[0]));
             }
         }
-        Ok(Box::new(DeepSeekModel { strided_parts, id: self.id, spec, v4_config, config: checkpoint.config.clone() }))
+        // A K2.5/K3 checkpoint is one decoder family; its K3 layers must select
+        // the same [25, 3] package as the K2.5 layers.
+        let expert_k25 = checkpoint.tensors.iter().any(|tensor|
+            tensor.meta.name.ends_with(".trellis")
+                && tensor.meta.shape.last() == Some(&crate::tile_u16(crate::K25)));
+        Ok(Box::new(DeepSeekModel { strided_parts, id: self.id, spec, v4_config,
+            config: checkpoint.config.clone(), expert_k25 }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -375,6 +381,8 @@ struct DeepSeekModel {
     v4_config: Option<DeepseekV4Config>,
     config: Value,
     strided_parts: std::collections::BTreeMap<String, Vec<(String, usize)>>,
+    /// The checkpoint contains a K2.5 MUL1 routed trellis (40 uint16).
+    expert_k25: bool,
 }
 
 /// The routed projection shape `[N, K]` a stem names: w1/w3 (gate/up) are
@@ -412,8 +420,12 @@ impl DeepSeekModel {
             .ok_or_else(|| format!("not a routed projection (w1/w2/w3 or gate/up/down_proj)"))?;
         require(operand.logical == shape, || format!("{geometry} experts are {shape:?}, found {}", describe(operand)))?;
         let nvfp4 = self.id == "deepseek_v41" && operand.is_nvfp4();
-        require(operand.is_mxfp4(32) || matches!(operand.exl3_routed(), Some((2..=4, _))) || nvfp4, || {
-            format!("{geometry} experts run MXFP4 (E2M1 + UE8M0 per 32), EXL3 K2-K4{}; found {}",
+        require(operand.is_mxfp4(32)
+            || matches!(operand.exl3_routed(), Some((2..=4, _)))
+            || matches!(operand.exl3_routed(),
+                Some((crate::K25, crate::Exl3Codebook::Mul1)))
+            || nvfp4, || {
+            format!("{geometry} experts run MXFP4 (E2M1 + UE8M0 per 32), EXL3 K2-K4 or K2.5{}; found {}",
                 if self.id == "deepseek_v41" { " or ModelOpt NVFP4" } else { "" }, describe(operand))
         })
     }
@@ -506,6 +518,10 @@ impl FamilyModel for DeepSeekModel {
             // The decoder-tier package the runtime loads, not the checkpoint
             // tier: Pro K2/K3 serve the shipped k23 pair (v41_catalog
             // exl3_catalog_or_read(.., &[2, 3])), a uniform tier its adjacent pair.
+            Some((crate::K25, crate::Exl3Codebook::Mul1)) => "exl3-k2h3-mul1".into(),
+            Some((crate::K25, _)) => return None,
+            Some((2 | 3, codebook)) if self.expert_k25 && codebook == crate::Exl3Codebook::Mul1 =>
+                format!("exl3-k2h3{}", codebook.package_suffix()),
             Some((2 | 3, codebook)) => format!("exl3-k23{}", codebook.package_suffix()),
             Some((bits, codebook)) => format!("exl3-k{bits}{}{}", if bits == 6 { 5 } else { bits + 1 }, codebook.package_suffix()),
             None if operand.is_mxfp4(32) => "mxfp4".into(),
@@ -520,5 +536,72 @@ impl FamilyModel for DeepSeekModel {
             spark_worlds: crate::plan::experts::spark_worlds(&format!("{geometry}:{format}"), self.spec().moe.as_ref()?.intermediate),
             local: Ok(format!("{serve} native RTX whole-layer or TP2 expert package")),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v41_model() -> DeepSeekModel {
+        DeepSeekModel {
+            id: "deepseek_v41",
+            spec: ModelSpec {
+                family: "deepseek_v41",
+                architecture: "DeepseekV41ForCausalLM".into(),
+                hidden: 5120, vocab: 128,
+                layers: (0..40)
+                    .map(|layer| LayerSpec {
+                        attention: AttentionKind::CompressedMla {
+                            ratio: match layer { 0..=1 => 0, 2..=19 => 2, _ => 1 },
+                            indexer: false,
+                        },
+                        ffn: FfnKind::Moe,
+                        rope: None,
+                    })
+                    .collect(),
+                moe: Some(MoeSpec { experts: 384, top_k: 6, intermediate: 2304,
+                    shared_experts: 1, shared_intermediate: 0, scoring: "softmax".into(),
+                    routed_scaling: None, groups: None }),
+                speculator: None, tables: Vec::new(), vision: false, notes: Vec::new(),
+            },
+            v4_config: None,
+            config: serde_json::json!({}),
+            strided_parts: Default::default(),
+            expert_k25: false,
+        }
+    }
+
+    fn operand(bits: usize, mul1: bool) -> QuantOperand {
+        QuantOperand {
+            encoding: Encoding::Exl3 { bits },
+            container: "I16".into(),
+            logical: vec![2304, 5120],
+            stored: vec![320, 144, if bits == 25 { 40 } else { 16 * bits }],
+            scale: None, global_scale: None, input_scale: None,
+            companions: if mul1 { vec!["mul1".into()] } else { Vec::new() },
+            expert_scale: None,
+        }
+    }
+
+    #[test]
+    fn k25_routed_operand_needs_mul1_and_names_the_k2h3_package() {
+        let model = v41_model();
+        let stem = "layers.0.ffn.experts.0.w1";
+        assert!(model.routed(stem, &operand(25, true)).is_ok());
+        assert!(model.routed(stem, &operand(25, false)).is_err());
+        assert!(model.routed(stem, &operand(3, true)).is_ok());
+        assert_eq!(model.experts(&operand(25, true)).unwrap().package,
+            "v41:exl3-k2h3-mul1 (expertd-native)");
+        assert_eq!(model.experts(&operand(3, true)).unwrap().package,
+            "v41:exl3-k23-mul1 (expertd-native)");
+        assert!(model.experts(&operand(25, false)).is_none());
+        assert_eq!(operand(25, true).label(), "exl3-k2h");
+        let mut integrated = v41_model();
+        integrated.expert_k25 = true;
+        assert_eq!(integrated.experts(&operand(3, true)).unwrap().package,
+            "v41:exl3-k2h3-mul1 (expertd-native)");
+        assert_eq!(integrated.experts(&operand(25, true)).unwrap().package,
+            "v41:exl3-k2h3-mul1 (expertd-native)");
     }
 }

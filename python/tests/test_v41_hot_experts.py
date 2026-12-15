@@ -15,27 +15,32 @@ import v41_hot_experts as hot  # noqa: E402
 from compose_v41_exl3_hybrid import write_safetensors  # noqa: E402
 
 
-def entries(bits, marker=0x31):
+def trellis_words(bits):
+    return 40 if bits == 25 else 16 * bits
+
+
+def entries(bits, marker=0x31, codebook="mul1"):
     """One layer of four experts x three projections of test tensors."""
+    width = trellis_words(bits)
     out = []
     for expert in range(4):
         for stem in ("w1", "w3", "w2"):
             name = f"layers.L.ffn.experts.{expert}.{stem}"
-            out.append((name + ".trellis", "I16", [4, 4, 16 * bits], 4 * 4 * 16 * bits * 2,
+            out.append((name + ".trellis", "I16", [4, 4, width], 4 * 4 * width * 2,
                         ("trellis", expert, stem)))
             out.append((name + ".suh", "F16", [8], 16, ("suh", expert, stem)))
             out.append((name + ".svh", "F16", [8], 16, ("svh", expert, stem)))
-            out.append((name + ".mul1", "I32", [], 4, ("mul1", expert, stem, marker)))
+            out.append((name + "." + codebook, "I32", [], 4, ("mul1", expert, stem, marker)))
     return out
 
 
-def fixture(root: Path, bits=(3, 2), marker=0x31):
+def fixture(root: Path, bits=(3, 2), marker=0x31, codebook="mul1"):
     root.mkdir(parents=True, exist_ok=True)
     weight_map = {}
     for layer, layer_bits in enumerate(bits):
         name = f"s-{layer:05d}.safetensors"
         rows = []
-        for entry in entries(layer_bits, marker):
+        for entry in entries(layer_bits, marker, codebook):
             rows.append((entry[0].replace("layers.L", f"layers.{layer}"), entry[1], entry[2], entry[3], entry[4]))
         def fetch(token, nbytes):
             kind, expert, stem = token[0], token[1], token[2]
@@ -76,6 +81,29 @@ def test_k_selection_keeps_the_hottest_experts_per_layer(tmp_path, monkeypatch):
     assert pack["layers_selected"][0]["expert_spark_bytes"] == pack["layers_selected"][0]["expert_rtx_bytes"] // 2
     assert pack["layers_selected"][1]["expert_rtx_bytes"] == 3 * 4 * 4 * 32 * 2
     assert pack["totals"]["rtx_bytes"] == 4 * pack["layers_selected"][0]["expert_rtx_bytes"] // 2 + 2 * pack["layers_selected"][1]["expert_rtx_bytes"]
+
+
+def test_k25_tier_prices_40_uint16_tiles_and_declares_25_3_package(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src", bits=(25, 3))
+    counts = counts_file(tmp_path, [[9, 1, 0, 0], [9, 1, 0, 0]])
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--counts", counts, "--source", source, "--k", 1,
+        "--out", out, "--select-only")
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert pack["decoder_tiers"] == [25, 3]
+    first, second = pack["layers_selected"]
+    assert first["layer"] == 0 and first["bits"] == {"gate": 25, "up": 25, "down": 25}
+    assert first["expert_rtx_bytes"] == 3 * 4 * 4 * 40 * 2
+    assert second["layer"] == 1 and second["bits"] == {"gate": 3, "up": 3, "down": 3}
+    assert second["expert_rtx_bytes"] == 3 * 4 * 4 * 48 * 2
+
+
+def test_k25_trellis_without_mul1_marker_is_rejected(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src", bits=(25,), codebook="mcg")
+    counts = counts_file(tmp_path, [[1, 0, 0, 0]])
+    with pytest.raises(hot.SelectionError, match="requires a .mul1 marker"):
+        run(tmp_path, monkeypatch, "--counts", counts, "--source", source, "--k", 1,
+            "--layers", "1", "--experts", "4", "--out", tmp_path / "pack", "--select-only")
 
 
 def test_budget_greedy_prefers_the_cheaper_k2_layer(tmp_path, monkeypatch):

@@ -39,9 +39,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from compose_v41_exl3_hybrid import (  # noqa: E402  (sibling tool, byte-range readers)
     LocalReader, make_reader, read_header, read_many, tensors_of, write_safetensors,
 )  # read_many batches one ssh leg per shard
+from cuteafd_runtime.exl3_tiers import (  # noqa: E402
+    K25, tier_from_trellis_last_dim,
+)
 
 SCHEMA = "cuteafd.v41-hot-experts.v1"
 SUFFIXES = ("trellis", "suh", "svh", "mul1")
@@ -136,9 +140,24 @@ class ExpertSizes:
         for stem in ("w1", "w3", "w2"):
             _, meta = self._tensor(layer, expert, stem, "trellis")
             size = meta["data_offsets"][1] - meta["data_offsets"][0]
-            if len(meta["shape"]) != 3 or meta["shape"][2] % 16:
-                raise SelectionError(f"layers.{layer} expert {expert} {stem}: bad trellis shape {meta['shape']}")
-            bits[KINDS[stem]] = meta["shape"][2] // 16
+            shape = meta["shape"]
+            if len(shape) != 3 or not isinstance(shape[2], int) or shape[2] <= 0:
+                raise SelectionError(f"layers.{layer} expert {expert} {stem}: bad trellis shape {shape}")
+            last = shape[2]
+            mul1 = False
+            if last == 40:
+                try:
+                    self._tensor(layer, expert, stem, "mul1")
+                except SelectionError as error:
+                    raise SelectionError(
+                        f"layers.{layer} expert {expert} {stem}: K2.5 trellis (last dim 40) requires a .mul1 marker"
+                    ) from error
+                mul1 = True
+            try:
+                tier = tier_from_trellis_last_dim(last, mul1=mul1)
+            except ValueError as error:
+                raise SelectionError(f"layers.{layer} expert {expert} {stem}: {error}") from error
+            bits[KINDS[stem]] = tier
             total += size
         self.rtx[layer] = total
         # TP2 halves the intermediate axis; both halves keep the tier bits.
@@ -215,6 +234,19 @@ def select(counts, sizes, k=None, budget=None, rows=DEFAULT_ROUTE_ROWS):
                     "expected_spark_bytes_saved_per_wave": saved}
 
 
+def checkpoint_decoder_tiers(sizes):
+    """Checkpoint-wide package tiers: [25, 3] when routed K2.5 is present."""
+    observed = set()
+    for entry in sizes.bits:
+        if isinstance(entry, dict):
+            observed.update(entry.values())
+    if K25 in observed:
+        if not observed <= {K25, 3}:
+            raise SelectionError(f"unsupported mixed K2.5 EXL3 routed tiers {sorted(observed)}; expected K2.5 with K3")
+        return [K25, 3]
+    return [2, 3]
+
+
 def pack_document(counts, sizes, chosen, stats, model=None, revision=None, mode="k", k=None, budget=None):
     layers = []
     for layer, experts in enumerate(chosen):
@@ -227,7 +259,7 @@ def pack_document(counts, sizes, chosen, stats, model=None, revision=None, mode=
                        "file": f"hot-{layer:03d}.safetensors"})
     return {"schema": SCHEMA, "model": model, "revision": revision,
             "hidden": 5120, "intermediate": 2304, "experts": len(counts[0]),
-            "topk": 6, "layers": len(counts), "decoder_tiers": [2, 3],
+            "topk": 6, "layers": len(counts), "decoder_tiers": checkpoint_decoder_tiers(sizes),
             "selection": {"mode": mode, "k": k, "budget_bytes": budget, **stats},
             "totals": {"rtx_bytes": stats["resident_bytes"],
                        "estimated_spark_bytes_saved_per_wave": stats["expected_spark_bytes_saved_per_wave"]},

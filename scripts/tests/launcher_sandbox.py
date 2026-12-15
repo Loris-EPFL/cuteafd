@@ -302,12 +302,22 @@ def seed_exl3_index(hf, model, revision="fixture", codebook="mcg", stem="model.l
     root = Path(hf) / "hub" / ("models--" + model.replace("/", "--"))
     snapshot = root / "snapshots" / revision
     snapshot.mkdir(parents=True, exist_ok=True)
+    shard = "model-00001-of-00001.safetensors"
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({
         "weight_map": {
-            f"{stem}.trellis": "model-00001-of-00001.safetensors",
-            f"{stem}.{codebook}": "model-00001-of-00001.safetensors",
+            f"{stem}.trellis": shard,
+            f"{stem}.{codebook}": shard,
         }
     }))
+    # A minimal header lets WIP scope derivation inspect the routed trellis tier
+    # (default integer K3) without needing tensor payloads.
+    header = {
+        f"{stem}.trellis": {"dtype": "I16", "shape": [1, 1, 48], "data_offsets": [0, 96]},
+        f"{stem}.{codebook}": {"dtype": "I32", "shape": [], "data_offsets": [96, 100]},
+    }
+    raw = json.dumps(header, separators=(",", ":")).encode()
+    raw += b" " * (-len(raw) % 8)
+    (snapshot / shard).write_bytes(len(raw).to_bytes(8, "little") + raw)
     if not (root / "refs/main").is_file():
         (root / "refs").mkdir(parents=True, exist_ok=True)
         (root / "refs/main").write_text(revision)

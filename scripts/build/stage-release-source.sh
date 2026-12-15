@@ -20,3 +20,9 @@ rsync -a --delete --delete-excluded \
   --exclude dist/ --exclude rust/target/ \
   --exclude 'native/build*/' \
   "$source_dir/" "$staging_dir/"
+if [[ -f "$staging_dir/scripts/build/sparkinfer-patches.py" &&
+      -f "$staging_dir/third_party/sparkinfer.lock.json" ]]; then
+  python3 "$staging_dir/scripts/build/sparkinfer-patches.py" apply \
+    --source "$staging_dir/third_party/sparkinfer" \
+    --lock "$staging_dir/third_party/sparkinfer.lock.json"
+fi

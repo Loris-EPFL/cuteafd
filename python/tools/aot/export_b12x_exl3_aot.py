@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import sys as _sys
 from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
+_sys.path[:0] = [str(_Path(__file__).resolve().parents[2])] + [
+    str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
 
 import argparse
 from dataclasses import fields
@@ -19,10 +20,13 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
+from cuteafd_runtime.exl3_tiers import validate_tiers
 
 
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
+    validate_tiers(manifest['bits'], {2, 3, 4, 5, 6, 25},
+                   codebook=manifest.get('codebook', 'mcg'))
     if len(manifest['bits']) != 2:
         raise ValueError('EXL3 export requires two decoder tiers')
     if (manifest['blocks_per_sm'] not in (1, 2)
@@ -158,8 +162,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if row_addresses and (not warp_specialized or capacity != 8192
                           or output_dtype != 'bf16' or compact_weights or routing == 'direct'):
         raise ValueError('row addresses require noncompact warp-specialized packed capacity 8192 and BF16 output')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or any(b not in range(2, 7) for b in bits):
-        raise ValueError("export requires two distinct K2..K6 decoder tiers")
+    if (len(bits) != 2 or len(set(bits)) != len(bits)
+            or any(isinstance(b, bool) or b not in {2, 3, 4, 5, 6, 25} for b in bits)):
+        raise ValueError("export requires two distinct K2..K6 or K2.5 (25) decoder tiers")
+    validate_tiers(bits, {2, 3, 4, 5, 6, 25}, codebook=codebook)
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
     # geometry vocabulary: _projection_mixed_tile_config()/the compile path reject a
     # thread-count mismatch or a tile that does not fit the problem, so the pinned
@@ -274,6 +280,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
+    resolved_ws = bool(getattr(launch, "warp_specialized", warp_specialized))
     output.mkdir(parents=True, exist_ok=True)
     objects = []
     sum_compiled = launch.topk_sum.compiled
@@ -350,7 +357,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if block_m != 8:
         # Recorded only when it differs, so 8-row manifests stay byte-identical.
         manifest["route_block"] = block_m
-    if warp_specialized and not direct:
+    if resolved_ws and not direct:
         manifest["warp_specialized"] = True
         if wire_input:
             manifest["input_format"] = "e4m3_k32"
@@ -389,7 +396,8 @@ def main() -> None:
     parser.add_argument("--intermediate", type=int, required=True)
     parser.add_argument("--experts", type=int, default=384)
     parser.add_argument("--capacity", type=int, default=16)
-    parser.add_argument("--bits", type=int, nargs="+", default=[3, 4])
+    parser.add_argument("--bits", type=int, nargs="+", default=[3, 4],
+                        help="Two distinct decoder tiers: integer K2..K6 or 25 for K2.5 (MUL1 only)")
     parser.add_argument("--routing", choices=("auto", "direct", "packed"), default="auto")
     parser.add_argument("--topk", type=int, choices=range(1, 17), metavar="1..16", default=6)
     parser.add_argument("--swiglu-limit", default="10",

@@ -83,12 +83,12 @@ fn tensor_gather(p: &V41Exl3Projection, suffix: &str,
     let ranges = map.column_ranges(expert)?;
     let (rows, source_row_bytes, columns) = match suffix {
         "trellis" if !down => {
-            let tile_bytes = 32 * p.bits;
+            let tile_bytes = crate::tile_bytes(p.bits);
             (p.input_features / 16, p.output_features / 16 * tile_bytes,
                 ranges.into_iter().map(|r| r.start / 16 * tile_bytes..r.end / 16 * tile_bytes).collect())
         }
         "trellis" => {
-            let row_bytes = p.output_features / 16 * 32 * p.bits;
+            let row_bytes = p.output_features / 16 * crate::tile_bytes(p.bits);
             (1, p.trellis_bytes(), ranges.into_iter()
                 .map(|r| r.start / 16 * row_bytes..r.end / 16 * row_bytes).collect())
         }
@@ -159,7 +159,7 @@ fn tensor_slice(
     };
     Ok(match suffix {
         "trellis" if !down => {
-            let tile_bytes = 16 * p.bits * 2;
+            let tile_bytes = crate::tile_bytes(p.bits);
             V41Exl3TensorSlice {
                 rows: p.input_features / 16,
                 source_row_bytes: p.output_features / 16 * tile_bytes,
@@ -168,7 +168,7 @@ fn tensor_slice(
             }
         }
         "trellis" => {
-            let row_bytes = p.output_features / 16 * 16 * p.bits * 2;
+            let row_bytes = p.output_features / 16 * crate::tile_bytes(p.bits);
             contiguous(
                 p.trellis_bytes(),
                 range.start / 16 * row_bytes,
@@ -382,13 +382,16 @@ mod tests {
             for world in [2, 3, 4, 6] {
                 for layer in [0, 3, 77] {
                     for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
-                        for bits in 2..=6 {
+                        for bits in [2, 3, 4, 5, 6, 25] {
                             let down = kind == V41Exl3ProjectionKind::Down;
+                            let codebook = if bits == 25 {
+                                crate::formats::exl3_storage::Exl3Codebook::Mul1
+                            } else { crate::formats::exl3_storage::Exl3Codebook::Mcg };
                             let projection = V41Exl3Projection { name: "test".into(), kind,
-                                codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg, bits,
+                                codebook, bits,
                                 input_features: if down { intermediate } else { 128 },
                                 output_features: if down { 128 } else { intermediate } };
-                            for suffix in ["trellis", "suh", "svh", "mcg"] {
+                            for suffix in ["trellis", "suh", "svh", codebook.marker()] {
                                 let full = tensor_slice(&projection, suffix, 1, 0)?;
                                 let source: Vec<_> = (0..full.bytes()).map(|i| ((i * 17 + i / 251) % 253) as u8).collect();
                                 file.write_all_at(&source, offset)?;
@@ -487,12 +490,15 @@ mod tests {
     #[test]
     fn shared_tp2_union_covers_each_projection_once() -> Result<()> {
         for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
-            for bits in 2..=6 {
+            for bits in [2, 3, 4, 5, 6, 25] {
                 let (input, output) = if kind == V41Exl3ProjectionKind::Down { (2304, 128) } else { (128, 2304) };
+                let codebook = if bits == 25 {
+                    crate::formats::exl3_storage::Exl3Codebook::Mul1
+                } else { crate::formats::exl3_storage::Exl3Codebook::Mcg };
                 let projection = V41Exl3Projection { name: "test".into(), kind,
-                    codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg, bits,
+                    codebook, bits,
                     input_features: input, output_features: output };
-                for suffix in ["trellis", "suh", "svh", "mcg"] {
+                for suffix in ["trellis", "suh", "svh", codebook.marker()] {
                     let full = tensor_slice(&projection, suffix, 1, 0)?;
                     let pair = [tensor_slice(&projection, suffix, 2, 0)?, tensor_slice(&projection, suffix, 2, 1)?];
                     V41Exl3TensorSlice::validate_pair(pair, full.bytes())?;
@@ -531,6 +537,45 @@ mod tests {
     }
 
     #[test]
+    fn k25_tiles_are_eighty_bytes_with_twenty_u32_words_and_round_trip() -> Result<()> {
+        use crate::formats::exl3_storage::Exl3Codebook;
+        use crate::formats::exl3_tiers::{k2, tile_bytes, tile_u16, K25};
+        let p = V41Exl3Projection { name: "e.w1".into(), kind: V41Exl3ProjectionKind::Gate,
+            codebook: Exl3Codebook::Mul1, bits: K25, input_features: 128, output_features: 256 };
+        assert_eq!(p.trellis_shape(), [8, 16, 40]);
+        assert_eq!(tile_u16(K25), 40);
+        assert_eq!(k2(K25), 5);
+        assert_eq!(tile_bytes(K25), 80);
+        assert_eq!(tile_u16(K25) / 2, 20, "20 uint32 words per tile");
+        assert_eq!(p.trellis_bytes(), 8 * 16 * 80);
+        assert_eq!(tensor_slice(&p, "trellis", 1, 0)?.bytes(), p.trellis_bytes());
+        assert_eq!(tensor_slice(&p, "trellis", 2, 0)?.selected_row_bytes, 8 * 80);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("expert.trellis");
+        let file = File::options().create_new(true).read(true).write(true).open(&path)?;
+        let source: Vec<u8> = (0..p.trellis_bytes()).map(|i| ((i * 29 + i / 17) % 251) as u8).collect();
+        let offset = 4096u64;
+        file.write_all_at(&source, offset)?;
+        for world in [1, 2] {
+            let mut rebuilt = vec![0u8; source.len()];
+            for rank in 0..world {
+                let slice = tensor_slice(&p, "trellis", world, rank)?;
+                let mut dst = vec![0u8; slice.bytes()];
+                read_slice(&file, offset, slice, &mut dst, &mut vec![0; slice.scratch_bytes()])?;
+                for row in 0..slice.rows {
+                    let start = row * slice.source_row_bytes + slice.column_start_bytes;
+                    assert_eq!(&dst[row * slice.selected_row_bytes..(row + 1) * slice.selected_row_bytes],
+                        &source[start..start + slice.selected_row_bytes]);
+                    rebuilt[start..start + slice.selected_row_bytes]
+                        .copy_from_slice(&dst[row * slice.selected_row_bytes..(row + 1) * slice.selected_row_bytes]);
+                }
+            }
+            assert_eq!(rebuilt, source);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn packed_tp_slices_reconstruct_full_tensors_past_two_gib() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("packed");
@@ -551,16 +596,19 @@ mod tests {
             } else {
                 (128, 2304)
             };
-            for bits in 2..=6 {
+            for bits in [2, 3, 4, 5, 6, 25] {
+                let codebook = if bits == 25 {
+                    crate::formats::exl3_storage::Exl3Codebook::Mul1
+                } else { crate::formats::exl3_storage::Exl3Codebook::Mcg };
                 let p = V41Exl3Projection {
                     name: "test".into(),
                     kind,
-                    codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg,
+                    codebook,
                     bits,
                     input_features: input,
                     output_features: output,
                 };
-                for suffix in ["trellis", "suh", "svh", "mcg"] {
+                for suffix in ["trellis", "suh", "svh", codebook.marker()] {
                     let full = tensor_slice(&p, suffix, 1, 0).unwrap();
                     let payload: Vec<_> = (0..full.bytes())
                         .map(|i| ((i * 17 + i / 251) % 253) as u8)

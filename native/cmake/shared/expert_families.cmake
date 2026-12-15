@@ -9,7 +9,8 @@
 # (half-width experts) into the SM120 one; entries for the other architecture are
 # skipped so one list serves both builds.
 #
-# FAMILY:exl3-kTIERS entries (for example `dsv4p:exl3-k23`, `glm:exl3-k45`) are EXL3 packages,
+# FAMILY:exl3-kTIERS entries (for example `dsv4p:exl3-k23`, `glm:exl3-k45`,
+# `v41:exl3-k2h3-mul1`) are EXL3 packages,
 # built by cmake/shared/exl3.cmake; FAMILY:fp8 entries (`mimo:fp8`, `glm:fp8`) are
 # exact FP8 packages and FAMILY:nvfp4 entries (`glmf:nvfp4`) ModelOpt NVFP4 ones,
 # both built by cmake/shared/fp8_moe.cmake; this file builds only the native families.

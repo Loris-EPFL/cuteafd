@@ -3,21 +3,51 @@
 
 Tile-domain only: unpack the 256 ring windows, decode them with the mul1 codebook, quantize those values at K
 and pack. suh/svh/mul1 are copied unchanged, so the Hadamard/scale basis is identical and no Hessian is needed.
-usage: exl3_half_to_int_experts.py SRC.safetensors DST.safetensors [--k 3] [--limit N] [--check]
+With --keep-half-int the input shard is kept byte-identical (native K2.5 path, no CUDA/exllamav3 needed);
+only 40-uint16 .mul1 trellis tensors are accepted in that mode.
+usage: exl3_half_to_int_experts.py SRC.safetensors DST.safetensors [--k 3] [--limit N] [--check] [--keep-half-int]
 """
-import argparse, json, struct, sys, time
-import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
-from exllamav3.ext import exllamav3_ext as ext
-from exllamav3.modules.quant.exl3_lib.quantize import quantize_tiles, pack_trellis, frac_k, clear_temp_buffers
+import argparse, json, os, shutil, struct, sys, time
 
 a = argparse.ArgumentParser()
 a.add_argument("src"); a.add_argument("dst"); a.add_argument("--k", type=int, default=3)
 a.add_argument("--limit", type=int, default=0, help="convert only the first N trellis tensors (test)")
 a.add_argument("--check", action="store_true")
 a.add_argument("--chunk", type=int, default=4096, help="tiles per quantize call")
+a.add_argument("--keep-half-int", "--keep", dest="keep_half_int", action="store_true",
+               help="keep native K2.5 (.mul1, 40-uint16) trellis tensors unchanged")
 o = a.parse_args()
+
+
+def _safetensors_header(path):
+    with open(path, "rb") as f:
+        (hlen,) = struct.unpack("<Q", f.read(8))
+        return json.loads(f.read(hlen))
+
+
+if o.keep_half_int:
+    header = _safetensors_header(o.src)
+    routed = [k for k in header if k.endswith(".trellis") and ".ffn.experts." in k and ".shared" not in k]
+    if not routed:
+        raise SystemExit(f"{o.src}: no routed expert trellis tensors")
+    for key in routed:
+        shape = header[key].get("shape")
+        if not isinstance(shape, list) or len(shape) != 3 or shape[2] != 40:
+            raise SystemExit(f"{key}: expected a K2.5 40-uint16 trellis, got shape {shape}")
+        marker = key[:-len(".trellis")] + ".mul1"
+        if marker not in header:
+            raise SystemExit(f"{key}: K2.5 trellis requires the {marker} marker")
+    if os.path.abspath(o.src) != os.path.abspath(o.dst):
+        shutil.copyfile(o.src, o.dst)
+    print(f"kept {len(routed)} K2.5 mul1 trellis tensors unchanged")
+    sys.exit(0)
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+from exllamav3.ext import exllamav3_ext as ext
+from exllamav3.modules.quant.exl3_lib.quantize import quantize_tiles, pack_trellis, frac_k, clear_temp_buffers
+
 dev = torch.device("cuda:0")
 KA, MASK = 2, 0xAAAA
 QA = {"K": o.k, "mul1": True}

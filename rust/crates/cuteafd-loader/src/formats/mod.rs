@@ -9,6 +9,7 @@ pub mod mla;
 pub(crate) mod dspark_format;
 pub(crate) mod exl3_format;
 pub mod exl3_storage;
+pub mod exl3_tiers;
 pub(crate) mod exl3_contract;
 pub(crate) mod expert_format;
 pub mod fp8_experts;

@@ -37,12 +37,20 @@ PYTHON_BYTECODE_SUFFIXES = {
     ".pyc",
     ".pyo",
 }
-LOCK_FIELDS = {
+LOCK_REQUIRED_FIELDS = {
     "schema",
     "repository",
     "revision",
     "source_tree_sha256",
 }
+# Optional patch recipe: a base checkout at `revision` plus the locked patch
+# series is the tree hashed by `source_tree_sha256`. The patches live in the
+# CuteAFD fork (never the upstream SparkInfer repository), next to the lock's
+# directory (`third_party/patches/...`).
+LOCK_OPTIONAL_FIELDS = {
+    "patches",
+}
+LOCK_FIELDS = LOCK_REQUIRED_FIELDS | LOCK_OPTIONAL_FIELDS
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -160,7 +168,7 @@ def _load_lock(path: Path) -> dict[str, object]:
             f"SparkInfer lock must contain one JSON object: {display}"
         )
     unexpected = set(value) - LOCK_FIELDS
-    missing = LOCK_FIELDS - set(value)
+    missing = LOCK_REQUIRED_FIELDS - set(value)
     if unexpected or missing:
         raise VerificationError(
             f"SparkInfer lock fields mismatch: missing={sorted(missing)} "
@@ -181,7 +189,72 @@ def _load_lock(path: Path) -> dict[str, object]:
         raise VerificationError(
             "SparkInfer source_tree_sha256 must be a lowercase 64-hex digest"
         )
+    if "patches" in value:
+        value["patches"] = _validate_patches(value["patches"], display)
     return value
+
+
+def _validate_patches(value: object, display: str) -> list[dict[str, str]]:
+    if not isinstance(value, list) or not value:
+        raise VerificationError(
+            f"SparkInfer lock patches must be a non-empty list: {display}"
+        )
+    patches: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
+            raise VerificationError(
+                f"SparkInfer lock patch entries need exactly path and sha256: {display}"
+            )
+        path = entry["path"]
+        digest = entry["sha256"]
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or "\\" in path
+            or any(part in ("", ".", "..") for part in path.split("/"))
+        ):
+            raise VerificationError(
+                f"SparkInfer lock patch path must be a safe relative path: {path!r}"
+            )
+        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+            raise VerificationError(
+                f"SparkInfer lock patch sha256 must be a lowercase 64-hex digest: {path}"
+            )
+        if path in seen:
+            raise VerificationError(f"duplicate SparkInfer lock patch path: {path}")
+        seen.add(path)
+        patches.append({"path": path, "sha256": digest})
+    return patches
+
+
+def locked_patches(lock: dict[str, object]) -> list[dict[str, str]]:
+    return list(lock.get("patches", ()))
+
+
+def verify_patches(lock_path: Path, lock: dict[str, object]) -> None:
+    """Require every locked patch file beside the lock to match its digest."""
+
+    if os.fspath(lock_path) == "-":
+        raise VerificationError(
+            "SparkInfer patch locks require a lock file path, not standard input"
+        )
+    root = lock_path.resolve().parent
+    for entry in locked_patches(lock):
+        patch_path = root / entry["path"]
+        try:
+            data = patch_path.read_bytes()
+        except OSError as exc:
+            raise VerificationError(
+                f"SparkInfer patch is missing: {patch_path}: {exc}"
+            ) from exc
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != entry["sha256"]:
+            raise VerificationError(
+                "SparkInfer patch digest does not match the lock: "
+                f"expected {entry['sha256']}, found {digest} ({patch_path})"
+            )
 
 
 def _verify_package_identity(source: Path) -> None:
@@ -234,10 +307,16 @@ def verify(source: Path, lock_path: Path) -> dict[str, object]:
 
     actual_digest = source_tree_sha256(source)
     if actual_digest != lock["source_tree_sha256"]:
-        raise VerificationError(
+        message = (
             "SparkInfer source content does not match the lock: "
             f"expected {lock['source_tree_sha256']}, found {actual_digest}"
         )
+        if locked_patches(lock):
+            message += (
+                "; apply the locked patch series with "
+                "scripts/build/sparkinfer-patches.py apply"
+            )
+        raise VerificationError(message)
 
     # A submodule checkout has its own .git directory or gitfile. Release
     # archives deliberately omit it, so the content digest remains the
@@ -249,12 +328,18 @@ def verify(source: Path, lock_path: Path) -> dict[str, object]:
                 "SparkInfer checkout revision does not match the lock: "
                 f"expected {lock['revision']}, found {actual_revision}"
             )
-        status = _run_git(source, "status", "--porcelain", "--untracked-files=all")
-        if status:
-            raise VerificationError(
-                "SparkInfer checkout has tracked or untracked source changes:\n"
-                + status
-            )
+        if locked_patches(lock):
+            # The locked tree is the base revision plus the patch series, so the
+            # checkout is expected to be dirty relative to HEAD. The content
+            # digest above pinned the exact patched tree; bind the recipe too.
+            verify_patches(lock_path, lock)
+        else:
+            status = _run_git(source, "status", "--porcelain", "--untracked-files=all")
+            if status:
+                raise VerificationError(
+                    "SparkInfer checkout has tracked or untracked source changes:\n"
+                    + status
+                )
         actual_repository = _run_git(source, "remote", "get-url", "origin")
         if _normalized_repository(actual_repository) != _normalized_repository(
             str(lock["repository"])

@@ -222,6 +222,13 @@ default-off performance lever adds its row here in the same PR (AGENTS.md).
 | `SPARK_DECODE_REPLY_FORMAT` | V4.1, V4, GLM 5.3 / ML4, GLM Flash, MiMo, Qwen4, Kimi K3, Step-5, Muse, Hy4-flash, Hy4 | `SPARK_DECODE_REPLY_FORMAT=fp8` or `nvfp4` (unset = BF16; release builds only) | Spark expert partials return compressed instead of BF16: fewer exchange bytes per decode wave. Unmeasured. | Reply values at FP8/NVFP4 precision instead of BF16. |
 | `ENGRAM_WARM` | V4.1 | `ENGRAM_WARM=on` (unset = off) | After readiness, reads both Engram tables into page cache on a background thread so per-token table reads hit RAM on stores with slow random reads. Unmeasured. | Host page cache equal to the table bytes (about 203 GB for the official checkpoint), reclaimable; skipped when free memory is below the tables plus 16 GiB. |
 
+Build-time `CUTEAFD_V41_K25_PREFILL=coop|ws` (default `coop`) selects the V4.1
+routed-expert prefill arm when the checkpoint has EXL3 K2.5 (tier 25): `ws`
+opts into the warp-specialized arm and row-address prefill segments; set it at
+`./wip.sh` or build time, stamped in the CMake export config and WIP native key.
+See `resolve_k25_prefill_warp_specialized` in
+`third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py` and `native/cmake/shared/exl3.cmake`.
+
 For ERNIE 5.5 Flash qualification, the six MLA-DSA layers accept
 `MLA_KV_CACHE=fp8`, `bf16`, `i8:i8`, `i4` or `i4:i8` in addition to the
 `i8` default. The ERNIE section lists record sizes and layer ownership.

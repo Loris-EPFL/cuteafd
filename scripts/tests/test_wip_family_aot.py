@@ -311,11 +311,34 @@ def test_kimi_k3_scopes_use_the_requested_world(count):
     assert result['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'kimik3={count}'
 
 
+def seed_exl3_headers(hf, model, shapes, codebook='mul1', revision='fixture'):
+    snapshot = seed_exl3_index(hf, model, codebook=codebook, revision=revision)
+    shard = 'model-00001-of-00001.safetensors'
+    weight_map, header, offset = {}, {}, 0
+    for layer, last_dim in shapes:
+        for projection in ('w1', 'w2', 'w3'):
+            stem = f"model.layers.{layer}.mlp.experts.0.{projection}"
+            for suffix, shape, dtype, size in (
+                    ('trellis', [1, 1, last_dim], 'I16', 2 * last_dim),
+                    (codebook, [], 'I32', 4)):
+                name = f'{stem}.{suffix}'
+                weight_map[name] = shard
+                header[name] = {'dtype': dtype, 'shape': shape,
+                                'data_offsets': [offset, offset + size]}
+                offset += size
+    raw = json.dumps(header).encode()
+    raw += b' ' * (-len(raw) % 8)
+    (snapshot / shard).write_bytes(len(raw).to_bytes(8, 'little') + raw)
+    (snapshot / 'model.safetensors.index.json').write_text(
+        json.dumps({'weight_map': weight_map}))
+    return snapshot
+
+
 def test_v41_routed_exl3_card_requests_the_tp2_mul1_package():
     """The hybrid checkpoint (EXL3 routed experts + native coordinator) is a
     routed-EXL3 card: one package at the card's Spark world, MUL1 codebook."""
     model = 'test/DeepSeek-V4.1-Flash-1017-EXL3-MIA29-hybrid'
-    seed_exl3_index(os.environ['HF_HOME'], model, codebook='mul1')
+    seed_exl3_headers(os.environ['HF_HOME'], model, [(1, 48)])
     values = dict(MODEL_ID=model, SPARK_COUNT='2', RTX_GPUS='1')
     result = aot.family_scopes([dict(family='deepseek_v41', name='v41-hybrid', config=None)], lambda _: values)
     assert result['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k23-mul1'
@@ -323,6 +346,33 @@ def test_v41_routed_exl3_card_requests_the_tp2_mul1_package():
     assert result['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'v41=2'
     assert result['CUTEAFD_WIP_SPARK_TP_ROLES'] == 'tp2'
     assert result['CUTEAFD_WIP_V41_AOT'] == 'ON'
+
+
+def test_v41_routed_exl3_index_only_cache_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    model = 'test/DeepSeek-V4.1-Flash-1214-EXL3-MIA29-index-only'
+    snapshot = seed_exl3_index(tmp_path, model, codebook='mul1')
+    (snapshot / 'model-00001-of-00001.safetensors').unlink()
+    with pytest.raises(ValueError, match='routed trellis header.*not local'):
+        aot.family_scopes([dict(family='deepseek_v41', name='v41-hybrid', config=None)],
+                          lambda _: dict(MODEL_ID=model, SPARK_COUNT='2', RTX_GPUS='1'))
+
+
+def test_v41_routed_exl3_k25_headers_resolve_to_k2h3_mul1(tmp_path, monkeypatch):
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    model = 'test/DeepSeek-V4.1-Flash-1214-EXL3-MIA29-hybrid'
+    seed_exl3_headers(tmp_path, model, [(18, 40), (19, 40), (0, 48), (1, 48)])
+    values = dict(MODEL_ID=model, SPARK_COUNT='2', RTX_GPUS='1')
+    result = aot.family_scopes([dict(family='deepseek_v41', name='v41-hybrid', config=None)], lambda _: values)
+    assert result['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'v41:exl3-k2h3-mul1'
+    assert result['CUTEAFD_WIP_EXPERT_FAMILIES'] == 'v41:exl3-k2h3-mul1'
+    assert result['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == 'v41=2'
+
+    bad_model = 'test/DeepSeek-V4.1-Flash-1214-EXL3-MIA29-mcg'
+    seed_exl3_headers(tmp_path, bad_model, [(18, 40)], codebook='mcg')
+    with pytest.raises(ValueError, match='requires a .mul1'):
+        aot.family_scopes([dict(family='deepseek_v41', name='bad', config=None)],
+                          lambda _: dict(MODEL_ID=bad_model, SPARK_COUNT='2', RTX_GPUS='1'))
 
 
 def test_kimi_k3_routed_range_from_its_own_config():

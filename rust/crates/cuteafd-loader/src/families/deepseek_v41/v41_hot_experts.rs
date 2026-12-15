@@ -117,7 +117,10 @@ impl HotLayer {
                     .with_context(|| format!("missing EXL3 projection naming for {kind:?}"))?;
                 let projection = manifest.projections.get(&name)
                     .with_context(|| format!("hot projection {name} is absent from the manifest"))?;
-                ensure!((2..=6).contains(&projection.bits), "EXL3 projection tier outside K2..K6");
+                ensure!(crate::is_tier(projection.bits), "EXL3 projection tier outside K2..K6 or K2.5");
+                ensure!(projection.bits != crate::K25
+                    || projection.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                    "EXL3 K2.5 projection requires the MUL1 codebook");
                 row.push(projection.clone());
             }
             projections.push(row);
@@ -130,8 +133,8 @@ impl HotLayer {
         for (local, row) in projections.iter().enumerate() {
             for projection in row {
                 let slot = projection.kind.slot();
-                let tier = tiers.binary_search(&projection.bits)
-                    .map_err(|_| anyhow::anyhow!("projection decoder absent from checkpoint family"))?;
+                let tier = tiers.iter().position(|&tier| tier == projection.bits)
+                    .ok_or_else(|| anyhow::anyhow!("projection decoder absent from checkpoint family"))?;
                 let local_in_tier = counts[tier][slot];
                 ensure!(local_in_tier < (1 << descriptor_bits), "EXL3 descriptor local exceeds its width");
                 locals[local][slot] = local_in_tier;
@@ -147,7 +150,7 @@ impl HotLayer {
         };
         let mut payload_buffers = Vec::new();
         for (tier, bits) in tiers.iter().enumerate() {
-            let one = hidden * width * bits / 8;
+            let one = hidden * width * crate::k2(*bits) / 16;
             let w13 = add(format!("tier{tier}_w13"),
                 (counts[tier][0] + counts[tier][1]) * one, Vec::new());
             let w2 = add(format!("tier{tier}_w2"), counts[tier][2] * one, Vec::new());
@@ -172,9 +175,9 @@ impl HotLayer {
         for (local, row) in projections.iter().enumerate() {
             for (slot_idx, projection) in row.iter().enumerate() {
                 let slot = projection.kind.slot();
-                let tier = tiers.binary_search(&projection.bits)
-                    .map_err(|_| anyhow::anyhow!("projection decoder absent from checkpoint family"))?;
-                let one = hidden * width * projection.bits / 8;
+                let tier = tiers.iter().position(|&tier| tier == projection.bits)
+                    .ok_or_else(|| anyhow::anyhow!("projection decoder absent from checkpoint family"))?;
+                let one = hidden * width * crate::k2(projection.bits) / 16;
                 let payload_slot = locals[local][slot]
                     + if slot == 1 { counts[tier][0] } else { 0 };
                 loads.push(V41Exl3Load {
@@ -282,7 +285,12 @@ impl HotExpertSet {
             "hot pack schema {} is not {HOT_EXPERTS_SCHEMA}", raw.schema);
         ensure!(raw.hidden > 0 && raw.intermediate > 0 && raw.experts > 0
             && raw.layers > 0 && raw.topk > 0, "hot pack has zero geometry");
-        ensure!(raw.decoder_tiers.len() == 2 && raw.decoder_tiers[0] + 1 == raw.decoder_tiers[1],
+        ensure!(raw.decoder_tiers.len() == 2
+            && raw.decoder_tiers.iter().all(|&bits| crate::is_tier(bits))
+            && crate::k2(raw.decoder_tiers[0]) < crate::k2(raw.decoder_tiers[1])
+            && (raw.decoder_tiers == [crate::K25, 3]
+                || (matches!(raw.decoder_tiers[0], 2..=5)
+                    && raw.decoder_tiers[1] == raw.decoder_tiers[0] + 1)),
             "hot pack decoder tiers {:?} are not one adjacent pair", raw.decoder_tiers);
         let mut seen = BTreeSet::new();
         let mut layers_selected = Vec::with_capacity(raw.layers_selected.len());
@@ -653,6 +661,35 @@ mod tests {
         let full = m.residency(V41Exl3Layer::Backbone(0), 1, 0).unwrap()
             .device_arena_layout().unwrap().1;
         assert!(layer.arena_bytes(&m).unwrap() < full / 50);
+    }
+
+    #[test]
+    fn k25_hot_residency_uses_half_tier_bytes_and_adjacent_tiers() {
+        let mut m = manifest(2, 4, 512, 128, [2, 3]);
+        for projection in m.projections.values_mut() { projection.bits = 25; }
+        m.decoder_tiers = vec![25, 3];
+        let set = write_pack(&std::env::temp_dir().join(format!("hot-k25-{}", std::process::id())),
+            &m, &[1, 3]);
+        assert_eq!(set.tiers, vec![25, 3]);
+        let layer = set.layer(0).unwrap();
+        let plan = layer.residency(&m).unwrap();
+        assert_eq!(plan.tiers, vec![25, 3]);
+        let trellis: Vec<_> = plan.loads.iter().filter(|l| l.tensor.ends_with(".trellis")).collect();
+        assert_eq!(trellis.len(), 6);
+        assert!(trellis.iter().all(|load| load.bytes == 512 * 128 * 5 / 16));
+        let tier_payload: usize = plan.buffers.iter()
+            .filter(|b| b.name.starts_with("tier"))
+            .map(|b| b.bytes).sum();
+        assert_eq!(tier_payload, 6 * 512 * 128 * 5 / 16);
+        assert_eq!(plan.projection_counts, vec![[2, 2, 2], [0, 0, 0]]);
+        // Tier pair validation accepts K2.5/K3 and still rejects non-adjacent pairs.
+        let root = std::env::temp_dir().join(format!("hot-k25-bad-{}", std::process::id()));
+        let set = write_pack(&root, &m, &[1]);
+        let path = root.join("hot-experts.json");
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        doc["decoder_tiers"] = serde_json::json!([25, 4]);
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(HotExpertSet::read(&root).is_err());
     }
 
     #[test]

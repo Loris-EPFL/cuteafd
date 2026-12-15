@@ -25,6 +25,13 @@ if _SPARK_PACKAGES_PATH.is_file():
 else:
     spark_packages = None
     native_spark_artifacts = None
+_EXL3_TIERS_PATH = Path(__file__).resolve().parents[2] / 'python/cuteafd_runtime/exl3_tiers.py'
+if _EXL3_TIERS_PATH.is_file():
+    _TIERS_SPEC = importlib.util.spec_from_file_location('wip_exl3_tiers', _EXL3_TIERS_PATH)
+    exl3_tiers = importlib.util.module_from_spec(_TIERS_SPEC)
+    _TIERS_SPEC.loader.exec_module(exl3_tiers)
+else:
+    exl3_tiers = None
 
 DEFAULT_MODEL_ID = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 # Official V4.1 releases, for builds whose checkpoint metadata is not local.
@@ -287,7 +294,7 @@ def _download_checkpoint_index_at_sha(model: str, exact_sha: str, hub: Path) -> 
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
-def _read_safetensors_header_names(path: Path) -> list[str]:
+def _read_safetensors_header_meta(path: Path) -> dict:
     try:
         with open(path, 'rb') as handle:
             prefix = handle.read(8)
@@ -304,6 +311,10 @@ def _read_safetensors_header_names(path: Path) -> list[str]:
         raise ValueError(f'invalid model.safetensors header in {path}: {error}') from error
     if not isinstance(header, dict):
         raise ValueError(f'safetensors header in {path} is not a JSON object')
+    return header
+
+
+def _safetensors_header_names(path: Path, header: dict) -> list[str]:
     names = []
     for key, meta in header.items():
         if key == '__metadata__':
@@ -314,6 +325,15 @@ def _read_safetensors_header_names(path: Path) -> list[str]:
     if not names:
         raise ValueError(f'safetensors header in {path} has no tensors')
     return names
+
+
+def _read_safetensors_header_names(path: Path) -> list[str]:
+    return _safetensors_header_names(path, _read_safetensors_header_meta(path))
+
+
+def _header_shapes(path: Path, header: dict) -> dict[str, list]:
+    return {key: meta.get('shape') for key, meta in header.items()
+            if isinstance(key, str) and isinstance(meta, dict) and key != '__metadata__'}
 
 
 def _single_file_safetensors_in_snapshot(snapshot: Path) -> Path | None:
@@ -386,7 +406,8 @@ def _read_index_tensor_names(family, model, index_path: Path) -> list[str]:
     return [name for name in weight_map if isinstance(name, str)]
 
 
-def resolve_checkpoint_tensor_names(family, values) -> tuple[Path, list[str]]:
+def _resolve_checkpoint_tensor_inventory(family, values):
+    """(path, tensor names, single-file shapes or None) reading a single header once."""
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
     if not model:
         raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} (missing MODEL_ID): '
@@ -395,11 +416,12 @@ def resolve_checkpoint_tensor_names(family, values) -> tuple[Path, list[str]]:
     if direct.is_dir():
         index_path = direct / 'model.safetensors.index.json'
         if index_path.is_file():
-            return index_path, _read_index_tensor_names(family, model, index_path)
+            return index_path, _read_index_tensor_names(family, model, index_path), None
         single = _single_file_safetensors_in_snapshot(direct)
         if single is not None:
             try:
-                return single, _read_safetensors_header_names(single)
+                header = _read_safetensors_header_meta(single)
+                return single, _safetensors_header_names(single, header), _header_shapes(single, header)
             except ValueError as error:
                 raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} ({model}): {error}') from error
         raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} ({model}): '
@@ -418,23 +440,109 @@ def resolve_checkpoint_tensor_names(family, values) -> tuple[Path, list[str]]:
         snap = hf_home / 'hub' / ('models--' + model.replace('/', '--')) / 'snapshots' / revision
         local_index = snap / 'model.safetensors.index.json'
         if local_index.is_file():
-            return local_index, _read_index_tensor_names(family, model, local_index)
+            return local_index, _read_index_tensor_names(family, model, local_index), None
         single = _single_file_safetensors_in_snapshot(snap)
         if single is not None:
             try:
-                return single, _read_safetensors_header_names(single)
+                header = _read_safetensors_header_meta(single)
+                return single, _safetensors_header_names(single, header), _header_shapes(single, header)
             except ValueError as error:
                 raise ValueError(f'cannot derive WIP AOT EXL3 codebook for {family} ({model}): {error}') from error
     index_path = resolve_checkpoint_index(family, values)
-    return index_path, _read_index_tensor_names(family, model, index_path)
+    return index_path, _read_index_tensor_names(family, model, index_path), None
 
 
-def exl3_codebook_suffix(family, values):
+def resolve_checkpoint_tensor_names(family, values) -> tuple[Path, list[str]]:
+    source_path, names, _ = _resolve_checkpoint_tensor_inventory(family, values)
+    return source_path, names
+
+
+def _safetensors_shapes(path: Path) -> dict[str, list]:
+    return _header_shapes(path, _read_safetensors_header_meta(path))
+
+
+def _checkpoint_exl3_tier_tag(source_path: Path, tensor_names, trellis_stems, mul1_stems, family, model,
+                              single_shapes=None):
+    """Checkpoint-wide package tier tag when routed trellis headers carry K2.5.
+
+    A 40-uint16 tile (tier 25) is legal only beside a .mul1 marker and makes the
+    package tier pair [25, 3], rendered k2h3. Integer-only checkpoints return
+    None so the family's existing pair stays unchanged. Unreadable routed
+    trellis headers fail closed instead of silently assuming an integer tier.
+    """
+    if exl3_tiers is None:
+        raise ValueError(
+            f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+            'python/cuteafd_runtime/exl3_tiers.py is missing')
+    weight_map = None
+    if source_path.name != 'model.safetensors':
+        try:
+            loaded = json.loads(source_path.read_text())
+            weight_map = loaded.get('weight_map') if isinstance(loaded, dict) else None
+        except (OSError, ValueError, AttributeError) as error:
+            raise ValueError(
+                f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+                f'invalid {source_path}: {error}') from error
+        if not isinstance(weight_map, dict):
+            raise ValueError(
+                f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+                f'{source_path} has no weight_map')
+    shapes_by_shard = {source_path: single_shapes} if single_shapes is not None else {}
+    observed = set()
+    for name in tensor_names:
+        if not isinstance(name, str) or not name.endswith('.trellis'):
+            continue
+        if not is_routed_tensor(name):
+            continue
+        if family == 'ernie55_flash' and not re.match(r'^model\.layers\.\d+\.block_sparse_moe\.experts\.\d+\.', name):
+            continue
+        stem = name[:-len('.trellis')]
+        if stem not in trellis_stems:
+            continue
+        if single_shapes is not None:
+            shard_path = source_path
+        elif weight_map is not None:
+            shard = weight_map.get(name)
+            if not isinstance(shard, str):
+                raise ValueError(
+                    f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+                    f'{source_path} does not map routed trellis {name} to a shard')
+            shard_path = source_path.parent / shard
+        else:
+            shard_path = source_path
+        if shard_path not in shapes_by_shard:
+            if not shard_path.is_file():
+                raise ValueError(
+                    f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+                    f'routed trellis header {name} is not local ({shard_path} missing); '
+                    'cache the snapshot safetensors headers or run with the checkpoint shards present '
+                    'so K2.5 tier 25 cannot silently fall back to an integer package')
+            shapes_by_shard[shard_path] = _safetensors_shapes(shard_path)
+        shapes = shapes_by_shard[shard_path]
+        shape = shapes.get(name)
+        if not isinstance(shape, list) or len(shape) != 3 or not isinstance(shape[2], int):
+            raise ValueError(
+                f'cannot derive WIP AOT EXL3 tier for {family} ({model}): '
+                f'{shard_path} has no readable routed trellis shape for {name} (got {shape!r}); '
+                'K2.5 tier detection requires the trellis header')
+        tier = exl3_tiers.tier_from_trellis_last_dim(shape[2], mul1=stem in mul1_stems)
+        observed.add(tier)
+    if exl3_tiers.K25 not in observed:
+        return None
+    if not observed <= {exl3_tiers.K25, 3}:
+        raise ValueError(
+            f'unsupported mixed K2.5 EXL3 routed tiers {sorted(observed)} in {source_path} '
+            f'for {family} ({model}); expected K2.5 paired with K3')
+    return exl3_tiers.tier_tag_for([exl3_tiers.K25, 3])
+
+
+def exl3_scope_details(family, values):
+    """(codebook suffix, K2.5 package tier tag or None) from the routed checkpoint."""
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(f'EXPERT_CODEBOOK override is not supported for {family}; '
                          'EXL3 codebook is derived from checkpoint tensor inventory')
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
-    source_path, tensor_names = resolve_checkpoint_tensor_names(family, values)
+    source_path, tensor_names, single_shapes = _resolve_checkpoint_tensor_inventory(family, values)
     trellis_stems, mcg_stems, mul1_stems, unknown_markers = set(), set(), set(), set()
     for name in tensor_names:
         if not isinstance(name, str) or not is_routed_tensor(name):
@@ -463,7 +571,19 @@ def exl3_codebook_suffix(family, values):
                          f'{source_path} has no routed .mcg or .mul1 markers')
     if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    return '-mul1' if mul1_stems else ''
+    suffix = '-mul1' if mul1_stems else ''
+    tier_tag = (_checkpoint_exl3_tier_tag(source_path, tensor_names, trellis_stems,
+                                          mul1_stems, family, model, single_shapes)
+                if family == 'deepseek_v41' else None)
+    return suffix, tier_tag
+
+
+def exl3_codebook_suffix(family, values):
+    return exl3_scope_details(family, values)[0]
+
+
+def exl3_tier_tag(family, values):
+    return exl3_scope_details(family, values)[1]
 
 
 def config_quant_format(config):
@@ -575,7 +695,8 @@ def family_scopes(cards, config_reader):
                 roles.add('tp' + str(count))
             model = str(values.get('MODEL_ID') or values.get('MODEL') or '')
             if model_id_format(model) == 'exl3' or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3':
-                scopes.add('v41:exl3-k23' + exl3_codebook_suffix(family, values))
+                suffix, tier_tag = exl3_scope_details(family, values)
+                scopes.add('v41:exl3-k' + (tier_tag or '23') + suffix)
                 if count:
                     counts.add(f'v41={count}')
         if family in VISION_ATTENTION_FAMILIES and values.get('VISION', 'auto') != 'off':
@@ -587,18 +708,21 @@ def family_scopes(cards, config_reader):
                 scopes.add(tag + ':rtx_tp2')
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
             if tag == 'dsv4p' and expert_format(family, values) == 'exl3':
-                scopes.add(tag + ':exl3-k23' + exl3_codebook_suffix(family, values))
+                suffix, tier_tag = exl3_scope_details(family, values)
+                scopes.add(tag + ':exl3-k' + (tier_tag or '23') + suffix)
         if family == 'kimi_k3':
             tp = count
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
-            scopes.add('kimik3:exl3-k23' + exl3_codebook_suffix(family, values))
+            suffix, tier_tag = exl3_scope_details(family, values)
+            scopes.add('kimik3:exl3-k' + (tier_tag or '23') + suffix)
             if count:
                 counts.add(f'kimik3={tp}')
         if family == 'muse_spark':
             # EXL3 K4 experts, intermediate-sliced on the Sparks (partial replies) and
             # whole or TP2 on onboarded RTX layers: one package on both roles.
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
-            scopes.add('muse:exl3-k45' + exl3_codebook_suffix(family, values))
+            suffix, tier_tag = exl3_scope_details(family, values)
+            scopes.add('muse:exl3-k' + (tier_tag or '45') + suffix)
             if values.get('AUDIO', 'auto') != 'off':
                 env['CUTEAFD_WIP_AUDIO_AOT'] = 'ON'
             if count:
@@ -615,7 +739,8 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_INKLING2_AOT'] = 'ON'
             model = str(values.get('MODEL_ID') or values.get('MODEL') or '')
             if model_id_format(model) == 'exl3' or config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3':
-                scopes.add('inkling2:exl3-k45' + exl3_codebook_suffix(family, values))
+                suffix, tier_tag = exl3_scope_details(family, values)
+                scopes.add('inkling2:exl3-k' + (tier_tag or '45') + suffix)
             else:
                 scopes.add('inkling2:mxfp8')
                 if 'mxfp8' not in model.lower():
@@ -631,12 +756,13 @@ def family_scopes(cards, config_reader):
             # The GLM engine's ml4 variant: its own coordinator programs and K6
             # core (ML4_AOT), EXL3 K4/K5 experts at the card's Spark TP.
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
-            scopes.add('ml4:exl3-k45' + exl3_codebook_suffix(family, values))
+            suffix, tier_tag = exl3_scope_details(family, values)
+            scopes.add('ml4:exl3-k' + (tier_tag or '45') + suffix)
             if count:
                 counts.add(f"ml4={count}")
         if family == 'hy4_flash':
             env['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
-            suffix = exl3_codebook_suffix(family, values)
+            suffix, _ = exl3_scope_details(family, values)
             if suffix != '-mul1':
                 raise ValueError('hy4_flash routed EXL3 checkpoints ship MUL1 only')
             scopes.add('hy4f:exl3-k45-mul1')
@@ -644,7 +770,7 @@ def family_scopes(cards, config_reader):
                 counts.add(f"hy4f={count}")
         if family == 'hy4':
             env['CUTEAFD_WIP_HY4_AOT'] = 'ON'
-            suffix = exl3_codebook_suffix(family, values)
+            suffix, _ = exl3_scope_details(family, values)
             if suffix != '-mul1':
                 raise ValueError('hy4 routed EXL3 checkpoints ship MUL1 only')
             scopes.add('hy4:exl3-k45-mul1')
@@ -692,7 +818,8 @@ def family_scopes(cards, config_reader):
                 if fam == 'step5' and fmt == 'exl3':
                     # EXL3 K4 experts with K6 tails (layers 88-90) as one two-tier package;
                     # the K6 core and K4 MTP run the shared dense trellis programs.
-                    scopes.add('step5:exl3-k46' + exl3_codebook_suffix(family, values))
+                    suffix, tier_tag = exl3_scope_details(family, values)
+                    scopes.add('step5:exl3-k' + (tier_tag or '46') + suffix)
                     if count:
                         counts.add(f"step5:exl3={count}")
                     card_scopes, scopes = scopes, scopes_before | scopes
@@ -709,7 +836,8 @@ def family_scopes(cards, config_reader):
                 if fam == 'glm5_flash' and nvfp4:
                     scopes.add('glmfdense:nvfp4')
                 if fmt == 'exl3':
-                    scopes.add(tag + (':exl3-k34' if tag == 'glmf' else ':exl3-k45') + exl3_codebook_suffix(family, values))
+                    suffix, tier_tag = exl3_scope_details(family, values)
+                    scopes.add(tag + ':exl3-k' + (tier_tag or ('34' if tag == 'glmf' else '45')) + suffix)
                 if fam == 'mimo_v2':
                     # MiMo places its audio tower unless the card turns audio off.
                     if values.get('AUDIO', 'auto') != 'off':

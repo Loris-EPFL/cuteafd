@@ -44,6 +44,12 @@ while read -r nested; do
   submodule_from_local "$dest/third_party/xgrammar" "$nested" "$xgrammar_modules"
 done < <(git -C "$dest/third_party/xgrammar" config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}')
 
+if [[ -f "$dest/scripts/build/sparkinfer-patches.py" &&
+      -f "$dest/third_party/sparkinfer.lock.json" ]]; then
+  python3 "$dest/scripts/build/sparkinfer-patches.py" apply \
+    --source "$dest/third_party/sparkinfer" \
+    --lock "$dest/third_party/sparkinfer.lock.json"
+fi
 for name in sparkinfer xgrammar transformers; do
   python3 "$dest/scripts/build/verify-$name-source.py" \
     --source "$dest/third_party/$name" --lock "$dest/third_party/$name.lock.json" >/dev/null

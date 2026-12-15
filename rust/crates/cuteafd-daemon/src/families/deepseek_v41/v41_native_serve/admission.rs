@@ -1093,6 +1093,37 @@ mod admission_tests {
         Ok(())
     }
 
+    /// Mia's K2.5/K3 layout walks the same startup admission: the K3 and K2.5
+    /// layers share the `[25, 3]` `exl3-v41-k2h3-mul1` recipe.
+    #[test]
+    fn hybrid_v41_k25_spark_admission_uses_one_k2h3_recipe() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_k25_snapshot(dir.path());
+        let catalog = cuteafd_loader::read_official_v41_catalog(dir.path())?;
+        let manifest = catalog.exl3().context("K2.5 catalog manifest")?;
+        assert_eq!(manifest.decoder_tiers(), &[25, 3]);
+        assert_eq!(manifest.package_name("v41"), "exl3-v41-k2h3-mul1");
+        let layers: Vec<usize> = (0..40).collect();
+        crate::shared::spark_topology::require_world(
+            crate::shared::spark_topology::world(2)?, &catalog, &layers)?;
+        let error = crate::shared::spark_topology::require_world(
+            crate::shared::spark_topology::world(3)?, &catalog, &layers).unwrap_err();
+        assert!(format!("{error:#}").contains("v41:exl3-k2h3-mul1"), "{error:#}");
+        let view = cuteafd_loader::plan::checkpoint::CheckpointView::select(
+            dir.path(), cuteafd_loader::plan::checkpoint::CoreView::Original)?;
+        let admitted = spark_admission(&view, &catalog, 0, 2, 2752, 2, 1, 64)?;
+        let (admitted_layers, assignments) = admitted.admitted();
+        assert_eq!(admitted_layers, layers);
+        assert_eq!(assignments.len(), 2);
+        for rank in 0..2 {
+            let expected: u64 = (0..40)
+                .map(|layer| catalog.exl3_spark_arena_bytes(layer, 2).unwrap()[rank]).sum();
+            assert!(expected > 0);
+            assert_eq!(assignments[rank].resident_bytes, expected, "rank {rank}");
+        }
+        Ok(())
+    }
+
     /// The planner's transport charge is exactly what serve allocates: two
     /// decode lanes' linked waves, every prefill slot's reduce output (slot 0
     /// holds the link) and the one prefill link's intake over its slots.

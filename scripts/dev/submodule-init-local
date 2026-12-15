@@ -157,6 +157,16 @@ fi
 restore_urls "$root"
 restored=1
 
+# A pinned submodule may carry CuteAFD's patch series over its upstream base
+# revision; restore the locked tree before the pin status check.
+if [[ -f "$root/scripts/build/sparkinfer-patches.py" &&
+      -f "$root/third_party/sparkinfer.lock.json" &&
+      -e "$root/third_party/sparkinfer/.git" ]]; then
+  python3 "$root/scripts/build/sparkinfer-patches.py" apply \
+    --source "$root/third_party/sparkinfer" \
+    --lock "$root/third_party/sparkinfer.lock.json"
+fi
+
 # A leading '-', '+' or 'U' means uninitialized, wrong commit, or conflicted.
 unpinned="$(git submodule status --recursive | grep -E '^[-+U]' || true)"
 if [ -n "$unpinned" ]; then

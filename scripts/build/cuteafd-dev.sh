@@ -29,6 +29,10 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
 source "$repo_root/scripts/lib/release-common.sh"
 release_ensure_dev_image "$image"
+if [[ -f "$repo_root/scripts/build/sparkinfer-patches.py" ]]; then
+  python3 "$repo_root/scripts/build/sparkinfer-patches.py" apply \
+    --source "$repo_root/third_party/sparkinfer" --lock "$repo_root/third_party/sparkinfer.lock.json"
+fi
 python3 "$repo_root/scripts/build/verify-sparkinfer-source.py" \
   --source "$repo_root/third_party/sparkinfer" --lock "$repo_root/third_party/sparkinfer.lock.json"
 
@@ -61,6 +65,11 @@ docker_args+=(
 # by that UID, and a Spark UID has no passwd entry for getpass or Torch Dynamo to
 # find. Tools create the home and their cache leaves on demand.
 container_home="${CUTEAFD_DEV_CONTAINER_HOME:-/tmp/cuteafd-dev-home}"
+# Relative submodule gitfiles resolve at the real worktree path, not the
+# /workspace/cuteafd bind alias; import b12x from that same path so the pinned
+# source verifier sees one tree consistently.
+python_path_root=/workspace/cuteafd
+[[ "$repo_root" == "/workspace/cuteafd" ]] || python_path_root="$repo_root"
 docker_args+=(
   --user "$(id -u):$(id -g)"
   -e "HOME=$container_home"
@@ -71,9 +80,9 @@ docker_args+=(
   -e "TORCH_EXTENSIONS_DIR=$container_home/torch-extensions"
   -e "XDG_CACHE_HOME=$container_home/.cache"
   -e "B12X_ROCE_CACHE_DIR=$container_home/roce"
-  -e "PYTHONPATH=/workspace/cuteafd/third_party/sparkinfer:/workspace/cuteafd/python/reference/cuteafd_reference:/workspace/cuteafd/python/reference"
+  -e "PYTHONPATH=$python_path_root/third_party/sparkinfer:$python_path_root/python/reference/cuteafd_reference:$python_path_root/python/reference"
   -e "CARGO_HOME=$container_home/cargo"
-)
+ )
 
 source "$repo_root/scripts/lib/peerswarm.sh"
 cache_root="$(cuteafd_cache_root)"

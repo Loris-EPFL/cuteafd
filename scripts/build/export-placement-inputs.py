@@ -118,6 +118,14 @@ def derived_jobs():
             "ernie55f_target": [list(job) for job in export_jobs(ernie55f_target=True)]}
 
 
+def exl3_tier_arguments(tag):
+    """Comma-joined --bits value for an EXL3 tier tag (2h renders tier 25)."""
+    tokens = re.findall(r"2h|[2-6]", tag)
+    if "".join(tokens) != tag or len(tokens) != 2:
+        raise ValueError(f"invalid EXL3 tier tag {tag!r}")
+    return ",".join("25" if token == "2h" else token for token in tokens)
+
+
 def export_jobs(ernie55f_target=False):
     if ernie55f_target:
         # E2 qualification only. Do not add these jobs to the installed
@@ -162,8 +170,9 @@ def export_jobs(ernie55f_target=False):
             bits = kind.removesuffix("-mul1").removeprefix("exl3-k")
             suffix = "-mul1" if mul1 else ""
             codebook_args = ["--codebook", "mul1"] if mul1 else []
+            tier_args = exl3_tier_arguments(bits)
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
-                "--geometry", family, "--bits", ",".join(bits), "--capacities",
+                "--geometry", family, "--bits", tier_args, "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,
                 "--role", "coordinator", *codebook_args]))
         elif kind in ("fp8", "bf16"):

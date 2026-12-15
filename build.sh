@@ -386,6 +386,15 @@ prepare_pinned_source_dependencies() {
       3rdparty/dlpack
   fi
 
+  # A pinned submodule may carry CuteAFD's own patch series over its upstream
+  # base revision; restore the locked tree before any build reads it.
+  if [[ -f "$repo_root/scripts/build/sparkinfer-patches.py" &&
+        -f "$repo_root/third_party/sparkinfer.lock.json" ]]; then
+    python3 "$repo_root/scripts/build/sparkinfer-patches.py" apply \
+      --source "$repo_root/third_party/sparkinfer" \
+      --lock "$repo_root/third_party/sparkinfer.lock.json"
+  fi
+
   [[ -f "$repo_root/third_party/sparkinfer/b12x/__init__.py" ]] ||
     release_die "SparkInfer source is missing; initialize third_party/sparkinfer"
   [[ -f "$repo_root/third_party/xgrammar/include/xgrammar/compiler.h" ]] ||

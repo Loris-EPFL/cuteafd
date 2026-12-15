@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import sys as _sys
 from pathlib import Path as _Path
-_sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
+_sys.path[:0] = [str(_Path(__file__).resolve().parents[2])] + [
+    str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -19,6 +20,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+
+from cuteafd_runtime.exl3_tiers import (
+    resolve_prefill_warp_specialized, tier_tag_for, validate_tiers,
+)
+
+SUPPORTED_TIERS = frozenset({2, 3, 4, 5, 6, 25})
 
 
 def digest(path: Path) -> str:
@@ -93,6 +100,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         meta = json.loads((package / directory / 'v41_exl3.json').read_text())
         if len(meta['bits']) != 2:
             raise ValueError(f'EXL3 packages require two decoder tiers: {directory}')
+        validate_tiers(meta['bits'], SUPPORTED_TIERS, codebook=package_codebook)
+        validate_tiers(variant['bits'], SUPPORTED_TIERS, codebook=package_codebook)
         if meta.get('compute') != manifest['compute']:
             raise ValueError(f'EXL3 variant target differs from package target: {directory}')
         if manifest.get('geometry') not in GEOMETRIES:
@@ -1023,7 +1032,8 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     """Package directory for one tier family and codebook; mirrors the daemon's resolver."""
     if codebook not in ('mcg', 'mul1'):
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
-    tag = ''.join(map(str, bits))
+    validate_tiers(bits, SUPPORTED_TIERS, codebook=codebook)
+    tag = tier_tag_for(bits)
     suffix = '' if codebook == 'mcg' else f'-{codebook}'
     return f'exl3-{geometry}-k{tag}{suffix}'
 
@@ -1278,12 +1288,16 @@ SEGMENT_MAX_ROWS = 8192
 
 
 def segment_export_options(geometry: str, role: str, width: int, *, compact: bool = False,
-                           codebook: str = 'mcg') -> dict | None:
+                           codebook: str = 'mcg', bits=None) -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     if codebook not in ('mcg', 'mul1'):
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    if bits is not None and not resolve_prefill_warp_specialized(bits, True):
+        # Row addresses require the warp-specialized kernel; K2.5 prefill is
+        # cooperative unless CUTEAFD_V41_K25_PREFILL=ws.
+        return None
     if (geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
             or role != 'spark' or compact or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
@@ -1326,6 +1340,7 @@ def build(args: argparse.Namespace) -> None:
     codebook = getattr(args, 'codebook', 'mcg')
     if codebook not in ('mcg', 'mul1'):
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
+    validate_tiers(args.bits, SUPPORTED_TIERS, codebook=codebook)
     validate_destination(args.output)
     geometry = getattr(args, 'geometry', 'dsv4p')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
@@ -1408,6 +1423,10 @@ def build(args: argparse.Namespace) -> None:
                                     and warp_specialized(geometry, args.role, width, capacity)
                                     and (geometry != 'kimik3' or args.role != 'coordinator'
                                          or tuple(args.bits) == (2, 3)))
+                if ws and not resolve_prefill_warp_specialized(args.bits, True):
+                    # K2.5 prefill defaults to the cooperative arm until the WS
+                    # arm is qualified; keep its tile/route recipe cooperative.
+                    ws = False
                 if ws:
                     block = (compact_block if compact_block is not None
                              else ws_route_block(geometry, args.role, width, capacity))
@@ -1463,7 +1482,7 @@ def build(args: argparse.Namespace) -> None:
                     pending.append((width, experts, capacity, topk, dtype, run_options,
                                     destinations, schedule, requested))
             segment_options = segment_export_options(
-                geometry, args.role, width, compact=compact, codebook=codebook)
+                geometry, args.role, width, compact=compact, codebook=codebook, bits=args.bits)
             if segment_options is not None:
                 pending.append((width, experts, SEGMENT_MAX_ROWS, topk, 'bf16', segment_options,
                                 destinations, 'segments', None))
@@ -1600,7 +1619,8 @@ def main() -> None:
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
     create.add_argument('--capacities', default='1,16,80,256,1024,2048,2752,4096')
-    create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
+    create.add_argument('--bits', type=int, nargs='+', default=[3, 4],
+                        help='Two decoder tiers: integer K2..K6 or 25 for K2.5 (MUL1 only)')
     create.add_argument('--codebook', choices=('mcg', 'mul1'), default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')
     create.add_argument('--build-dir', type=Path, required=True)

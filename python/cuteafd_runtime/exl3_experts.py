@@ -42,6 +42,7 @@ from cuteafd_runtime.exl3_quantizer import (
     MIN_NATURAL_ROUTES_PER_EXPERT,
     NATIVE_SOURCE_FORMAT,
 )
+from cuteafd_runtime.exl3_tiers import K25, tier_from_bits_per_weight
 from cuteafd_runtime.native_experts import (
     CHECKPOINT_NATIVE_EXPERT_LAYOUT,
     GPTQMODEL_EXPERT_LAYOUT,
@@ -50,6 +51,29 @@ from cuteafd_runtime.native_experts import (
     replicated_expert_ids,
     tp_intermediate_slice,
 )
+
+
+def _is_k25_value(value: Any) -> bool:
+    try:
+        return tier_from_bits_per_weight(value) == K25
+    except ValueError:
+        return False
+
+
+def _reject_k25_snapshot(quant: dict[str, Any]) -> None:
+    storage = quant.get("tensor_storage")
+    uses_k25 = _is_k25_value(quant.get("bits")) or (
+        isinstance(storage, dict)
+        and any(
+            isinstance(entry, dict) and _is_k25_value(entry.get("bits_per_weight"))
+            for entry in storage.values()
+        )
+    )
+    if uses_k25:
+        raise ValueError(
+            "CUTEAFD Python EXL3 expert loader supports integer MCG snapshots only; "
+            "K2.5 (tier 25 / 40-uint16 trellis, MUL1) snapshots are served by the Rust loader"
+        )
 
 
 SPARKINFER_SOURCE_FORMAT = "exl3_trellis_mcg"
@@ -237,6 +261,8 @@ def validate_exl3_expert_snapshot(
     if raw.get("model_type") != "deepseek_v4":
         raise ValueError(f"expected model_type=deepseek_v4, got {raw.get('model_type')!r}")
     quant = raw.get("quantization_config") or {}
+    if isinstance(quant, dict):
+        _reject_k25_snapshot(quant)
     if is_gptqmodel_native_exl3(quant):
         validate_gptqmodel_native_exl3(quant, model_config=raw)
         validate_gptqmodel_publication(
@@ -514,6 +540,14 @@ def _load_exl3_expert_layer(
     snapshot = validated.path
     config = validated.config
     bits = validated.bits
+    if bits == K25 or (
+        validated.projection_bits
+        and any(_is_k25_value(value) for value in validated.projection_bits.values())
+    ):
+        raise ValueError(
+            "CUTEAFD Python EXL3 expert loader supports integer MCG snapshots only; "
+            "K2.5 (tier 25 / 40-uint16 trellis, MUL1) snapshots are served by the Rust loader"
+        )
     tp_slice = tp_intermediate_slice(
         config.intermediate_size,
         tp_rank,

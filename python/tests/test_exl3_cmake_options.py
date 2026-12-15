@@ -186,6 +186,36 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
         self.assertIn('--require-layout rtx-tp1,rtx-tp2', rules)
         self.assertNotIn('--profile tp2-', rules)
 
+    def test_v41_k25_k2h3_mul1_entry_exports_tier_25_package(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'CMakeLists.txt').write_text(harness('121'))
+            result = self.cmake(root, root / 'build',
+                                ['-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2h3-mul1'])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rules = (root / 'build/build.ninja').read_text()
+            self.assertIn('--geometry v41', rules)
+            self.assertIn('--bits 25 3', rules)
+            self.assertIn('--codebook mul1', rules)
+            self.assertIn('--require-layout tp2-rank0,tp2-rank1', rules)
+            self.assertIn('--profile tp2-width1152', rules)
+            self.assertIn('--compact-companions', rules)
+            self.assertIn('exl3-v41-k2h3-mul1/manifest.json', rules)
+            self.assertIn('exl3_exports/v41-k2h3-mul1', rules)
+            stamp = (root / 'build/exl3_v41_k2h3_mul1_config.stamp').read_text()
+            self.assertIn('tiers=25;3', stamp)
+            self.assertTrue(stamp.endswith('|codebook=mul1\n'))
+        for invalid, message in (
+                ('v41:exl3-k2h3', 'K2.5 (2h) requires -mul1'),
+                ('v41:exl3-k2h3-mcg', 'EXL3 expert family'),
+                ('v41:exl3-k32h-mul1', 'ascend by real bits'),
+                ('v41:exl3-k2h2-mul1', 'ascend by real bits'),
+        ):
+            with self.subTest(invalid=invalid):
+                result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
+                self.assertNotEqual(result.returncode, 0, invalid)
+                self.assertIn(message, result.stderr)
+
     def test_kimi_only_declares_qualified_roles(self):
         for architecture, layouts in (('120', ['rtx-tp1', 'rtx-tp2']),
                                       ('121', [f'tp{world}-rank{rank}' for world in (6, 7, 8) for rank in range(world)])):

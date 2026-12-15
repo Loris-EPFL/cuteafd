@@ -872,9 +872,11 @@ def _export_exl3(extra, output, compute=None):
                            dtype, **{**options, **schedule_options})
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
+            segment_kwargs = {'codebook': codebook} if codebook != 'mcg' else {}
+            if 'bits' in inspect.signature(package.segment_export_options).parameters:
+                segment_kwargs['bits'] = bits
             options = package.segment_export_options(
-                geometry, role, width, compact=compact,
-                **({'codebook': codebook} if codebook != 'mcg' else {}))
+                geometry, role, width, compact=compact, **segment_kwargs)
             if options is not None:
                 recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments',
                                       width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,

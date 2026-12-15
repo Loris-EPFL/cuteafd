@@ -317,6 +317,12 @@ impl Manifest {
     }
     fn validate_native_contract(&self) -> Result<()> {
         self.codebook()?;
+        for bit in &self.bits {
+            ensure!((2..=6).contains(bit) || *bit == cuteafd_loader::K25,
+                "unsupported EXL3 tier K{bit}");
+            ensure!(*bit != cuteafd_loader::K25 || self.codebook.as_deref() == Some("mul1"),
+                "EXL3 K2.5 requires the MUL1 codebook");
+        }
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
@@ -696,6 +702,7 @@ impl<'a> Exl3Modules<'a> {
                         .eq(meta.bits.iter().copied()),
                 "EXL3 binary/manifest mismatch"
             );
+            info.validate_codebook(meta.codebook()? == cuteafd_loader::Exl3Codebook::Mul1)?;
             let output_dtype = match info.output_element_bytes {
                 2 => ("bf16", "torch.bfloat16"),
                 4 => ("fp32", "torch.float32"),
@@ -1373,6 +1380,51 @@ mod tests {
             let error = arena.validate_stream(device, stream).unwrap_err();
             assert!(matches!(error.downcast_ref::<SharedWorkspaceError>(), Some(SharedWorkspaceError::ExecutionOwner)));
         }
+    }
+
+    #[test]
+    fn k25_manifest_accepts_mul1_only_and_matches_residency() -> Result<()> {
+        use cuteafd_loader::{Exl3Codebook, V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        let geometry = cuteafd_core::ExpertGeometry::GLM5;
+        let root = tempfile::tempdir()?;
+        let mut layout = V41Exl3Residency {
+            layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
+            codebook: Exl3Codebook::Mul1,
+            intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
+            tiers: vec![25, 3], projection_counts: vec![], loads: vec![],
+            unit_map: None,
+            buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(),
+                bytes: 3 * geometry.experts as usize * 2 * 4,
+                initial_words: vec![0; 3 * geometry.experts as usize * 2] }],
+        };
+        let metadata = |bits: serde_json::Value, codebook: Option<&str>| serde_json::json!({
+            "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"bf16", "sparkinfer_revision":"test",
+            "hidden":geometry.hidden,"intermediate":384,"experts":geometry.experts,"capacity":16,
+            "top_k":geometry.topk,"bits":bits,"codebook":codebook,
+            "swiglu_limit":geometry.swiglu_limit(),
+            "direct":false,"sms":48,"blocks_per_sm":1,"buffers":{},"objects":[],
+            "descriptor_rows":3,"native_info_version":2,
+            "trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
+        });
+        let path = root.path().join("v41_exl3.json");
+        std::fs::write(&path, serde_json::to_vec(&metadata(serde_json::json!([25, 3]), Some("mul1")))?)?;
+        Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
+        let parsed: Manifest = serde_json::from_value(metadata(serde_json::json!([25, 3]), Some("mul1")))?;
+        parsed.validate_native_contract()?;
+        for bad in [
+            metadata(serde_json::json!([25, 3]), Some("mcg")),
+            metadata(serde_json::json!([25, 3]), None),
+            metadata(serde_json::json!([25]), Some("mcg")),
+            metadata(serde_json::json!([7, 3]), Some("mul1")),
+        ] {
+            assert!(serde_json::from_value::<Manifest>(bad).unwrap().validate_native_contract().is_err());
+        }
+        std::fs::write(&path, serde_json::to_vec(&metadata(serde_json::json!([25, 3]), Some("mcg")))?)?;
+        assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
+        layout.codebook = Exl3Codebook::Mcg;
+        std::fs::write(&path, serde_json::to_vec(&metadata(serde_json::json!([25, 3]), Some("mul1")))?)?;
+        assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
+        Ok(())
     }
 
     #[test]

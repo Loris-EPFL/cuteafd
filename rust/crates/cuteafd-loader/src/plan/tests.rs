@@ -2641,10 +2641,11 @@ fn malformed_trellis_and_scales_name_the_tensor() {
     assert_eq!((good.encoding, good.logical.clone()), (Encoding::Exl3 { bits: 3 }, vec![32, 64]));
     // exllamav3 writes a scalar MCG marker, other exporters a one-element vector.
     assert_eq!(exl3(("I16", &[4, 2, 48]), &[64], &[1]).unwrap(), good);
-    let cases: [(Result<QuantOperand, Malformed>, &str, &str); 10] = [
+    let cases: [(Result<QuantOperand, Malformed>, &str, &str); 11] = [
         (exl3(("I16", &[4, 96]), &[64], &[]), "p.trellis", "rank 2"),
         (exl3(("I32", &[4, 2, 48]), &[64], &[]), "p.trellis", "dtype i32"),
-        (exl3(("I16", &[4, 2, 40]), &[64], &[]), "p.trellis", "not 16 x bits"),
+        (exl3(("I16", &[4, 2, 40]), &[64], &[]), "p.trellis", "requires the MUL1 codebook"),
+        (exl3(("I16", &[4, 2, 44]), &[64], &[]), "p.trellis", "not 16 x bits"),
         (exl3(("I16", &[4, 2, 48]), &[48], &[]), "p.suh", "expected f16 [64]"),
         (exl3(("I16", &[4, 2, 48]), &[64], &[2]), "p.mcg", "expected i32 [] or [1]"),
         (detect_group("p", &[("trellis", "I16", &[4, 2, 48]), ("suh", "F16", &[64]), ("svh", "F16", &[32])]),
@@ -2663,6 +2664,9 @@ fn malformed_trellis_and_scales_name_the_tensor() {
         assert_eq!(error.tensor, tensor, "{error}");
         assert!(error.reason.contains(reason), "{error}");
     }
+    let mul1_k25 = detect_group("p", &[("trellis", "I16", &[4, 2, 40]), ("suh", "F16", &[64]),
+        ("svh", "F16", &[32]), ("mul1", "I32", &[])]).unwrap();
+    assert_eq!((mul1_k25.encoding, mul1_k25.logical.clone()), (Encoding::Exl3 { bits: 25 }, vec![32, 64]));
     // Scales: a grid that tiles neither axis, an MXFP4 grid that does not divide K, a BF16 weight with a scale.
     let bad_fp8 = detect_group("w", &[("weight", "F8_E4M3", &[256, 256]), ("weight_scale_inv", "F32", &[2, 3])]);
     assert_eq!(bad_fp8.unwrap_err().tensor, "w.weight_scale_inv");
@@ -5859,6 +5863,61 @@ fn v41_hybrid_exl3_plans_two_spark_tp2() {
         vec!["tp2-rank0/m1".to_string(), "tp2-rank1/m1".to_string()]);
     assert!(deployment.artifact_requirements.spark_tp_role.is_none());
     assert!(deployment.executable, "{}", render(&report));
+}
+
+/// Mia's native 2.9 bpw layout: layers 0-17 and 26-39 K3, layers 18-25 K2.5.
+/// The checkpoint is one `[25, 3]` decoder family: every routed operand
+/// (including the K3 layers) admits the single `exl3-v41-k2h3-mul1` recipe.
+#[test]
+fn v41_k25_hybrid_plans_one_k2h3_mul1_family() {
+    let dir = tempfile::tempdir().unwrap();
+    write_v41_k25_snapshot(dir.path());
+    write_v41_workspaces(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let budget = 160 << 30;
+    let options = PlanOptions { layout: Some(layout::LayoutOptions {
+        host_memory: Some(crate::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30),
+            ..crate::plan::testing::SimulatedHost::raptor() }.host_ram),
+        rtx_bytes: vec![31 << 30],
+        spark_allocation_budget_bytes: Some(budget),
+        workspace_manifest: v41_workspace(dir.path()),
+        onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+        context_tokens: 262_144,
+        ..Default::default() }), ..sparks(2) };
+    let report = input.plan_spark_count(&options, 2, Some(2)).unwrap();
+    assert!(report.executable(), "{}", render(&report));
+    assert_eq!(report.experts.as_ref().unwrap().package,
+        "v41:exl3-k2h3-mul1 (expertd-native)");
+    assert_eq!(report.spark_expert_layers(), (0..40).collect::<Vec<u32>>());
+    let catalog = input.expert_catalog().unwrap();
+    let manifest = catalog.exl3().unwrap();
+    assert_eq!(manifest.decoder_tiers(), &[25, 3]);
+    assert_eq!(manifest.package_name("v41"), "exl3-v41-k2h3-mul1");
+    for layer in 0..40usize {
+        let name = format!("layers.{layer}.ffn.experts.0.w1");
+        let expected = if (18..=25).contains(&layer) { 25 } else { 3 };
+        assert_eq!(manifest.projections[&name].bits, expected, "layer {layer}");
+    }
+    let checkpoint = Checkpoint::open(dir.path()).unwrap();
+    let recipe = crate::plan::experts::checkpoint_spark_recipe(&checkpoint, 2, &(0..40).collect::<Vec<_>>())
+        .unwrap();
+    let expected = crate::plan::experts::spark_recipe("v41:exl3-k2h3-mul1", 2304, 2).unwrap();
+    assert_eq!(recipe, expected);
+    // A hosted subset containing only K3 layers still selects the
+    // checkpoint-wide K2.5/K3 package.
+    assert_eq!(crate::plan::experts::checkpoint_spark_recipe(&checkpoint, 2, &(0..18).collect::<Vec<_>>())
+        .unwrap(), expected);
+    // An all-K3 checkpoint remains the existing k23 package.
+    let k3 = tempfile::tempdir().unwrap();
+    write_v41_exl3_snapshot(k3.path(), 3);
+    let k3 = Checkpoint::open(k3.path()).unwrap();
+    assert_eq!(crate::plan::experts::checkpoint_spark_recipe(&k3, 2, &(0..40).collect::<Vec<_>>())
+        .unwrap(), crate::plan::experts::spark_recipe("v41:exl3-k23-mul1", 2304, 2).unwrap());
+    use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
+    let deployment_options = DeploymentOptions { rtx_gpus: 1, ..Default::default() };
+    let deployment = DeploymentSpec::from_report(&report, &deployment_options).unwrap();
+    assert_eq!(deployment.artifact_requirements.spark_packages["exl3/exl3-v41-k2h3-mul1"],
+        vec!["tp2-rank0/m1".to_string(), "tp2-rank1/m1".to_string()]);
 }
 
 /// RTX-resident EXL3 layers price from the same manifest arenas, and their

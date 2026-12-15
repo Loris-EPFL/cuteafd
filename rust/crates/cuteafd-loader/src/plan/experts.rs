@@ -259,9 +259,25 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     let (family, format) = key.split_once(':').ok_or_else(|| SparkRecipeRefusal::UnknownPackage(package.into()))?;
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
-    let exl3 = exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
-        && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
-        && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
+    let exl3 = exl3_tiers.is_some_and(|tiers| {
+        let mut parsed = Vec::new();
+        let mut chars = tiers.chars().peekable();
+        while let Some(tier) = chars.next() {
+            if tier == '2' && chars.peek() == Some(&'h') {
+                chars.next();
+                parsed.push(crate::K25);
+            } else if ('2'..='6').contains(&tier) {
+                parsed.push(tier as usize - '0' as usize);
+            } else {
+                return false;
+            }
+        }
+        if parsed.contains(&crate::K25) {
+            parsed == [crate::K25, 3]
+        } else {
+            (1..=2).contains(&parsed.len()) && (parsed.len() == 1 || parsed[0] != parsed[1])
+        }
+    })
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
             // V4.1 Flash's hybrid checkpoint ships MUL1 routed experts only.
             || (matches!(family, "v41" | "hy4f" | "hy4") && format.ends_with("-mul1"))
@@ -657,6 +673,11 @@ mod tests {
         // The codebook suffix is part of the contract: no plain K2/K3 name exists.
         assert!(spark_recipe("v41:exl3-k23", 2304, 2).is_err());
         assert_eq!(spark_worlds("v41:exl3-k23-mul1", 2304), [2]);
+        // Mia 2.9 bpw's K2.5/K3 pair renders 25 as "2h".
+        assert!(spark_recipe("v41:exl3-k2h3-mul1", 2304, 2).is_ok());
+        assert!(spark_recipe("v41:exl3-k2h3", 2304, 2).is_err());
+        assert_eq!(spark_worlds("v41:exl3-k2h3-mul1", 2304), [2]);
+        assert!(spark_recipe("v41:exl3-k2h4-mul1", 2304, 2).is_err());
         assert!(spark_worlds("dsv4f:exl3-k23", 2048).is_empty());
         assert_eq!(spark_worlds("v41:mxfp4", 2304), [2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(spark_worlds("v41:nvfp4", 2304), [2, 3, 4, 6]);

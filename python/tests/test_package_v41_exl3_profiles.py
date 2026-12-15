@@ -131,6 +131,67 @@ class PackageProfileTests(unittest.TestCase):
                 if prefill:
                     self.assertEqual(variant['tile'], [64, 192, 64, 256])
 
+    def test_v41_hybrid_k25_package_name_build_and_mul1_contract(self):
+        """K2.5 renders 2h: [25,3] -> exl3-v41-k2h3-mul1, MUL1 only."""
+        self.assertEqual(package.package_name('v41', [25, 3], 'mul1'), 'exl3-v41-k2h3-mul1')
+        self.assertEqual(package.package_name('v41', [2, 3], 'mul1'), 'exl3-v41-k23-mul1')
+        with self.assertRaisesRegex(ValueError, 'requires the mul1 codebook'):
+            package.package_name('v41', [25, 3])
+        with self.assertRaisesRegex(ValueError, 'ascending'):
+            package.package_name('v41', [3, 25], 'mul1')
+        self.assertIsNotNone(package.segment_export_options(
+            'v41', 'spark', 1152, codebook='mul1', bits=[2, 3]))
+        self.assertIsNone(package.segment_export_options(
+            'v41', 'spark', 1152, codebook='mul1', bits=[25, 3]))
+        with patch.dict('os.environ', {'CUTEAFD_V41_K25_PREFILL': 'ws'}):
+            self.assertIsNotNone(package.segment_export_options(
+                'v41', 'spark', 1152, codebook='mul1', bits=[25, 3]))
+        capacities = (1, 1024)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'mcg').mkdir()
+            with self.assertRaisesRegex(ValueError, 'requires the mul1 codebook'):
+                self.build_fixture(root / 'mcg', 'spark', (25, 3), geometry='v41', codebook='mcg',
+                                   capacities=(1,), require=('tp2-rank0', 'tp2-rank1'),
+                                   profiles=('tp2-width1152',))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            out, manifest, calls, _ = self.build_fixture(
+                root, 'spark', (25, 3), geometry='v41', codebook='mul1',
+                capacities=capacities, require=('tp2-rank0', 'tp2-rank1'),
+                profiles=('tp2-width1152',))
+            self.assertEqual(len(calls), len(capacities))
+            for variant in manifest['variants']:
+                self.assertEqual(variant['bits'], [25, 3], variant['directory'])
+                self.assertEqual(variant['codebook'], 'mul1')
+                # K2.5 prefill defaults to the cooperative arm.
+                self.assertFalse(variant.get('warp_specialized', False), variant['directory'])
+            with patch.dict('os.environ', {'CUTEAFD_V41_K25_PREFILL': 'ws'}):
+                with tempfile.TemporaryDirectory() as ws_dir:
+                    _, ws_manifest, _, _ = self.build_fixture(
+                        Path(ws_dir), 'spark', (25, 3), geometry='v41', codebook='mul1',
+                        capacities=capacities, require=('tp2-rank0', 'tp2-rank1'),
+                        profiles=('tp2-width1152',))
+                    for variant in ws_manifest['variants']:
+                        self.assertEqual(variant.get('warp_specialized', False),
+                                         variant['capacity'] > 80)
+            # Re-signing the package as MCG must fail the MUL1-only K2.5 gate.
+            manifest_path = out / 'manifest.json'
+            manifest = json.loads(manifest_path.read_text())
+            manifest.pop('codebook', None)
+            for variant in manifest['variants']:
+                variant.pop('codebook', None)
+                meta_path = out / variant['directory'] / 'v41_exl3.json'
+                meta = json.loads(meta_path.read_text())
+                meta.pop('codebook', None)
+                meta_path.write_text(json.dumps(meta))
+                name = str(meta_path.relative_to(out))
+                manifest['files'][name] = {'bytes': meta_path.stat().st_size,
+                                           'sha256': package.digest(meta_path)}
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, 'requires the mul1 codebook'):
+                package.verify(out)
+
     def test_muse_spark_policy_only_changes_qualified_exact_cells(self):
         qualified = {(1024, 1024): (64, (64, 256, 64, 256)),
             (896, 256): (64, (64, 128, 64, 256)),

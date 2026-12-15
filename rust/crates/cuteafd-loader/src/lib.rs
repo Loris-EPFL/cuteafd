@@ -25,6 +25,7 @@ pub use families::deepseek_v41::v41_hot_experts::{HotExpertSet, HotLayer, HotPro
 pub use families::deepseek_v41::v41_exl3::{V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection,
     V41Exl3ProjectionKind};
 pub use formats::exl3_storage::Exl3Codebook;
+pub use formats::exl3_tiers::{is_half, is_tier, k2, tier_digits, tier_tag, tile_bytes, tile_u16, K25};
 pub use families::deepseek_v41::v41_nvfp4::{
     is_v41_nvfp4_publication, read_v41_nvfp4_contract, V41Nvfp4Contract, V41Nvfp4ExpertLayout,
 };

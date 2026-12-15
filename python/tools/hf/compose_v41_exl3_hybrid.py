@@ -32,6 +32,11 @@ import sys
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from cuteafd_runtime.exl3_tiers import (  # noqa: E402
+    K25, tier_from_bits_per_weight, tier_from_trellis_last_dim,
+)
+
 ROUTED = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.w([123])\.(weight|scale)$")
 EXL3_EXPERT = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.w([123])\.(trellis|suh|svh|mul1)$")
 ENGRAM = re.compile(r"^layers\.\d+\.engram\.embed\.(weight|scale)$")
@@ -237,10 +242,19 @@ def compose(a):
     # maps attention, shared experts, indexers, head and MTP modules; the hybrid only carries the routed
     # backbone experts, so the map keeps exactly those.
     storage = quant.get("tensor_storage")
+    keep_half_int = getattr(a, "keep_half_int", False)
+    if keep_half_int and storage is None:
+        raise SystemExit("--keep-half-int requires quantization_config.json tensor_storage")
     if storage is not None:
         keep = re.compile(r"^layers\.(\d+)\.ffn\.experts\.\d+\.w[123]$")
         pruned = {k: v for k, v in storage.items() if (m := keep.match(k)) and int(m.group(1)) < layers}
-        if len(pruned) != len(storage):
+        if keep_half_int:
+            if len(pruned) != 3 * experts * layers:
+                raise SystemExit(f"module map keeps {len(pruned)} routed experts, expected {3 * experts * layers}")
+            declare_half_int_storage(mia, mia_names, pruned, keep, experts, layers)
+            quant["tensor_storage"] = pruned
+            quant_json = json.dumps(quant, separators=(",", ":")).encode()
+        elif len(pruned) != len(storage):
             if len(pruned) != 3 * experts * layers:
                 raise SystemExit(f"module map keeps {len(pruned)} routed experts, expected {3 * experts * layers}")
             quant["tensor_storage"] = pruned
@@ -298,6 +312,68 @@ def compose(a):
     return rev
 
 
+def declare_half_int_storage(mia, mia_names, storage, module_pattern, experts, layers):
+    """Keep native K2.5 shards and declare tier 25 for their storage entries.
+
+    Every routed module's header tier (40 uint16 -> 25, only with .mul1) must
+    match the storage map; the composer writes canonical integer tier 25 for
+    K2.5 modules and requires at least one such module for --keep-half-int.
+    """
+    headers = {}
+
+    def meta_for(module):
+        name = module + ".trellis"
+        shard = mia_names.get(name)
+        if shard is None:
+            raise SystemExit(f"routed module {module} has no trellis in the EXL3 index")
+        if shard not in headers:
+            headers[shard] = tensors_of(read_header(mia, shard)[1])
+        meta = headers[shard].get(name)
+        if not isinstance(meta, dict) or not isinstance(meta.get("shape"), list) or len(meta["shape"]) != 3:
+            raise SystemExit(f"{shard} has no 3-D trellis header for {name}")
+        return meta, shard
+
+    layer_tiers = {}
+    half_modules = 0
+    for module, entry in storage.items():
+        if not isinstance(entry, dict):
+            raise SystemExit(f"storage entry for {module} is not an object")
+        match = module_pattern.match(module)
+        if match is None:
+            raise SystemExit(f"storage entry {module} is not a routed expert projection")
+        layer = int(match.group(1))
+        meta, shard = meta_for(module)
+        last_dim = meta["shape"][2]
+        if not isinstance(last_dim, int):
+            raise SystemExit(f"{shard} {module}.trellis shape {meta['shape']} has a non-integer last dimension")
+        mul1 = (module + ".mul1") in mia_names
+        try:
+            tier = tier_from_trellis_last_dim(last_dim, mul1=mul1)
+        except ValueError as error:
+            raise SystemExit(f"{module}: {error}") from error
+        if "bits_per_weight" not in entry:
+            raise SystemExit(f"storage entry for {module} lacks bits_per_weight")
+        try:
+            declared = tier_from_bits_per_weight(entry["bits_per_weight"])
+        except ValueError as error:
+            raise SystemExit(f"storage entry for {module}: {error}") from error
+        if declared != tier:
+            raise SystemExit(
+                f"storage entry for {module} declares bits_per_weight {entry['bits_per_weight']!r} "
+                f"but its trellis header is tier {tier}"
+            )
+        layer_tiers.setdefault(layer, set()).add(tier)
+        if tier == K25:
+            entry["bits_per_weight"] = K25
+            half_modules += 1
+    nonuniform = {layer: sorted(tiers) for layer, tiers in layer_tiers.items() if len(tiers) > 1}
+    if nonuniform:
+        raise SystemExit(f"routed layer tiers are not uniform per layer: {nonuniform}")
+    if half_modules == 0:
+        raise SystemExit("--keep-half-int requires K2.5 (40-uint16 .mul1) routed trellis tensors")
+    return half_modules
+
+
 def build_stub(mia, shard, dest, wanted):
     if dest.exists():
         return
@@ -339,6 +415,8 @@ def main():
     p.add_argument("--official-dir", help="local official snapshot (instead of the hub)")
     p.add_argument("--reuse-dir", help="earlier snapshot of the same official revision whose dense shards are reused when their size matches")
     p.add_argument("--engram-dir", help="directory with the official Engram shards (coordinator role)")
+    p.add_argument("--keep-half-int", action="store_true",
+                   help="Keep native K2.5 (40-uint16 .mul1) routed shards unconverted and declare tier 25 in the storage map")
     a = p.parse_args()
     if a.role == "coordinator" and not a.engram_dir:
         p.error("--engram-dir is required for the coordinator role")

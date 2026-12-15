@@ -1,0 +1,2343 @@
+diff --git a/b12x/_lib/intrinsics.py b/b12x/_lib/intrinsics.py
+index 301228f2..959f1c03 100644
+--- a/b12x/_lib/intrinsics.py
++++ b/b12x/_lib/intrinsics.py
+@@ -6801,6 +6801,9 @@ _TRELLIS_MCG = 0xCBAC1FED  # codebook.cuh:39  MCG multiplier (cb==1)
+ _TRELLIS_MASK = 0x8FFF8FFF  # codebook.cuh:41  lop3 operand b
+ _TRELLIS_OR = 0x3B603B60  # codebook.cuh:41  lop3 operand c; immLut 0x6a == (a & b) ^ c
+ _TRELLIS_MUL1 = 0x83DCD12D  # codebook.cuh:107  MUL1 multiplier (cb==2/3)
++# K2.5 (bits == 25) MUL1 four-weight groups: shift of each window from the
++# group's newest window (bit 0) for index & 3 = 0, 1, 2, 3.
++_TRELLIS_K25_GROUP_SHIFTS = (8, 5, 3, 0)
+ 
+ 
+ def _trellis_mcg_asm_constants(asm: str) -> str:
+@@ -6917,10 +6920,12 @@ def packed_dequant_trellis_mul1_to_half2x4(
+ 
+     Match codebook.cuh's byte sum and FP16 FMA, not an FP32 approximation.
+     K2--K5 take two four-weight windows; K6 takes aligned low/high words.
++    K2.5 (bits == 25) also takes two four-weight windows: each 24-bit group
++    has the newest window at bit 0 and older windows at offsets 8/5/3 bits.
+     """
+     bits = int(bits)
+-    if bits not in (1, 2, 3, 4, 5, 6):
+-        raise ValueError("MUL1 supports only K1--K6")
++    if bits not in (1, 2, 3, 4, 5, 6, 25):
++        raise ValueError("MUL1 supports only K1--K6 and K2.5 (25)")
+     if bits == 4:
+         lines = [
+             "shr.u32 s4a, $4, 4;",
+@@ -6934,6 +6939,12 @@ def packed_dequant_trellis_mul1_to_half2x4(
+             "prmt.b32 w1, $5, 0, 0x4421;",
+             "prmt.b32 w0, s4b, 0, 0x4421;",
+         ]
++    elif bits == 25:
++        lines = []
++        for index in range(8):
++            source = "$5" if index < 4 else "$4"
++            shift = _TRELLIS_K25_GROUP_SHIFTS[index & 3]
++            lines.append(f"bfe.u32 w{index}, {source}, {shift}, 16;")
+     else:
+         lines = []
+         for index in range(8):
+@@ -8080,8 +8091,14 @@ def packed_dequant_trellis_to_half2x4(
+     keeps the same immediate shifts as exl3's templated dq4/dq8 implementations.
+     The caller supplies independently valid four-weight windows for 5/6 bpw,
+     whose full eight-weight span can cross three ring words.
++    K2.5 (bits == 25) is MUL1-only and rejected here.
+     """
+     bits = int(bits)
++    if bits == 25:
++        raise ValueError(
++            "K2.5 trellis (bits=25) requires the MUL1 codebook; "
++            "the MCG decoder supports only K1--K6"
++        )
+     if bits not in (1, 2, 3, 4, 5, 6):
+         raise ValueError(
+             f"unsupported trellis bitrate {bits}; expected 1, 2, 3, 4, 5, or 6"
+diff --git a/b12x/moe/_shared/kernels/trellis_materialize.py b/b12x/moe/_shared/kernels/trellis_materialize.py
+index dea13a7a..3ade5206 100644
+--- a/b12x/moe/_shared/kernels/trellis_materialize.py
++++ b/b12x/moe/_shared/kernels/trellis_materialize.py
+@@ -33,12 +33,18 @@ from b12x._lib.intrinsics import (
+ )
+ from b12x._lib.quant.sqg_e4m3 import sqg_xor_cheb_t12_lut
+ from b12x._lib.utils import current_cuda_stream
++from b12x.moe._shared.kernels.trellis_ring import TRELLIS_BITS_K25
+ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
+     _w4a8_had128_quad,
+     _w4a8_trellis_decode_both,
+     _w4a8_trellis_lane_geom,
+ )
+ 
++_K25_UNSUPPORTED = (
++    "K2.5 (TRELLIS_BITS_K25=25) is MUL1-only; coupled uniform "
++    "materialization decodes the SQG-E4M3 K2/K3 path and does not support K2.5"
++)
++
+ 
+ _TILE = 128
+ _TILE16 = _TILE // 16
+@@ -118,6 +124,8 @@ class CoupledUniformMaterializer:
+         self.joined_upstream = bool(joined_upstream)
+         if self.experts <= 0:
+             raise ValueError("experts must be positive")
++        if self.bits == TRELLIS_BITS_K25:
++            raise ValueError(_K25_UNSUPPORTED)
+         if self.bits not in (2, 3):
+             raise ValueError("uniform materialization supports K2 or K3")
+         if self.k <= 0 or self.k % _TILE or self.n <= 0 or self.n % _TILE:
+@@ -730,6 +738,10 @@ def prepare_coupled_uniform_materializer_inputs(
+     if any(not bool(value.coupled_hadamard) for value in values):
+         raise ValueError("materializer inputs require coupled-Hadamard extents")
+     bits = int(lower.trellis_bits)
++    if bits == TRELLIS_BITS_K25 or any(
++        int(value.trellis_bits) == TRELLIS_BITS_K25 for value in values
++    ):
++        raise ValueError(_K25_UNSUPPORTED)
+     if bits not in (2, 3) or any(int(value.trellis_bits) != bits for value in values):
+         raise ValueError("materializer inputs require matching uniform K2 or K3 extents")
+     experts = int(lower.num_experts)
+diff --git a/b12x/moe/_shared/kernels/trellis_ring.py b/b12x/moe/_shared/kernels/trellis_ring.py
+index c9f63167..3ce8d86e 100644
+--- a/b12x/moe/_shared/kernels/trellis_ring.py
++++ b/b12x/moe/_shared/kernels/trellis_ring.py
+@@ -15,6 +15,49 @@ import cutlass
+ import cutlass.cute as cute
+ from cutlass.cutlass_dsl import Int32
+ 
++# Half-integer tier. Every ``bits`` argument, manifest entry and descriptor tier
++# that names an integer K (1..6) also accepts ``TRELLIS_BITS_K25`` for K = 2.5
++# (MUL1 codebook only). The tile is still 256 weights in a ring, but weight ``i``
++# consumes D(i) = 2 + (i & 1) new bits (ExLlamaV3 ``frac_k``: KA = 2,
++# MASK = 0xAAAA), so a tile is 640 bits = 20 uint32 = 80 bytes, and the 16-bit
++# window of weight ``i`` ends at ring bit end(i) = (i >> 1) * 5 + (2 + 3 * (i & 1)).
++TRELLIS_BITS_K25 = 25
++
++
++def trellis_is_half(bits: int) -> bool:
++    return int(bits) == TRELLIS_BITS_K25
++
++
++def trellis_k2(bits: int) -> int:
++    """Doubled bits per weight: 2 * K, and 5 for the K2.5 tier."""
++    return 5 if trellis_is_half(bits) else 2 * int(bits)
++
++
++def trellis_actual_bits(bits: int) -> float:
++    return trellis_k2(bits) / 2.0
++
++
++def trellis_tile_u32(bits: int) -> int:
++    """uint32 words of one 256-weight ring (8 * K for integer K, 20 for K2.5)."""
++    return 4 * trellis_k2(bits)
++
++
++def trellis_tile_bytes(bits: int) -> int:
++    """Bytes of one 16x16 tile (32 * K for integer K, 80 for K2.5)."""
++    return 16 * trellis_k2(bits)
++
++
++def trellis_group_shift(bits: int) -> int:
++    """Bits between the newest windows of two consecutive four-weight groups."""
++    return 2 * trellis_k2(bits)
++
++
++def trellis_window_end(p: int, bits: int) -> int:
++    """Host model: ring bit one past the last bit of weight ``p``'s window, before ring wrap."""
++    if trellis_is_half(bits):
++        return (p >> 1) * 5 + 2 + 3 * (p & 1)
++    return (p + 1) * int(bits)
++
+ 
+ @cute.jit
+ def trellis256_lane_geom_bits(
+@@ -31,12 +74,19 @@ def trellis256_lane_geom_bits(
+     ``i2 - i0`` before ring wrap-around.
+     """
+ 
+-    bits_i32 = Int32(int(bits))
+-    ring_u32 = Int32(8 * int(bits))
++    ring_u32 = Int32(trellis_tile_u32(int(bits)))
+     t_offset = Int32(8) * lane + Int32(weight_offset)
+-    b1 = (t_offset + Int32(257)) * bits_i32
+-    b0 = b1 - Int32(16)
+-    b2 = b1 + Int32((int(weight_count) - 1) * int(bits))
++    if cutlass.const_expr(trellis_is_half(int(bits))):
++        # end(p) = (p >> 1) * 5 + 2 + 3 * (p & 1); one full ring (640 bits) keeps it positive.
++        last = t_offset + Int32(int(weight_count) - 1)
++        b1 = (t_offset >> Int32(1)) * Int32(5) + Int32(2) + Int32(3) * (t_offset & Int32(1)) + Int32(640)
++        b0 = b1 - Int32(16)
++        b2 = (last >> Int32(1)) * Int32(5) + Int32(2) + Int32(3) * (last & Int32(1)) + Int32(640)
++    else:
++        bits_i32 = Int32(int(bits))
++        b1 = (t_offset + Int32(257)) * bits_i32
++        b0 = b1 - Int32(16)
++        b2 = b1 + Int32((int(weight_count) - 1) * int(bits))
+     i0 = b0 >> Int32(5)
+     i2 = (b2 - Int32(1)) >> Int32(5)
+     ia = i0 - ring_u32 * (i0 >= ring_u32).to(Int32)
+diff --git a/b12x/moe/_shared/kernels/w4a16/kernel.py b/b12x/moe/_shared/kernels/w4a16/kernel.py
+index df15f9f9..6273f975 100644
+--- a/b12x/moe/_shared/kernels/w4a16/kernel.py
++++ b/b12x/moe/_shared/kernels/w4a16/kernel.py
+@@ -107,7 +107,13 @@ from b12x._lib.intrinsics import (
+ )
+ from b12x._lib.quant.sqg_e4m3 import sqg_xor_cheb_t12_lut
+ from b12x.moe._shared.kernels.trellis_ring import (
++    TRELLIS_BITS_K25,
+     trellis256_lane_geom_bits as _trellis_ring_lane_geom_bits,
++    trellis_group_shift,
++    trellis_is_half,
++    trellis_k2,
++    trellis_tile_bytes,
++    trellis_tile_u32,
+ )
+ from b12x.moe._shared.trellis_codebooks import (
+     MCG,
+@@ -200,10 +206,36 @@ _WEIGHT_LAYOUTS = {"packed", "modelopt", "trellis_t256"}
+ _MODEL_OPT_W13_LAYOUTS = {"w13", "w31"}
+ _TRELLIS256_W13_LAYOUTS = {"packed", "trellis_t256_proj"}
+ # Native QSRT t256 tiles contain 256 tail-biting codes at one compile-time
+-# bitrate. Their exact storage is [16*bits] int16 == [8*bits] uint32 per tile.
+-_TRELLIS256_BITS = (2, 3, 4, 5, 6)
++# bitrate. Their exact storage is trellis_tile_u32(bits) uint32 words per
++# tile ([16*bits] int16 == [8*bits] uint32 for integer K; 40 int16 == 20
++# uint32 for K2.5). Tier lists are ascending by real bits (2.5 < 3).
++_TRELLIS256_BITS = (2, 25, 3, 4, 5, 6)
+ _TRELLIS256_CODEBOOKS = {MCG, MUL1, SQG_E4M3, SQG_FP16}
+ _TRELLIS256_DENSE_CODEBOOKS = {MCG, SQG_E4M3, SQG_FP16}
++
++
++def _trellis_planning_bits(bits: int) -> int:
++    """Integer width used by shared-memory planners for a trellis tier.
++
++    K2.5 (tier 25) is conservatively bounded by ceil(2.5) = 3, so its planner
++    footprint matches K3; integer tiers keep max(4, K).
++    """
++    return max(4, (trellis_k2(bits) + 1) // 2)
++
++
++def _validate_trellis256_codebook_bits(codebook: str, bits: int) -> None:
++    """Reject trellis_t256 (codebook, tier) pairs.
++
++    K2.5 (tier 25) is defined only for the MUL1 codebook; every allowed pair
++    is then checked against the shared codebook-bitrate registry.
++    """
++    if trellis_is_half(bits) and codebook != MUL1:
++        raise ValueError(
++            f"trellis_bits={TRELLIS_BITS_K25} (K2.5) requires the mul1 "
++            f"codebook, got {codebook!r}"
++        )
++    validate_codebook_bits(codebook, bits)
++
+ _SQG_XOR_CHEB_T12_LUT_ENTRIES = 1 << 12
+ _SQG_XOR_CHEB_T12_SMEM_REGION_BYTES = _SQG_XOR_CHEB_T12_LUT_ENTRIES
+ _SCALE_FORMATS = {
+@@ -1090,7 +1122,7 @@ class W4A16GemmKernel:
+                     "trellis_t256 bits must be one of "
+                     f"{_TRELLIS256_BITS}, got {trellis_bits}"
+                 )
+-            validate_codebook_bits(trellis_codebook, trellis_bits)
++            _validate_trellis256_codebook_bits(trellis_codebook, trellis_bits)
+             if scale_format != "e4m3_k32":
+                 raise ValueError(
+                     "trellis_t256 W4A16 weights require scale_format='e4m3_k32'"
+@@ -1387,7 +1419,9 @@ class W4A16GemmKernel:
+             scale_format=scale_format,
+             weight_layout=weight_layout,
+             weight_bits=(
+-                max(4, self.trellis_bits) if self.weight_layout_trellis256 else 4
++                _trellis_planning_bits(self.trellis_bits)
++                if self.weight_layout_trellis256
++                else 4
+             ),
+         )
+ 
+@@ -1417,11 +1451,11 @@ class W4A16GemmKernel:
+                 "fused input rotation requires packed whole-tile token-major dual-A "
+                 "Trellis FC1 with 64-wide K tiles, H128-aligned K and 16+ row blocks"
+             )
+-        # Native t256 uses 4*bits bytes per 32 codes;
++        # Native t256 uses 2*k2 bytes per 32 codes (4*K for integer K);
+         # packed/modelopt use 16 bytes for the same logical unit.
+         self.b_unit_bytes = 16
+         if self.weight_layout_trellis256:
+-            self.b_unit_bytes = 4 * self.trellis_bits
++            self.b_unit_bytes = 2 * trellis_k2(self.trellis_bits)
+             if self.weight_layout_trellis256_pair:
+                 if self.trellis_rate_axis == "k":
+                     self.b_unit_bytes = 16
+@@ -1469,7 +1503,9 @@ class W4A16GemmKernel:
+         self.l2_prefetch_k_tiles = min(self.l2_prefetch_k_tiles, self.k_tiles)
+         # One bulk prefetch per K16 row of the tile: its cta_n_blocks Trellis
+         # tiles are contiguous in both the projection-major and packed layouts.
+-        self.l2_prefetch_row_bytes = self.cta_n_blocks * 32 * self.trellis_bits
++        self.l2_prefetch_row_bytes = self.cta_n_blocks * trellis_tile_bytes(
++            self.trellis_bits
++        )
+         # Lane 0 of each warp issues the rows in turn (unrolled): bound it.
+         if self.l2_prefetch_k_tiles * self.cta_k_blocks > self.cta_threads:
+             raise ValueError("L2 prefetch rows exceed 32 per warp")
+@@ -2093,7 +2129,7 @@ class W4A16GemmKernel:
+         route indices. Only cache state changes, never the computed values."""
+         rows = self.l2_prefetch_k_tiles * self.cta_k_blocks
+         warps = self.cta_threads // 32
+-        t256_tile_u32 = 8 * self.trellis_bits
++        t256_tile_u32 = trellis_tile_u32(self.trellis_bits)
+         t256_n16 = self.size_n // 16
+         # Lane 0 of every warp takes rows warp, warp + warps, ...: a bulk
+         # prefetch takes a uniform address, so one active lane per warp keeps
+@@ -4667,7 +4703,9 @@ class W4A16GemmKernel:
+         b = ld_shared_u32(b_region + (tile_base_u32 + ib) * Int32(4))
+         return (
+             self._trellis_funnel256(a, b, s2),
+-            self._trellis_funnel256(a, b, s2 + Int32(4 * int(bits))),
++            self._trellis_funnel256(
++                a, b, s2 + Int32(trellis_group_shift(int(bits)))
++            ),
+         )
+ 
+     @cute.jit
+@@ -4823,7 +4861,7 @@ class W4A16GemmKernel:
+         b_region = (
+             smem_base + Int32(self.sh_b_off * 16) + pipe * Int32(self.b_sh_stage_bytes)
+         )
+-        tile_u32 = 8 * self.trellis_bits
++        tile_u32 = trellis_tile_u32(self.trellis_bits)
+         base_u32 = (kt_local * Int32(self.cta_n_blocks) + Int32(4) * w_n) * Int32(
+             tile_u32
+         )
+@@ -4839,6 +4877,19 @@ class W4A16GemmKernel:
+                 a = cute.arch.shuffle_sync(b, previous_lane)
+                 wa[jj] = b
+                 wb[jj] = (a << Uint32(16)) | (b >> Uint32(16))
++        elif cutlass.const_expr(trellis_is_half(self.trellis_bits)):
++            # K2.5: lane windows stay within two adjacent ring words; win_a
++            # holds weights 4..7 and win_b weights 0..3 (one 4-weight group
++            # per 24-bit region of the merged funnel window).
++            ia, ib, s2, _ = self._trellis256_lane_geom(lane, 0, 8)
++            for jj in cutlass.range_constexpr(4):
++                tbase = base_u32 + Int32(jj * tile_u32)
++                a = ld_shared_u32(b_region + (tbase + ia) * Int32(4))
++                b = ld_shared_u32(b_region + (tbase + ib) * Int32(4))
++                wa[jj] = self._trellis_funnel256(a, b, s2)
++                wb[jj] = self._trellis_funnel256(
++                    a, b, s2 + Int32(trellis_group_shift(self.trellis_bits))
++                )
+         elif cutlass.const_expr(self.trellis_bits <= 4):
+             ia, ib, s2, _ = self._trellis256_lane_geom(lane, 0, 8)
+             for jj in cutlass.range_constexpr(4):
+@@ -4847,7 +4898,7 @@ class W4A16GemmKernel:
+                 b = ld_shared_u32(b_region + (tbase + ib) * Int32(4))
+                 wa[jj] = self._trellis_funnel256(a, b, s2)
+                 wb[jj] = self._trellis_funnel256(
+-                    a, b, s2 + Int32(4 * self.trellis_bits)
++                    a, b, s2 + Int32(trellis_group_shift(self.trellis_bits))
+                 )
+         elif cutlass.const_expr(self.trellis_bits == 5):
+             ib0, ib1, sb, _ = self._trellis256_lane_geom(lane, 0, 4)
+@@ -5389,11 +5440,13 @@ class W4A16GemmKernel:
+                             (t256_in_kt < actual_chunks).to(Int32),
+                         )
+             else:
+-                t256_tile_u32 = 8 * self.trellis_bits
++                t256_tile_u32 = trellis_tile_u32(self.trellis_bits)
+                 t256_expert_u32 = (
+                     (self.size_k // 16) * t256_n16 * t256_tile_u32
+                 )
+-                t256_chunks_per_kt = self.cta_n_blocks * (2 * self.trellis_bits)
++                t256_chunks_per_kt = self.cta_n_blocks * trellis_k2(
++                    self.trellis_bits
++                )
+                 t256_total_chunks = self.cta_k_blocks * t256_chunks_per_kt
+                 if cutlass.const_expr(self.l2_evict_first_b):
+                     b_l2_policy = create_l2_evict_first_policy()
+@@ -6847,6 +6900,9 @@ class W4A16FusedMoeKernel:
+                     "trellis_t256 codebook must be one of "
+                     f"{sorted(_TRELLIS256_CODEBOOKS)}, got {self.trellis_codebook!r}"
+                 )
++            _validate_trellis256_codebook_bits(
++                self.trellis_codebook, self.trellis_bits
++            )
+         self.fc1_trellis_pair_kind = (
+             None
+             if fc1_trellis_pair_kind is None
+@@ -11861,7 +11917,10 @@ def compile_w4a16_gemm(
+     a_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+     if weight_layout == "trellis_t256":
+         b_fake_elements = (
+-            num_experts * (size_k // 16) * (size_n // 16) * (8 * int(trellis_bits))
++            num_experts
++            * (size_k // 16)
++            * (size_n // 16)
++            * trellis_tile_u32(int(trellis_bits))
+         )
+     else:
+         b_fake_elements = num_experts * (size_k // 16) * (size_n // 16 * 32)
+@@ -12040,11 +12099,18 @@ def compile_w4a16_fused_moe(
+             raise ValueError(
+                 f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits}"
+             )
++        _validate_trellis256_codebook_bits(
++            str(trellis_codebook).lower(), trellis_bits
++        )
+     elif trellis_bits != 3:
+         raise ValueError("trellis_bits is only valid for trellis_t256 weights")
+-    # Existing 3-bpw scheduling was conservatively planned as 4 bpw. Keep that
+-    # grid contract stable for D6; widen only the 5/6-bpw specializations.
+-    weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
++    # Existing 3-bpw scheduling was conservatively planned as 4 bpw; K2.5
++    # shares that ceiling; widen only the 5/6-bpw specializations.
++    weight_bits = (
++        _trellis_planning_bits(trellis_bits)
++        if weight_layout == "trellis_t256"
++        else 4
++    )
+     # GATE 5: the PRODUCTION 256-weight-tile fused-megakernel B-staging is now
+     # wired (per-warp native [K/16,N/16,8*bits u32] tile staging + the per-lane
+     # bitrate-specialized read) and ADMITTED at 3 bpw against a full-GEMM
+@@ -14275,7 +14341,9 @@ def _compile_w4a16_gemm_launch(
+     force_tile_config: tuple[int, int] | None = None,
+ ) -> _W4A16GemmLaunch:
+     planner_weight_bits = (
+-        max(4, int(trellis_bits)) if weight_layout == "trellis_t256" else 4
++        _trellis_planning_bits(int(trellis_bits))
++        if weight_layout == "trellis_t256"
++        else 4
+     )
+     if force_tile_config is None:
+         tile_k, tile_n, _, _ = _select_tile_config(
+@@ -14527,6 +14595,7 @@ def _run_trellis256_dense_current_device(
+         raise ValueError(
+             f"prepared dense weight has invalid trellis_bits={trellis_bits}"
+         )
++    _validate_trellis256_codebook_bits(trellis_codebook, trellis_bits)
+     trellis_pair_kind = getattr(prepared_dense, "trellis_pair_kind", None)
+     trellis_rate_axis = getattr(prepared_dense, "trellis_rate_axis", None)
+     if (trellis_pair_kind is None) != (trellis_rate_axis is None):
+@@ -14869,6 +14938,7 @@ def run_w4a16_moe(
+                 "trellis_t256 execution has no decoder for codebook "
+                 f"{trellis_codebook!r}"
+             )
++        _validate_trellis256_codebook_bits(trellis_codebook, trellis_bits)
+         if fc1_trellis_pair_kind is not None:
+             fc1_trellis_pair_kind = str(fc1_trellis_pair_kind).upper()
+             fc2_trellis_pair_kind = str(fc2_trellis_pair_kind).upper()
+diff --git a/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py b/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py
+index 462516f0..d0aed62a 100644
+--- a/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py
++++ b/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py
+@@ -13,6 +13,7 @@ belong to the serving framework; B12X owns only the prepared kernel path.
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass, field, replace
+ from functools import partial
+ from typing import Protocol, Sequence
+@@ -45,6 +46,11 @@ from b12x.moe._shared.trellis_codebooks import (
+     normalize_codebook,
+     validate_codebook_bits,
+ )
++from b12x.moe._shared.kernels.trellis_ring import (
++    trellis_is_half,
++    trellis_k2,
++    trellis_tile_u32,
++)
+ 
+ from .host import (
+     max_packed_route_slots,
+@@ -77,6 +83,47 @@ def _descriptor_bits(route_num_experts: int) -> int:
+     return 9 if int(route_num_experts) <= 512 else 10
+ 
+ 
++K25_PREFILL_ENV = "CUTEAFD_V41_K25_PREFILL"
++
++
++def mixed_trellis_next_bits(bits: int) -> int:
++    """Return the next higher trellis tier after ``bits`` (K2.5 -> K3)."""
++    value = int(bits)
++    return 3 if trellis_is_half(value) else value + 1
++
++
++def mixed_trellis_tier_family(tier0_bits: int, count: int) -> tuple[int, ...]:
++    """Return ``count`` ascending trellis tiers starting at ``tier0_bits``."""
++    count = int(count)
++    if count < 1:
++        raise ValueError("trellis tier family requires a positive tier count")
++    tiers = [int(tier0_bits)]
++    for _ in range(1, count):
++        tiers.append(mixed_trellis_next_bits(tiers[-1]))
++    return tuple(tiers)
++
++
++def resolve_k25_prefill_warp_specialized(
++    bits: Sequence[int], warp_specialized: bool
++) -> bool:
++    """Resolve the K2.5 prefill kernel arm from ``CUTEAFD_V41_K25_PREFILL``.
++
++    Cooperative decode is the default until the warp-specialized K2.5 arm is
++    qualified; integer-only tier sets are unaffected by the switch.
++    """
++    tiers = tuple(int(value) for value in bits)
++    if not any(trellis_is_half(value) for value in tiers):
++        return bool(warp_specialized)
++    mode = os.environ.get(K25_PREFILL_ENV, "coop").strip().lower() or "coop"
++    if mode not in ("coop", "ws"):
++        raise ValueError(
++            f"{K25_PREFILL_ENV} must be 'coop' or 'ws', got {mode!r}"
++        )
++    if mode == "coop":
++        return False
++    return bool(warp_specialized)
++
++
+ # One SM120 AOT package serves the 188-SM PRO 6000 and the 170-SM 5090.
+ # Only workspace sizing uses these bounds; cooperative grids use the live card.
+ EXL3_AOT_MAX_SMS = {(12, 0): 188, (12, 1): 48}
+@@ -150,6 +197,10 @@ class MixedTrellis3CompileResult(MixedTrellisCompileResult):
+     tier2_bits: int
+ 
+ 
++def _trellis_tier_label(bits: int) -> str:
++    return "K2.5" if trellis_is_half(bits) else f"K{bits}"
++
++
+ def _normalize_mixed_trellis_format(
+     codebook: str | int,
+     bits: Sequence[int],
+@@ -168,10 +219,20 @@ def _normalize_mixed_trellis_format(
+     if len(set(tiers)) != len(tiers):
+         raise ValueError(
+             "mixed Trellis tiers must be distinct; "
+-            f"got {tuple(f'K{value}' for value in tiers)}"
++            f"got {tuple(_trellis_tier_label(value) for value in tiers)}"
+         )
+     for value in tiers:
+         validate_codebook_bits(normalized, value)
++    # Legacy integer tiers keep their historical slot order (including
++    # descending pairs); a K2.5 tier is ordered by real bit rate, so [25, 3].
++    if any(trellis_is_half(value) for value in tiers) and any(
++        trellis_k2(left) >= trellis_k2(right)
++        for left, right in zip(tiers, tiers[1:])
++    ):
++        raise ValueError(
++            "mixed Trellis tiers with K2.5 must be ascending by real bitrate "
++            f"(e.g. [25, 3]); got {tuple(_trellis_tier_label(value) for value in tiers)}"
++        )
+     return normalized, tiers
+ 
+ 
+@@ -830,7 +891,7 @@ class W4A16MixedTrellisKernel:
+                     tier0_gate
+                     * cutlass.Int64(self.hidden_size // 16)
+                     * cutlass.Int64(self.driver.fc1_cols // 16)
+-                    * cutlass.Int64(8 * self.tier0.trellis_bits),
++                    * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+                 ),
+                 stride=(1,),
+             ),
+@@ -842,7 +903,7 @@ class W4A16MixedTrellisKernel:
+                     tier0_fc2
+                     * cutlass.Int64(self.intermediate_size // 16)
+                     * cutlass.Int64(self.hidden_size // 16)
+-                    * cutlass.Int64(8 * self.tier0.trellis_bits),
++                    * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+                 ),
+                 stride=(1,),
+             ),
+@@ -854,7 +915,7 @@ class W4A16MixedTrellisKernel:
+                     tier1_gate
+                     * cutlass.Int64(self.hidden_size // 16)
+                     * cutlass.Int64(self.driver.fc1_cols // 16)
+-                    * cutlass.Int64(8 * self.tier1.trellis_bits),
++                    * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+                 ),
+                 stride=(1,),
+             ),
+@@ -866,7 +927,7 @@ class W4A16MixedTrellisKernel:
+                     tier1_fc2
+                     * cutlass.Int64(self.intermediate_size // 16)
+                     * cutlass.Int64(self.hidden_size // 16)
+-                    * cutlass.Int64(8 * self.tier1.trellis_bits),
++                    * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+                 ),
+                 stride=(1,),
+             ),
+@@ -1968,42 +2029,42 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
+             tier0_gate
+             * cutlass.Int64(self.hidden_size // 16)
+             * cutlass.Int64(self.driver.fc1_cols // 16)
+-            * cutlass.Int64(8 * self.tier0.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+         )
+         t0_w2 = weight_tensor(
+             t0_w2_ptr,
+             tier0_fc2
+             * cutlass.Int64(self.intermediate_size // 16)
+             * cutlass.Int64(self.hidden_size // 16)
+-            * cutlass.Int64(8 * self.tier0.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier0.trellis_bits)),
+         )
+         t1_w13 = weight_tensor(
+             t1_w13_ptr,
+             tier1_gate
+             * cutlass.Int64(self.hidden_size // 16)
+             * cutlass.Int64(self.driver.fc1_cols // 16)
+-            * cutlass.Int64(8 * self.tier1.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+         )
+         t1_w2 = weight_tensor(
+             t1_w2_ptr,
+             tier1_fc2
+             * cutlass.Int64(self.intermediate_size // 16)
+             * cutlass.Int64(self.hidden_size // 16)
+-            * cutlass.Int64(8 * self.tier1.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier1.trellis_bits)),
+         )
+         t2_w13 = weight_tensor(
+             t2_w13_ptr,
+             tier2_gate
+             * cutlass.Int64(self.hidden_size // 16)
+             * cutlass.Int64(self.driver.fc1_cols // 16)
+-            * cutlass.Int64(8 * self.tier2.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
+         )
+         t2_w2 = weight_tensor(
+             t2_w2_ptr,
+             tier2_fc2
+             * cutlass.Int64(self.intermediate_size // 16)
+             * cutlass.Int64(self.hidden_size // 16)
+-            * cutlass.Int64(8 * self.tier2.trellis_bits),
++            * cutlass.Int64(trellis_tile_u32(self.tier2.trellis_bits)),
+         )
+ 
+         t0_w13_scales = weight_tensor(
+@@ -2587,6 +2648,14 @@ def compile_mixed_trellis(
+     _kimi_tp6_override: bool | None = None,
+     _k4_decode_override: bool | None = None,
+ ) -> MixedTrellisCompileResult:
++    trellis_codebook, bits = _normalize_mixed_trellis_format(
++        trellis_codebook,
++        (tier0_bits, tier1_bits),
++    )
++    tier0_bits, tier1_bits = bits
++    warp_specialized = resolve_k25_prefill_warp_specialized(
++        bits, warp_specialized
++    )
+     if row_addresses and not 0 < int(size_m) <= 8192:
+         raise ValueError("row-address WS capacity must be in 1..8192")
+     if row_addresses and (not warp_specialized or activations != "a16"):
+@@ -2621,11 +2690,6 @@ def compile_mixed_trellis(
+     fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n = (
+         int(value) for value in force_tile_config
+     )
+-    trellis_codebook, bits = _normalize_mixed_trellis_format(
+-        trellis_codebook,
+-        (tier0_bits, tier1_bits),
+-    )
+-    tier0_bits, tier1_bits = bits
+     if activations == "a8" and trellis_codebook not in (MCG, MUL1):
+         raise ValueError("EXL3 A8 INT8 weight conversion requires the MCG codebook or MUL1")
+     # 192-wide and unequal FC1/FC2 N tiles exist only in the warp-specialized
+@@ -3822,7 +3886,7 @@ def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descr
+         raise ValueError("compact descriptor requires four equally sized source rows")
+     if hidden_size <= 0 or hidden_size % 128 or intermediate_size <= 0 or intermediate_size % 128:
+         raise ValueError("compact descriptor geometry must use whole H128 blocks")
+-    if len(bits) != 2 or any(bit not in (2, 3, 4, 5, 6) for bit in bits):
++    if len(bits) != 2 or any(bit not in (2, 3, 4, 5, 6, 25) for bit in bits):
+         raise ValueError("compact descriptor requires two supported trellis tiers")
+     offsets = [[-1] * len(rows[0]) for _ in range(3)]
+     sizes = [[0, 0, 0] for _ in bits]
+@@ -3840,7 +3904,9 @@ def _compact_trellis_layout(rows, *, hidden_size, intermediate_size, bits, descr
+             if tier >= len(bits) or local != counts[tier][projection]:
+                 raise ValueError("compact descriptors require canonical dense projection-local IDs")
+             offsets[projection][expert] = sizes[tier][projection]
+-            sizes[tier][projection] += hidden_size * width * bits[tier] // 32
++            sizes[tier][projection] += (
++                (hidden_size // 16) * (width // 16) * trellis_tile_u32(bits[tier])
++            )
+             counts[tier][projection] += 1
+     for expert, descriptor in enumerate(rows[1]):
+         if descriptor >= 0:
+@@ -3882,6 +3948,7 @@ def _validate_mixed_trellis_tier_storage(
+     """Fail closed before binding expert-sized storage as raw CuTe pointers."""
+     expected_experts = int(expected_experts)
+     bits = int(bits)
++    tile_u32 = trellis_tile_u32(bits)
+     # Per-projection membership lets a tier hold a different number of FC2
+     # (down) experts than FC1 (gate/up) slots, so the FC2 count cannot be
+     # assumed equal to expected_experts. Derive it from the W2 payload itself,
+@@ -3889,7 +3956,7 @@ def _validate_mixed_trellis_tier_storage(
+     # global-scale vector to agree. Deriving it from the scale vector instead
+     # would report a malformed scale as a confusing W2 extent error.
+     w2_expert_stride = (
+-        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * (8 * bits)
++        (int(intermediate_size) // 16) * (int(hidden_size) // 16) * tile_u32
+     )
+     w2_elements = int(tier.w2.numel())
+     # The FC2 expert count is independent of the FC1 gate/up slot counts.
+@@ -3927,7 +3994,7 @@ def _validate_mixed_trellis_tier_storage(
+     # gate_experts + up_experts. One dummy plane is permitted only when both
+     # projection counts are zero.
+     _proj_stride = (
+-        (int(hidden_size) // 16) * (int(intermediate_size) // 16) * (8 * bits)
++        (int(hidden_size) // 16) * (int(intermediate_size) // 16) * tile_u32
+     )
+     _w13_planes = int(tier.w13.numel()) // _proj_stride if _proj_stride else 0
+     _expected_w13_planes = max(gate_experts + up_experts, 1)
+@@ -3955,7 +4022,7 @@ def _validate_mixed_trellis_tier_storage(
+             (fc2_experts
+             * (int(intermediate_size) // 16)
+             * (int(hidden_size) // 16)
+-            * (8 * bits)) if compact_payload is None else max(compact_payload[1], 4),
++            * tile_u32) if compact_payload is None else max(compact_payload[1], 4),
+         ),
+         # Native Trellis decodes its codebook tiles directly. These scale
+         # pointers retain the prepared four-byte dummy ABI and are not the
+diff --git a/b12x/moe/_shared/kernels/w4a16/mixed_trellis_ws.py b/b12x/moe/_shared/kernels/w4a16/mixed_trellis_ws.py
+index 0ced5075..619eba32 100644
+--- a/b12x/moe/_shared/kernels/w4a16/mixed_trellis_ws.py
++++ b/b12x/moe/_shared/kernels/w4a16/mixed_trellis_ws.py
+@@ -107,7 +107,14 @@ from b12x.moe._shared.kernels.activations import (
+     SITU_DEFAULT_BETA,
+     SITU_DEFAULT_LINEAR_BETA,
+ )
+-from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
++from b12x.moe._shared.kernels.trellis_ring import (
++    TRELLIS_BITS_K25,
++    trellis256_lane_geom_bits,
++    trellis_group_shift,
++    trellis_is_half,
++    trellis_tile_bytes,
++    trellis_tile_u32,
++)
+ 
+ from .kernel import _SQG_XOR_CHEB_T12_LUT_ENTRIES, _lane_bit_sign_f32
+ from .ws_a8 import (
+@@ -630,12 +637,13 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+         self.ws_claim_state_words = 2 if self.ws_bidir_claim else 0
+         self.ws_tiles = (tile_fc1, tile_fc2)
+         self.ws_bits = (int(tier0.trellis_bits), int(tier1.trellis_bits))
+-        self.ws_max_bits = max(self.ws_bits)
++        self.ws_has_k25 = any(trellis_is_half(bits) for bits in self.ws_bits)
++        ws_max_tile_bytes = max(trellis_tile_bytes(bits) for bits in self.ws_bits)
+         # Shared layout (bytes): A ring (block rows x 128 K, rows at 256-byte
+         # stride), compressed-weight ring (four K16 rows x N at the widest
+         # tier), tile-metadata ring, mbarriers.
+         self.ws_a_slot = block * 256
+-        self.ws_bc_slot = 4 * (max(self.ws_tiles) // 16) * 32 * self.ws_max_bits
++        self.ws_bc_slot = 4 * (max(self.ws_tiles) // 16) * ws_max_tile_bytes
+         self.ws_tile_slot = 4 * (_TILE_HEADER_WORDS + block)
+         self.ws_a8 = activations == "a8"
+         self.ws_s_slot = 4 * block if self.ws_a8 else 0
+@@ -882,8 +890,8 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+         h16 = cutlass.Int64(self.hidden_size // 16)
+         fc1_n16 = cutlass.Int64(self.driver.fc1_cols // 16)
+         i16 = cutlass.Int64(self.intermediate_size // 16)
+-        b0 = cutlass.Int64(8 * self.tier0.trellis_bits)
+-        b1 = cutlass.Int64(8 * self.tier1.trellis_bits)
++        b0 = cutlass.Int64(trellis_tile_u32(int(self.tier0.trellis_bits)))
++        b1 = cutlass.Int64(trellis_tile_u32(int(self.tier1.trellis_bits)))
+ 
+         def flat(ptr, n):
+             return cute.make_tensor(ptr, layout=cute.make_layout((n,), stride=(1,)))
+@@ -1620,8 +1628,18 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+             bits = Int32(self.ws_bits[1])
+             wbase = get_ptr_as_int64(t1_w, Int32(0))
+             gate_count = tier1_lo_experts
+-        tile_u32 = Int64(8) * bits.to(Int64)
+-        row_bytes = Int32(self.ws_n16 * 32) * bits
++        if cutlass.const_expr(self.ws_has_k25):
++            is_half = (bits == Int32(TRELLIS_BITS_K25)).to(Int32)
++            tile_u32 = Int64(8) * bits.to(Int64) + is_half.to(Int64) * Int64(
++                trellis_tile_u32(TRELLIS_BITS_K25) - 8 * TRELLIS_BITS_K25
++            )
++            tile_bytes = Int32(32) * bits + is_half * Int32(
++                trellis_tile_bytes(TRELLIS_BITS_K25) - 32 * TRELLIS_BITS_K25
++            )
++            row_bytes = Int32(self.ws_n16) * tile_bytes
++        else:
++            tile_u32 = Int64(8) * bits.to(Int64)
++            row_bytes = Int32(self.ws_n16 * 32) * bits
+         local_n16 = Int64(0)
+         if cutlass.const_expr(is_fc1):
+             # Projection-major W13: [gate plane | up plane], each [E, K16, N16/2].
+@@ -1660,7 +1678,10 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+                     if cutlass.const_expr(self.ws_n == 192):
+                         rem_n16 = (width // Int64(16)) - local_n16
+                         if rem_n16 < Int64(self.ws_n16):
+-                            row_bytes = rem_n16.to(Int32) * Int32(32) * bits
++                            if cutlass.const_expr(self.ws_has_k25):
++                                row_bytes = rem_n16.to(Int32) * tile_bytes
++                            else:
++                                row_bytes = rem_n16.to(Int32) * Int32(32) * bits
+                 offset = descriptor_map[(projection + Int64(4)) * Int64(total_experts) + Int64(combined)].to(Int64)
+                 first_u32 = offset + local_n16 * tile_u32
+         if cutlass.const_expr("w_l2" in self.ws_exp):
+@@ -1689,7 +1710,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+             bits = Int32(self.ws_bits[0])
+             if ctier == Int32(1):
+                 bits = Int32(self.ws_bits[1])
+-            smem_row_bytes = Int32(self.ws_n16 * 32) * bits
++            if cutlass.const_expr(self.ws_has_k25):
++                is_half = (bits == Int32(TRELLIS_BITS_K25)).to(Int32)
++                tile_bytes = Int32(32) * bits + is_half * Int32(
++                    trellis_tile_bytes(TRELLIS_BITS_K25) - 32 * TRELLIS_BITS_K25
++                )
++                smem_row_bytes = Int32(self.ws_n16) * tile_bytes
++            else:
++                smem_row_bytes = Int32(self.ws_n16 * 32) * bits
+         _mbar_arrive_expect_tx(bar, row_bytes * Int32(4))
+         if last_reader != Int32(0):
+             policy = create_l2_evict_first_policy()
+@@ -2565,7 +2593,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+     def _ws_windows(self, gemm, row_addr: Int32, n16: Int32, lane: Int32, bits: cutlass.Constexpr):
+         """The cooperative kernel's per-lane t256 funnel windows of one N16
+         record (_load_b_registers_trellis256 for a single tile)."""
+-        tile_u32 = 8 * bits
++        tile_u32 = trellis_tile_u32(int(bits))
+         tbase = n16 * Int32(tile_u32)
+         wa = Uint32(0)
+         wb = Uint32(0)
+@@ -2590,6 +2618,14 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+             a1 = ld_shared_u32(row_addr + (tbase + ia1) * Int32(4))
+             wb = gemm._trellis_funnel256(b0, b1, sb)
+             wa = gemm._trellis_funnel256(a0, a1, sa)
++        elif cutlass.const_expr(trellis_is_half(int(bits))):
++            ia, ib, s2, _ = trellis256_lane_geom_bits(lane, 0, 8, bits)
++            aw = ld_shared_u32(row_addr + (tbase + ia) * Int32(4))
++            bw = ld_shared_u32(row_addr + (tbase + ib) * Int32(4))
++            wa = gemm._trellis_funnel256(aw, bw, s2)
++            wb = gemm._trellis_funnel256(
++                aw, bw, s2 + Int32(trellis_group_shift(int(bits)))
++            )
+         else:
+             i0, i2, s2, delta = trellis256_lane_geom_bits(lane, 0, 8, bits)
+             i1 = i0 + Int32(1)
+@@ -2712,7 +2748,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+         nc = self.ws_bc_stages
+         mb_count = self.ws_mb
+         blocks = Int32(k_size // 128)
+-        row_bytes = self.ws_n16 * 32 * bits
++        row_bytes = self.ws_n16 * trellis_tile_bytes(int(bits))
+         lrow = lane & Int32(15)
+         lrow7 = lane & Int32(7)
+         lchunk = lane >> Int32(4)
+@@ -2784,7 +2820,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+         na = self.ws_a_stages
+         nc = self.ws_bc_stages
+         blocks = Int32(k_size // 128)
+-        row_bytes = self.ws_n16 * 32 * bits
++        row_bytes = self.ws_n16 * trellis_tile_bytes(int(bits))
+         lrow = (lane & Int32(7)) | (((lane >> Int32(3)) & Int32(1)) << Int32(3))
+         lchunk = lane >> Int32(4)
+         magic = Uint32(A8_MAGIC_BITS)
+@@ -2907,7 +2943,7 @@ class W4A16MixedTrellisWSKernel(W4A16MixedTrellisKernel):
+         nc = self.ws_bc_stages
+         mb_count = self.ws_mb
+         blocks = Int32(k_size // 128)
+-        row_bytes = self.ws_n16 * 32 * bits
++        row_bytes = self.ws_n16 * trellis_tile_bytes(int(bits))
+         lrow = lane & Int32(15)
+         lrow7 = lane & Int32(7)
+         lchunk = lane >> Int32(4)
+diff --git a/b12x/moe/_shared/kernels/w4a16/prepare.py b/b12x/moe/_shared/kernels/w4a16/prepare.py
+index 4d9e3366..f4898243 100644
+--- a/b12x/moe/_shared/kernels/w4a16/prepare.py
++++ b/b12x/moe/_shared/kernels/w4a16/prepare.py
+@@ -7,6 +7,11 @@ from dataclasses import dataclass, replace
+ 
+ import torch
+ 
++from b12x.moe._shared.kernels.trellis_ring import (
++    TRELLIS_BITS_K25,
++    trellis_k2,
++    trellis_tile_u32,
++)
+ from b12x.moe._shared.trellis_codebooks import (
+     MCG,
+     MCG_MULTIPLIER,
+@@ -1600,25 +1605,28 @@ def _trellis256_bits_from_native_tensor(tensor: torch.Tensor, *, name: str) -> i
+     """Recover the trellis bitrate from the native tile's final dimension."""
+     if tensor.ndim < 1:
+         raise ValueError(f"trellis_t256 {name} must have at least one dimension")
+-    words_per_bit = 16 if tensor.dtype == torch.int16 else 8
+     if tensor.dtype not in (torch.int16, torch.int32):
+         raise TypeError(
+             f"trellis_t256 {name} must use native int16 or int32 storage, "
+             f"got {tensor.dtype}"
+         )
++    # One tile is 8*k2 int16 words or 4*k2 int32 words (k2 = 2*bits).
++    words_per_k2 = 8 if tensor.dtype == torch.int16 else 4
+     last = int(tensor.shape[-1])
+-    if last % words_per_bit != 0:
++    if last % words_per_k2 != 0:
+         raise ValueError(
+             f"trellis_t256 {name} final dimension {last} is not a native "
+             f"{tensor.dtype} tile width"
+         )
+-    bits = last // words_per_bit
+-    if bits not in (2, 3, 4, 5, 6):
+-        raise ValueError(
+-            f"trellis_t256 {name} encodes unsupported {bits}-bpw storage; "
+-            "expected 2, 3, 4, 5, or 6"
+-        )
+-    return bits
++    k2 = last // words_per_k2
++    if k2 == trellis_k2(TRELLIS_BITS_K25):
++        return TRELLIS_BITS_K25
++    if k2 in {2 * value for value in (2, 3, 4, 5, 6)}:
++        return k2 // 2
++    raise ValueError(
++        f"trellis_t256 {name} encodes unsupported {k2 / 2:g}-bpw storage; "
++        "expected 2, 3, 4, 5, or 6 (or 2.5 for mul1)"
++    )
+ 
+ 
+ def _trellis256_flat_native_view(
+@@ -1630,8 +1638,10 @@ def _trellis256_flat_native_view(
+     device: torch.device,
+ ) -> torch.Tensor:
+     trellis_bits = int(trellis_bits)
+-    expected_i16_shape = (*expected_prefix_shape, 16 * trellis_bits)
+-    expected_i32_shape = (*expected_prefix_shape, 8 * trellis_bits)
++    tile_u32 = trellis_tile_u32(trellis_bits)
++    tile_u16 = 2 * tile_u32
++    expected_i16_shape = (*expected_prefix_shape, tile_u16)
++    expected_i32_shape = (*expected_prefix_shape, tile_u32)
+     if tensor.device != device:
+         raise ValueError(
+             f"trellis_t256 {name} must be on {device}, got {tensor.device}"
+@@ -1642,8 +1652,8 @@ def _trellis256_flat_native_view(
+         expected_shape = expected_i32_shape
+     else:
+         raise TypeError(
+-            f"trellis_t256 {name} must be native int16 tiles ({16 * trellis_bits} words) "
+-            f"or the identical int32 view ({8 * trellis_bits} words), got {tensor.dtype}"
++            f"trellis_t256 {name} must be native int16 tiles ({tile_u16} words) "
++            f"or the identical int32 view ({tile_u32} words), got {tensor.dtype}"
+         )
+     if tuple(tensor.shape) != expected_shape:
+         raise ValueError(
+@@ -1715,10 +1725,11 @@ def prepare_trellis256_moe_weights(
+         4,
+         5,
+         6,
++        TRELLIS_BITS_K25,
+     ):
+         raise ValueError(
+-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
+-            f"got {requested_trellis_bits}"
++            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6 "
++            f"(or 25 for K2.5 mul1), got {requested_trellis_bits}"
+         )
+     if num_experts <= 0:
+         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
+@@ -1805,26 +1816,27 @@ def prepare_trellis256_moe_weights(
+             resolved_device = torch.device("cuda", torch.cuda.current_device())
+         generator = torch.Generator(device=resolved_device)
+         generator.manual_seed(int(seed))
++        tile_u32 = trellis_tile_u32(resolved_trellis_bits)
+         if w13_layout == "trellis_t256_proj":
+             w13_i32_shape = (
+                 2,
+                 num_experts,
+                 hidden_size // 16,
+                 intermediate_size // 16,
+-                8 * resolved_trellis_bits,
++                tile_u32,
+             )
+         else:
+             w13_i32_shape = (
+                 num_experts,
+                 hidden_size // 16,
+                 w13_rows // 16,
+-                8 * resolved_trellis_bits,
++                tile_u32,
+             )
+         w2_i32_shape = (
+             num_experts,
+             intermediate_size // 16,
+             hidden_size // 16,
+-            8 * resolved_trellis_bits,
++            tile_u32,
+         )
+         packed_w13 = _trellis256_random_native_tensor(
+             w13_i32_shape, device=resolved_device, generator=generator
+@@ -1841,10 +1853,10 @@ def prepare_trellis256_moe_weights(
+                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
+             )
+         resolved_trellis_bits = w13_bits
+-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
++        if resolved_trellis_bits not in (2, 3, 4, 5, 6, TRELLIS_BITS_K25):
+             raise ValueError(
+                 "trellis_t256 tensors must encode 2, 3, 4, 5, or "
+-                f"6 bpw, got {resolved_trellis_bits}"
++                f"6 bpw (or 2.5 for mul1), got {resolved_trellis_bits}"
+             )
+         if (
+             requested_trellis_bits is not None
+diff --git a/b12x/moe/_shared/kernels/w4a8_trellis_decode.py b/b12x/moe/_shared/kernels/w4a8_trellis_decode.py
+index aa300f29..fd1a7722 100644
+--- a/b12x/moe/_shared/kernels/w4a8_trellis_decode.py
++++ b/b12x/moe/_shared/kernels/w4a8_trellis_decode.py
+@@ -21,7 +21,15 @@ from b12x._lib.intrinsics import (
+     packed_decode_sqg_xor_cheb_t12_to_e4m3x8,
+     packed_decode_trellis_sqg_direct_lut_to_e4m3x8,
+ )
+-from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
++from b12x.moe._shared.kernels.trellis_ring import (
++    trellis256_lane_geom_bits,
++    trellis_is_half,
++)
++
++_K25_UNSUPPORTED = (
++    "K2.5 (bits=25) is MUL1-only; the W4A8 SQG-E4M3 trellis decoder "
++    "supports only integer K2/K3/K4"
++)
+ 
+ 
+ @cute.jit
+@@ -35,7 +43,7 @@ def _w4a8_stage_trellis_b_tile(
+     tcnt: cutlass.Constexpr,
+     k16_rows: cutlass.Constexpr = 8,
+ ):
+-    """Stage one K128xN128 trellis B tile as eight contiguous K16 spans.
++    """Stage one K128x128 trellis B tile as eight contiguous K16 spans.
+ 
+     The gmem trellis layout keeps the eight N16 window blocks of one K16 row
+     contiguous (64*bits u32); rows are ``k16_stride_u32`` apart. The staged
+@@ -43,6 +51,8 @@ def _w4a8_stage_trellis_b_tile(
+     ``(k16_local * 8 + n16_local) * 8 * bits`` u32 from ``smem_base``.
+     """
+ 
++    if cutlass.const_expr(trellis_is_half(int(bits))):
++        raise ValueError(_K25_UNSUPPORTED)
+     span_chunks = 16 * bits
+     transfers = k16_rows * span_chunks
+     limit = Int64(tr_u32.shape[0]) - Int64(4)
+@@ -138,6 +148,8 @@ def _w4a8_trellis_lane_geom(lane: Int32, bits: cutlass.Constexpr):
+     eight-weight span starting at the lane origin.
+     """
+ 
++    if cutlass.const_expr(trellis_is_half(int(bits))):
++        raise ValueError(_K25_UNSUPPORTED)
+     ia, ib, s2, _ = trellis256_lane_geom_bits(lane, 0, 8, bits)
+     return ia, ib, s2
+ 
+@@ -156,6 +168,8 @@ def _w4a8_trellis_decode_half(
+ ) -> Uint32:
+     """Decode one K16 window's E4M3x4 word for one n8 half of an N16 tile."""
+ 
++    if cutlass.const_expr(trellis_is_half(int(bits))):
++        raise ValueError(_K25_UNSUPPORTED)
+     a = Uint32(ld_shared_u32(smem_base + ((base_u32 + ia) << Int32(2))))
+     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
+     merged = (Int64(a) << Int64(32)) | Int64(b)
+@@ -234,6 +248,8 @@ def _w4a8_trellis_decode_both(
+ ):
+     """Decode one K16 window's E4M3x4 words for both n8 halves."""
+ 
++    if cutlass.const_expr(trellis_is_half(int(bits))):
++        raise ValueError(_K25_UNSUPPORTED)
+     a = Uint32(ld_shared_u32(smem_base + ((base_u32 + ia) << Int32(2))))
+     b = Uint32(ld_shared_u32(smem_base + ((base_u32 + ib) << Int32(2))))
+     merged = (Int64(a) << Int64(32)) | Int64(b)
+diff --git a/b12x/moe/_shared/trellis_codebooks.py b/b12x/moe/_shared/trellis_codebooks.py
+index b3a2e305..e80a1c23 100644
+--- a/b12x/moe/_shared/trellis_codebooks.py
++++ b/b12x/moe/_shared/trellis_codebooks.py
+@@ -60,14 +60,15 @@ def normalize_codebook(codebook: str | int) -> str:
+ def validate_codebook_bits(codebook: str, bits: int) -> None:
+     """Reject (codebook, bitrate) pairs the decoders do not define.
+ 
+-    The fused Trellis tile implementation has bounded K2--K6 storage. The SQG
+-    codebooks further narrow that range according to their construction.
++    The fused Trellis tile implementation has bounded K2--K6 storage, plus the
++    MUL1-only half-integer K2.5 tier (tier code 25). The SQG codebooks further
++    narrow that range according to their construction.
+     """
+ 
+     if codebook == MCG and bits not in (2, 3, 4, 5, 6):
+         raise ValueError("mcg is defined only for K2/K3/K4/K5/K6")
+-    if codebook == MUL1 and bits not in (2, 3, 4, 5, 6):
+-        raise ValueError("mul1 is defined only for K2/K3/K4/K5/K6")
++    if codebook == MUL1 and bits not in (2, 3, 4, 5, 6, 25):
++        raise ValueError("mul1 is defined only for K2/K3/K4/K5/K6 or K2.5 (25)")
+     if codebook == SQG_E4M3 and bits not in (2, 3, 4):
+         raise ValueError("sqg_e4m3 is defined only for K2/K3/K4")
+     if codebook == SQG_FP16 and bits not in (5, 6):
+diff --git a/b12x/moe/fused_moe/_impl.py b/b12x/moe/fused_moe/_impl.py
+index 0355bce2..5138a58c 100644
+--- a/b12x/moe/fused_moe/_impl.py
++++ b/b12x/moe/fused_moe/_impl.py
+@@ -90,6 +90,7 @@ from b12x.moe._shared.execution import (
+     _SOURCE_FORMATS as _EXECUTION_SOURCE_FORMATS,
+     _TRELLIS_SOURCE_FORMATS as _EXECUTION_TRELLIS_SOURCE_FORMATS,
+ )
++from b12x.moe._shared.kernels.trellis_ring import trellis_tile_u32
+ from b12x.moe._shared.trellis_codebooks import MCG, MUL1, SQG_E4M3
+ from b12x.preparation import DeviceIdentity
+ from b12x._lib.runtime_control import (
+@@ -3373,8 +3374,10 @@ def _plan_core_workspace(
+                     "full-rotation Trellis requires hidden and intermediate "
+                     "dimensions divisible by 128"
+                 )
+-            if int(trellis_bits) not in (2, 3, 4, 5, 6):
+-                raise ValueError("trellis_bits must be one of 2, 3, 4, 5, 6")
++            if int(trellis_bits) not in (2, 3, 4, 5, 6, 25):
++                raise ValueError(
++                    "trellis_bits must be one of 2, 3, 4, 5, 6, or 25 (K2.5)"
++                )
+             # Projection-mixed Trellis selects separate whole-tile geometry
+             # for bounded direct decode and expert-packed prefill.  Preserve
+             # an unspecified configuration through workspace planning so
+@@ -7070,6 +7073,9 @@ def prepare_b12x_projection_native_trellis_weights(
+ ) -> B12XFP4ExpertWeights:
+     """Prepare projection-major MCG/MUL1 tensors into the standard expert owner."""
+ 
++    from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
++        mixed_trellis_tier_family,
++    )
+     from b12x.moe.fused_moe.trellis import (
+         ProjectionTrellisTierWeights,
+         prepare_projection_native_trellis_weights,
+@@ -7119,9 +7125,7 @@ def prepare_b12x_projection_native_trellis_weights(
+         mcg=mcg,
+         mul1=mul1,
+     )
+-    expected_tiers = tuple(
+-        int(plan.trellis_bits or 3) + offset for offset in range(2)
+-    )
++    expected_tiers = mixed_trellis_tier_family(plan.trellis_bits or 3, 2)
+     if value.tier_bits != expected_tiers:
+         raise ValueError(
+             "projection-native tier family differs from the plan: "
+@@ -8644,6 +8648,7 @@ def _plan_projection_mixed_trellis_launches(
+         MixedTrellisBuffers,
+         compile_mixed_trellis,
+         compile_mixed_trellis3,
++        mixed_trellis_tier_family,
+         warmup_mixed_trellis_route_pack,
+     )
+ 
+@@ -8663,9 +8668,7 @@ def _plan_projection_mixed_trellis_launches(
+ 
+     direct_exl3 = caps.weight_plan.source_format == "exl3_trellis_mcg"
+     tier_count = 2 if direct_exl3 else 3
+-    tier_bits = tuple(
+-        int(core_plan.trellis_bits) + offset for offset in range(tier_count)
+-    )
++    tier_bits = mixed_trellis_tier_family(core_plan.trellis_bits, tier_count)
+     with torch.cuda.device(core_plan.device):
+         props = torch.cuda.get_device_properties(core_plan.device)
+         sms = int(props.multi_processor_count)
+@@ -8916,6 +8919,7 @@ def _bind_projection_mixed_trellis_from_views(
+         MixedTrellisBuffers,
+         bind_mixed_trellis,
+         bind_mixed_trellis3,
++        mixed_trellis_tier_family,
+     )
+     from b12x.moe.fused_moe.trellis import PreparedProjectionTrellisWeights
+ 
+@@ -8986,9 +8990,8 @@ def _bind_projection_mixed_trellis_from_views(
+             f"prepared={prepared.trellis_codebook!r}, planned={expected_codebook!r}"
+         )
+     expected_tier_count = 2 if core_plan.implementation == "trellis_mixed" else 3
+-    expected_tier_bits = tuple(
+-        int(core_plan.trellis_bits) + offset
+-        for offset in range(expected_tier_count)
++    expected_tier_bits = mixed_trellis_tier_family(
++        core_plan.trellis_bits, expected_tier_count
+     )
+     if prepared.tier_bits != expected_tier_bits:
+         raise ValueError(
+@@ -11142,12 +11145,13 @@ class _DynamicMoEW4A8Launch:
+         num_experts = row_counts.shape[0]
+         if cutlass.const_expr(getattr(self._kernel, "w4a8_trellis", False)):
+             # Projection-major trellis payloads: w13 [2][E][K16][N16]
+-            # window blocks of 8*bits u32 (the prepared QSRT layout), down
+-            # [E][K16(I)][N16(K)]. SFB tensors are compile-time dead
+-            # (identity UE8M0 word).
++            # window blocks of trellis_tile_u32(bits) u32 (the prepared QSRT
++            # layout), down [E][K16(I)][N16(K)]. SFB tensors are compile-time
++            # dead (identity UE8M0 word).
+             _tr_bits = int(self._kernel.trellis_bits)
+-            _tr_w13_u32 = 2 * (self._k // 16) * ((self._w1_n // 2) // 16) * 8 * _tr_bits
+-            _tr_down_u32 = (self._n // 16) * (self._k // 16) * 8 * _tr_bits
++            _tr_u32 = trellis_tile_u32(_tr_bits)
++            _tr_w13_u32 = 2 * (self._k // 16) * ((self._w1_n // 2) // 16) * _tr_u32
++            _tr_down_u32 = (self._n // 16) * (self._k // 16) * _tr_u32
+             w13_rp = cute.make_tensor(
+                 w13_rp_ptr,
+                 layout=cute.make_layout((num_experts * _tr_w13_u32,), stride=(1,)),
+diff --git a/b12x/moe/fused_moe/source.py b/b12x/moe/fused_moe/source.py
+index efc56dd5..17f155e2 100644
+--- a/b12x/moe/fused_moe/source.py
++++ b/b12x/moe/fused_moe/source.py
+@@ -63,8 +63,10 @@ class Exl3TrellisSource:
+         if resolved is TrellisCodebook.MCG:
+             if type(self.bits) is not int or self.bits not in (3, 4, 5, 6):
+                 raise ValueError("uniform EXL3 MCG rate must be K3, K4, K5, or K6")
+-        elif type(self.bits) is not int or self.bits not in (2, 3, 4, 5, 6):
+-            raise ValueError("uniform EXL3 MUL1 rate must be K2, K3, K4, K5, or K6")
++        elif type(self.bits) is not int or self.bits not in (2, 3, 4, 5, 6, 25):
++            raise ValueError(
++                "uniform EXL3 MUL1 rate must be K2, K2.5 (25), K3, K4, K5, or K6"
++            )
+         if (
+             len(self.tile_config) != 4
+             or any(type(value) is not int or value <= 0 for value in self.tile_config)
+diff --git a/b12x/moe/fused_moe/trellis.py b/b12x/moe/fused_moe/trellis.py
+index 11537507..147aeeac 100644
+--- a/b12x/moe/fused_moe/trellis.py
++++ b/b12x/moe/fused_moe/trellis.py
+@@ -6,9 +6,16 @@ from dataclasses import dataclass, replace
+ 
+ import torch
+ 
++from b12x.moe._shared.kernels.trellis_ring import (
++    trellis_k2,
++    trellis_tile_bytes,
++    trellis_tile_u32,
++)
++from b12x.moe._shared.trellis_codebooks import validate_codebook_bits
+ from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
+     MixedTrellisRotations,
+     build_projection_tiered_maps,
++    mixed_trellis_next_bits,
+ )
+ from b12x.moe._shared.kernels.w4a16.prepare import (
+     PreparedW4A16MoeWeights,
+@@ -88,13 +95,15 @@ def _projection_tier_bits(
+ 
+     tier_bits = tuple(int(tier.bits) for tier in native_tiers)
+     if len(set(tier_bits)) != len(native_tiers) or any(
+-        bit not in (2, 3, 4, 5, 6) for bit in tier_bits
++        bit not in (2, 3, 4, 5, 6, 25) for bit in tier_bits
+     ):
+         raise ValueError(
+-            "projection-mixed MCG tiers must be distinct K2..K6 values"
++            "projection-mixed MCG tiers must be distinct K2..K6 values "
++            "or K2.5 (25)"
+         )
+-    if tuple(sorted(tier_bits)) != tier_bits or any(
+-        right != left + 1 for left, right in zip(tier_bits, tier_bits[1:])
++    if tuple(sorted(tier_bits, key=trellis_k2)) != tier_bits or any(
++        right != mixed_trellis_next_bits(left)
++        for left, right in zip(tier_bits, tier_bits[1:])
+     ):
+         raise ValueError("projection-mixed MCG tiers must be consecutive and ordered")
+     return tier_bits
+@@ -370,7 +379,7 @@ def _symmetric_bits(config: TrellisConfig, rates: torch.Tensor) -> torch.Tensor:
+ 
+ 
+ def _matrix_section_bytes(hidden_size: int, bits: int) -> int:
+-    return (hidden_size // 16) * 64 * int(bits)
++    return (hidden_size // 16) * 2 * trellis_tile_bytes(bits)
+ 
+ 
+ def _bundle_offsets(bits: torch.Tensor, hidden_size: int) -> list[list[int]]:
+@@ -400,15 +409,16 @@ def _projection_native(
+     slots = int(atoms.shape[0])
+     hidden_tiles = hidden_size // 16
+     section = _matrix_section_bytes(hidden_size, bits)
++    tile_u16 = 2 * trellis_tile_u32(bits)
+     if not experts:
+         if fc1:
+             return torch.zeros(
+-                (1, hidden_tiles, slots, 16 * bits),
++                (1, hidden_tiles, slots, tile_u16),
+                 dtype=torch.int16,
+                 device=atoms.device,
+             )
+         return torch.zeros(
+-            (1, 2 * slots, hidden_tiles, 16 * bits),
++            (1, 2 * slots, hidden_tiles, tile_u16),
+             dtype=torch.int16,
+             device=atoms.device,
+         )
+@@ -420,14 +430,14 @@ def _projection_native(
+         dim=1,
+     )
+     words = sections.contiguous().view(torch.int16).reshape(
+-        slots, len(experts), 2, hidden_tiles, 16 * bits
++        slots, len(experts), 2, hidden_tiles, tile_u16
+     )
+     if fc1:
+         return words.permute(1, 3, 0, 2, 4).reshape(
+-            len(experts), hidden_tiles, 2 * slots, 16 * bits
++            len(experts), hidden_tiles, 2 * slots, tile_u16
+         )
+     return words.permute(1, 0, 2, 3, 4).reshape(
+-        len(experts), 2 * slots, hidden_tiles, 16 * bits
++        len(experts), 2 * slots, hidden_tiles, tile_u16
+     )
+ 
+ 
+@@ -589,6 +599,15 @@ def _projection_prepared(
+         raise ValueError("expert_transform_draws is invalid without an expert transform")
+ 
+     offsets = _bundle_offsets(bits, hidden_size)
++    observed = {int(value) for value in bits.reshape(-1).tolist()}
++    if 25 in observed:
++        if not observed <= {25, 3, 4}:
++            raise ValueError(
++                "projection-mixed K2.5 tiers support at most K2.5/K3/K4"
++            )
++        canonical_tiers = (25, 3) if 4 not in observed else (25, 3, 4)
++    else:
++        canonical_tiers = _CANONICAL_TIERS
+     memberships = tuple(
+         tuple(
+             [
+@@ -598,10 +617,10 @@ def _projection_prepared(
+             ]
+             for projection in range(_PROJECTIONS)
+         )
+-        for bit in _CANONICAL_TIERS
++        for bit in canonical_tiers
+     )
+     native_tiers: list[ProjectionTrellisTierWeights] = []
+-    for tier_index, bit in enumerate(_CANONICAL_TIERS):
++    for tier_index, bit in enumerate(canonical_tiers):
+         gate_ids, up_ids, down_ids = memberships[tier_index]
+         gate = _projection_native(
+             weights.atoms,
+@@ -697,6 +716,8 @@ def prepare_projection_native_trellis_weights(
+     if len(native_tiers) not in (2, 3):
+         raise ValueError("projection-mixed Trellis requires two or three tiers")
+     tier_bits = _projection_tier_bits(native_tiers)
++    for bit in tier_bits:
++        validate_codebook_bits(normalized_codebook, bit)
+     device = native_tiers[0].w13.device
+     if any(tier.w13.device != device or tier.w2.device != device for tier in native_tiers):
+         raise ValueError("projection-mixed tier payloads must share one device")
+diff --git a/tests/_reference/native_trellis.py b/tests/_reference/native_trellis.py
+index d24fbf21..68191c99 100644
+--- a/tests/_reference/native_trellis.py
++++ b/tests/_reference/native_trellis.py
+@@ -6,6 +6,8 @@ ring-word/funnel algorithm.
+ """
+ import numpy as np
+ 
++TRELLIS_BITS_K25 = 25
++
+ 
+ class Reference:
+     def __init__(self, codebook):
+@@ -15,18 +17,35 @@ class Reference:
+ 
+     @staticmethod
+     def codewords(data, bits):
+-        if bits not in range(1, 9) or len(data) % (32 * bits):
+-            raise ValueError("expected complete K1--K8 tiles")
+-        # Each little-endian uint32 is an MSB-first segment of the circular code.
+-        words = np.frombuffer(data, dtype="<u4").reshape(-1, 8 * bits)
+-        stream = ((words[:, :, None] >> np.arange(31, -1, -1)) & 1).reshape(-1, 256 * bits)
+-        ends = np.arange(1, 257) * bits - 1
++        if bits == TRELLIS_BITS_K25:
++            # K2.5 (MASK 0xAAAA): 5 bits per pair, 640-bit ring = 20 uint32 words.
++            if len(data) % 80:
++                raise ValueError("expected complete K2.5 tiles")
++            ring_bits = 640
++            words = np.frombuffer(data, dtype="<u4").reshape(-1, 20)
++            stream = ((words[:, :, None] >> np.arange(31, -1, -1)) & 1).reshape(
++                -1, ring_bits
++            )
++            positions = np.arange(256)
++            ends = (positions >> 1) * 5 + 1 + 3 * (positions & 1)
++        else:
++            if bits not in range(1, 9) or len(data) % (32 * bits):
++                raise ValueError("expected complete K1--K8 tiles")
++            # Each little-endian uint32 is an MSB-first segment of the circular code.
++            ring_bits = 256 * bits
++            words = np.frombuffer(data, dtype="<u4").reshape(-1, 8 * bits)
++            stream = ((words[:, :, None] >> np.arange(31, -1, -1)) & 1).reshape(
++                -1, ring_bits
++            )
++            ends = np.arange(1, 257) * bits - 1
+         states = np.zeros((len(words), 256), dtype=np.uint32)
+         for shift in range(16):
+-            states |= stream[:, (ends - shift) % (256 * bits)].astype(np.uint32) << shift
++            states |= stream[:, (ends - shift) % ring_bits].astype(np.uint32) << shift
+         return states
+ 
+     def decode_tiles(self, data, bits):
++        if bits == TRELLIS_BITS_K25 and self.codebook != "mul1":
++            raise ValueError("K2.5 trellis is defined only for the mul1 codebook")
+         states = self.codewords(data, bits)
+         if self.codebook == "mul1":
+             raw = states * np.uint32(0x83DCD12D)
+diff --git a/tests/moe/test_mul1_codebook_config.py b/tests/moe/test_mul1_codebook_config.py
+index 44104ec4..950d647d 100644
+--- a/tests/moe/test_mul1_codebook_config.py
++++ b/tests/moe/test_mul1_codebook_config.py
+@@ -853,7 +853,7 @@ def test_exl3_uniform_and_projection_mixed_planning_accepts_mul1_on_cpu(
+         assert src.codebook is TrellisCodebook.MUL1
+         assert src.bits == bits
+ 
+-    with pytest.raises(ValueError, match="K2, K3, K4, K5, or K6"):
++    with pytest.raises(ValueError, match=r"K2, K2\.5 \(25\), K3, K4, K5, or K6"):
+         fused_moe.Exl3TrellisSource(bits=1, codebook="mul1")
+     with pytest.raises(ValueError, match="K3, K4, K5, or K6"):
+         fused_moe.Exl3TrellisSource(bits=2)
+diff --git a/tests/moe/test_trellis_k25_decode.py b/tests/moe/test_trellis_k25_decode.py
+new file mode 100644
+index 00000000..b817a00c
+--- /dev/null
++++ b/tests/moe/test_trellis_k25_decode.py
+@@ -0,0 +1,538 @@
++"""K2.5 (bits=25, MUL1) W4A16 mixed-trellis decode and prefill tests.
++
++Builds random native K2.5 tiles plus a K3 control tier, runs the real mixed
++trellis entry points (cooperative decode kernel and warp-specialized prefill
++kernel) and compares against a dequant+matmul reference decoded through the
++independent ExLlamaV3 fractional-rate oracle (``exl3_frac`` when available,
++otherwise ``tests._reference.native_trellis.Reference``).
++
++Run with:
++    pytest tests/moe/test_trellis_k25_decode.py -q
++on an SM120 (RTX 5090) or SM121 (DGX Spark) GPU.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import numpy as np
++import pytest
++import torch
++
++pytest.importorskip("cutlass")
++
++from b12x.moe._shared.kernels.w4a16.host import max_packed_route_slots
++from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
++    MixedTrellisRotations,
++    bind_mixed_trellis,
++    build_tiered_maps,
++    combine_trellis_rotations,
++    compile_mixed_trellis,
++    make_mixed_trellis_buffers,
++    run_bound_mixed_trellis,
++    warmup_mixed_trellis_route_pack,
++)
++from b12x.moe._shared.kernels.w4a16.prepare import (
++    prepare_trellis256_moe_weights,
++)
++from tests._reference.native_trellis import Reference
++
++try:
++    import exl3_frac as _EXL3_FRAC
++except ImportError:  # pragma: no cover - standalone sparkinfer test runs
++    _EXL3_FRAC = None
++
++_K25_BITS = 25
++_K3_BITS = 3
++_CODEBOOK = "mul1"
++_TIER0_GLOBALS = (2, 0)
++_TIER1_GLOBALS = (3, 1)
++_TIER_OF_GLOBAL = {2: 0, 0: 0, 3: 1, 1: 1}
++
++
++def _sm12x_available() -> bool:
++    if not torch.cuda.is_available():
++        return False
++    major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
++    return major == 12 and minor in (0, 1)
++
++
++def _decode_projection_cpu(
++    trellis: torch.Tensor, bits: int, codebook: str = _CODEBOOK
++) -> torch.Tensor:
++    """Decode one native ``[K/16, N/16, 16*K]`` int16 trellis to FP16 ``[K, N]``."""
++
++    raw = trellis.detach().cpu().contiguous()
++    packed = raw.numpy()
++    if _EXL3_FRAC is not None:
++        dense = _EXL3_FRAC.decode_inner(packed, bits, codebook)
++    else:
++        k16, n16, width = packed.shape
++        expected = 40 if bits == _K25_BITS else 16 * bits
++        assert int(width) == expected
++        tiles = Reference(codebook).decode_tiles(packed.tobytes(), bits)
++        dense = (
++            tiles.reshape(k16, n16, 16, 16)
++            .transpose(0, 2, 1, 3)
++            .reshape(k16 * 16, n16 * 16)
++        )
++    return torch.from_numpy(dense.astype(np.float16).copy())
++
++
++@dataclass(frozen=True)
++class _Projection:
++    trellis: torch.Tensor  # device int16 [K/16, N/16, 16*K]
++    suh: torch.Tensor  # device fp16 [K]
++    svh: torch.Tensor  # device fp16 [N]
++
++
++def _random_projection(
++    in_features: int,
++    out_features: int,
++    bits: int,
++    rng: np.random.Generator,
++    device: torch.device,
++) -> _Projection:
++    tile_u16 = 40 if bits == _K25_BITS else 16 * bits
++    trellis_np = rng.integers(
++        -32768,
++        32768,
++        size=(in_features // 16, out_features // 16, tile_u16),
++        dtype=np.int16,
++    )
++    suh_np = (0.75 + 0.5 * rng.random(in_features)).astype(np.float16)
++    svh_np = (0.75 + 0.5 * rng.random(out_features)).astype(np.float16)
++    return _Projection(
++        trellis=torch.from_numpy(np.ascontiguousarray(trellis_np)).to(device),
++        suh=torch.from_numpy(suh_np).to(device),
++        svh=torch.from_numpy(svh_np).to(device),
++    )
++
++
++@dataclass(frozen=True)
++class _K25Case:
++    device: torch.device
++    sms: int
++    max_shared_mem: int
++    hidden: int
++    intermediate: int
++    tile_config: tuple[int, int, int, int]
++    tiers: tuple[object, object]
++    mapping: torch.Tensor
++    descriptor: torch.Tensor
++    rotations: MixedTrellisRotations
++    gate_w: tuple[torch.Tensor, ...]
++    up_w: tuple[torch.Tensor, ...]
++    down_w: tuple[torch.Tensor, ...]
++
++
++def _build_case(device: torch.device) -> _K25Case:
++    props = torch.cuda.get_device_properties(device)
++    hidden, intermediate = 256, 256
++    tile_config = (64, 128, 64, 128)
++    rng = np.random.default_rng(20261215)
++    tiers = []
++    gate_w: dict[int, torch.Tensor] = {}
++    up_w: dict[int, torch.Tensor] = {}
++    down_w: dict[int, torch.Tensor] = {}
++
++    for bits, globals_t in ((_K25_BITS, _TIER0_GLOBALS), (_K3_BITS, _TIER1_GLOBALS)):
++        gate_projs = [
++            _random_projection(hidden, intermediate, bits, rng, device)
++            for _ in range(2)
++        ]
++        up_projs = [
++            _random_projection(hidden, intermediate, bits, rng, device)
++            for _ in range(2)
++        ]
++        down_projs = [
++            _random_projection(intermediate, hidden, bits, rng, device)
++            for _ in range(2)
++        ]
++        w13 = torch.stack(
++            (
++                torch.stack([p.trellis for p in gate_projs], dim=0),
++                torch.stack([p.trellis for p in up_projs], dim=0),
++            ),
++            dim=0,
++        ).contiguous()
++        w2 = torch.stack([p.trellis for p in down_projs], dim=0).contiguous()
++        gate_suh = torch.stack([p.suh for p in gate_projs], dim=0).contiguous()
++        up_suh = torch.stack([p.suh for p in up_projs], dim=0).contiguous()
++        intermediate_rotations = torch.cat(
++            (
++                torch.stack([p.svh for p in gate_projs], dim=0),
++                torch.stack([p.svh for p in up_projs], dim=0),
++                torch.stack([p.suh for p in down_projs], dim=0),
++            ),
++            dim=1,
++        ).contiguous()
++        down_svh = torch.stack([p.svh for p in down_projs], dim=0).contiguous()
++        tiers.append(
++            prepare_trellis256_moe_weights(
++                w13,
++                w2,
++                hidden_size=hidden,
++                intermediate_size=intermediate,
++                num_experts=2,
++                activation="silu",
++                fc1_tile_n=tile_config[1],
++                fc2_tile_n=tile_config[3],
++                params_dtype=torch.float16,
++                w13_layout="trellis_t256_proj",
++                trellis_bits=bits,
++                codebook=_CODEBOOK,
++                gate_suh=gate_suh,
++                up_suh=up_suh,
++                intermediate_rotations=intermediate_rotations,
++                down_svh=down_svh,
++                tile_config=tile_config,
++            )
++        )
++        for local_i, global_id in enumerate(globals_t):
++            gate_w[global_id] = _decode_projection_cpu(
++                gate_projs[local_i].trellis, bits
++            )
++            up_w[global_id] = _decode_projection_cpu(up_projs[local_i].trellis, bits)
++            down_w[global_id] = _decode_projection_cpu(
++                down_projs[local_i].trellis, bits
++            )
++
++    mapping, descriptor = build_tiered_maps(
++        _TIER0_GLOBALS, _TIER1_GLOBALS, device=device
++    )
++    rotations = combine_trellis_rotations(tiers[0], tiers[1])
++    gate_w_t = tuple(gate_w[i].to(device=device, dtype=torch.float32) for i in range(4))
++    up_w_t = tuple(up_w[i].to(device=device, dtype=torch.float32) for i in range(4))
++    down_w_t = tuple(
++        down_w[i].to(device=device, dtype=torch.float32) for i in range(4)
++    )
++    return _K25Case(
++        device=device,
++        sms=int(props.multi_processor_count),
++        max_shared_mem=int(props.shared_memory_per_block_optin),
++        hidden=hidden,
++        intermediate=intermediate,
++        tile_config=tile_config,
++        tiers=(tiers[0], tiers[1]),
++        mapping=mapping,
++        descriptor=descriptor,
++        rotations=rotations,
++        gate_w=gate_w_t,
++        up_w=up_w_t,
++        down_w=down_w_t,
++    )
++
++
++def _hadamard_128(device: torch.device) -> torch.Tensor:
++    h = torch.ones(1, 1, dtype=torch.float64)
++    while h.shape[0] < 128:
++        h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)), 0)
++    return (h / (128.0**0.5)).to(device=device, dtype=torch.float32)
++
++
++def _had128(x: torch.Tensor, had: torch.Tensor) -> torch.Tensor:
++    shape = x.shape
++    return (x.reshape(*shape[:-1], -1, 128) @ had).reshape(shape)
++
++
++def _reference_moe(
++    x: torch.Tensor,
++    topk_ids: torch.Tensor,
++    topk_weights: torch.Tensor,
++    case: _K25Case,
++    output_dtype: torch.dtype,
++) -> torch.Tensor:
++    """Dequant+matmul float32 reference in the kernels' rotated bases."""
++
++    device = x.device
++    had = _hadamard_128(device)
++    m, hidden = x.shape
++    _, top_k = topk_ids.shape
++    intermediate = case.intermediate
++    route_outputs = torch.zeros(
++        (m, top_k, hidden), dtype=torch.float32, device=device
++    )
++    ids_cpu = topk_ids.detach().cpu().numpy()
++    for expert in sorted({int(e) for e in ids_cpu.reshape(-1) if int(e) >= 0}):
++        positions = np.argwhere(ids_cpu == expert)
++        token_idx = torch.from_numpy(positions[:, 0]).to(device=device, dtype=torch.long)
++        slot_idx = torch.from_numpy(positions[:, 1]).to(device=device, dtype=torch.long)
++        row = int(case.mapping[expert].item())
++        x_e = x.index_select(0, token_idx).to(torch.float32)
++
++        gate_suh = case.rotations.gate_suh[row].to(torch.float32)
++        up_suh = case.rotations.up_suh[row].to(torch.float32)
++        down_svh = case.rotations.down_svh[row].to(torch.float32)
++        rotations = case.rotations.intermediate[row].to(torch.float32)
++        rg = rotations[:intermediate]
++        ru = rotations[intermediate : 2 * intermediate]
++        sd = rotations[2 * intermediate :]
++
++        rot_g = _had128(x_e * gate_suh[None, :], had).to(torch.float16).to(torch.float32)
++        rot_u = _had128(x_e * up_suh[None, :], had).to(torch.float16).to(torch.float32)
++        gate = (rot_g @ case.gate_w[expert]).to(torch.float16).to(torch.float32)
++        up = (rot_u @ case.up_w[expert]).to(torch.float16).to(torch.float32)
++
++        gh = _had128(gate, had) * rg
++        uh = _had128(up, had) * ru
++        activated = torch.nn.functional.silu(gh) * uh * sd
++        hidden_act = (
++            _had128(activated, had).to(torch.float16).to(torch.float32)
++        )
++
++        fc2 = (hidden_act @ case.down_w[expert]).to(torch.float16).to(torch.float32)
++        out_e = _had128(fc2, had) * down_svh[None, :]
++        route_outputs[token_idx, slot_idx] = out_e
++
++    accumulated = torch.zeros((m, hidden), dtype=torch.float32, device=device)
++    weights = topk_weights.to(torch.float32)
++    for slot in range(top_k):
++        accumulated.addcmul_(
++            route_outputs[:, slot], weights[:, slot : slot + 1]
++        )
++    return accumulated.to(output_dtype)
++
++
++def _assert_close(
++    actual: torch.Tensor,
++    expected: torch.Tensor,
++    label: str,
++    *,
++    max_relative: float = 2.0e-2,
++) -> None:
++    assert tuple(actual.shape) == tuple(expected.shape), (
++        label,
++        tuple(actual.shape),
++        tuple(expected.shape),
++    )
++    assert bool(torch.isfinite(actual).all()), f"{label}: non-finite output"
++    a = actual.to(torch.float32)
++    e = expected.to(torch.float32)
++    assert float(e.norm()) > 0.0, f"{label}: all-zero reference"
++    relative = float((a - e).norm() / e.norm())
++    cosine = float(
++        torch.dot(a.reshape(-1), e.reshape(-1))
++        / (a.norm() * e.norm()).clamp_min(1.0e-12)
++    )
++    assert relative < max_relative, (
++        f"{label}: relative L2 {relative:.4e} >= {max_relative:.2e}"
++    )
++    assert cosine > 0.9995, f"{label}: cosine {cosine:.6f} <= 0.9995"
++
++
++@pytest.fixture(scope="module")
++def k25_case() -> _K25Case:
++    if not _sm12x_available():
++        pytest.skip("requires an SM120/SM121 GPU")
++    device = torch.device("cuda", torch.cuda.current_device())
++    case = _build_case(device)
++    assert case.tiers[0].trellis_bits == _K25_BITS
++    assert case.tiers[1].trellis_bits == _K3_BITS
++    return case
++
++
++def _make_routes(
++    rows: int, *, experts: tuple[int, ...], seed: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    generator = torch.Generator().manual_seed(seed)
++    choices = torch.tensor(experts, dtype=torch.long)
++    ids = torch.stack(
++        [choices[torch.randperm(len(experts), generator=generator)[:2]] for _ in range(rows)]
++    ).to(torch.int32)
++    weights = torch.softmax(
++        torch.randn((rows, 2), generator=generator, dtype=torch.float32), dim=-1
++    )
++    return ids, weights
++
++
++def _compile_launch(
++    case: _K25Case,
++    *,
++    capacity_m: int,
++    tile_config: tuple[int, int, int, int],
++    block_m: int,
++    warp_specialized: bool,
++    output_dtype: str,
++):
++    top_k = 2
++    route_num_experts = 4
++    route_slots = max_packed_route_slots(
++        capacity_m * top_k, block_m, route_num_experts
++    )
++    max_m_blocks = (route_slots + block_m - 1) // block_m
++    return compile_mixed_trellis(
++        size_m=capacity_m,
++        hidden_size=case.hidden,
++        intermediate_size=case.intermediate,
++        tier0_num_experts=2,
++        tier1_num_experts=2,
++        route_num_experts=route_num_experts,
++        top_k=top_k,
++        max_m_blocks=max_m_blocks,
++        sms=case.sms,
++        max_shared_mem=case.max_shared_mem,
++        force_tile_config=tile_config,
++        tier0_bits=_K25_BITS,
++        tier1_bits=_K3_BITS,
++        trellis_codebook=_CODEBOOK,
++        activation="silu",
++        moe_block_size=block_m,
++        rotation_input_dtype="bf16",
++        full_rotation_output_dtype=output_dtype,
++        warp_specialized=warp_specialized,
++        ws_dynamic_tiles=True if warp_specialized else False,
++    )
++
++
++@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
++def test_k25_k3_mixed_decode_matches_dequant_reference(
++    k25_case: _K25Case, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("CUTEAFD_V41_K25_PREFILL", "coop")
++    case = k25_case
++    device = case.device
++    capacity_m = 16
++    launch = _compile_launch(
++        case,
++        capacity_m=capacity_m,
++        tile_config=case.tile_config,
++        block_m=8,
++        warp_specialized=False,
++        output_dtype="fp32",
++    )
++    assert launch.tier0_bits == _K25_BITS
++    assert launch.tier1_bits == _K3_BITS
++    assert launch.trellis_codebook == _CODEBOOK
++    assert not launch.warp_specialized
++    binding = bind_mixed_trellis(
++        case.tiers[0],
++        case.tiers[1],
++        case.mapping,
++        case.descriptor,
++        case.rotations,
++        launch,
++    )
++    buffers = make_mixed_trellis_buffers(launch, device=device, sms=case.sms)
++    warmup_mixed_trellis_route_pack(launch, buffers, expert_map=case.mapping)
++
++    torch.manual_seed(20261215)
++    x = (torch.randn((capacity_m, case.hidden), device=device) * 0.05).to(
++        torch.bfloat16
++    )
++    ids, weights = _make_routes(capacity_m, experts=(0, 1, 2, 3), seed=20261216)
++    ids = ids.to(device)
++    weights = weights.to(device)
++
++    for rows in (1, 4, 16):
++        x_live = x[:rows].contiguous()
++        ids_live = ids[:rows].contiguous()
++        weights_live = weights[:rows].contiguous()
++        actual = run_bound_mixed_trellis(
++            x_live, weights_live, ids_live, binding, buffers
++        )[:rows].clone()
++        torch.cuda.synchronize(device)
++        expected = _reference_moe(
++            x_live, ids_live, weights_live, case, torch.float32
++        )
++        _assert_close(actual, expected, f"k25_k3_decode_rows{rows}")
++
++
++@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
++def test_k25_vs_k3_tier_control(
++    k25_case: _K25Case, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """K2.5-only and K3-only routes in one compiled mixed kernel each match their own tier."""
++
++    monkeypatch.setenv("CUTEAFD_V41_K25_PREFILL", "coop")
++    case = k25_case
++    device = case.device
++    capacity_m = 4
++    launch = _compile_launch(
++        case,
++        capacity_m=capacity_m,
++        tile_config=case.tile_config,
++        block_m=8,
++        warp_specialized=False,
++        output_dtype="fp32",
++    )
++    binding = bind_mixed_trellis(
++        case.tiers[0],
++        case.tiers[1],
++        case.mapping,
++        case.descriptor,
++        case.rotations,
++        launch,
++    )
++    buffers = make_mixed_trellis_buffers(launch, device=device, sms=case.sms)
++
++    torch.manual_seed(20261217)
++    x = (torch.randn((capacity_m, case.hidden), device=device) * 0.05).to(
++        torch.bfloat16
++    )
++    outputs = {}
++    for name, experts in (("k25", (2, 0)), ("k3", (3, 1))):
++        ids, weights = _make_routes(capacity_m, experts=experts, seed=20261218)
++        ids = ids.to(device)
++        weights = weights.to(device)
++        actual = run_bound_mixed_trellis(
++            x, weights, ids, binding, buffers
++        )[:capacity_m].clone()
++        torch.cuda.synchronize(device)
++        expected = _reference_moe(x, ids, weights, case, torch.float32)
++        _assert_close(actual, expected, f"k25_k3_control_{name}")
++        outputs[name] = actual
++
++    relative_between = float(
++        (outputs["k25"] - outputs["k3"]).norm()
++        / outputs["k3"].norm().clamp_min(1.0e-12)
++    )
++    assert relative_between > 1.0e-2, (
++        "K2.5 and K3 tiers produced indistinguishable outputs; "
++        f"relative difference {relative_between:.3e}"
++    )
++
++
++@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
++def test_k25_prefill_ws_matches_dequant_reference(
++    k25_case: _K25Case, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setenv("CUTEAFD_V41_K25_PREFILL", "ws")
++    case = k25_case
++    device = case.device
++    capacity_m = 128
++    tile_config = (64, 128, 64, 128)
++    launch = _compile_launch(
++        case,
++        capacity_m=capacity_m,
++        tile_config=tile_config,
++        block_m=16,
++        warp_specialized=True,
++        output_dtype="bf16",
++    )
++    assert launch.warp_specialized, "CUTEAFD_V41_K25_PREFILL=ws must select the WS kernel"
++    binding = bind_mixed_trellis(
++        case.tiers[0],
++        case.tiers[1],
++        case.mapping,
++        case.descriptor,
++        case.rotations,
++        launch,
++    )
++    buffers = make_mixed_trellis_buffers(launch, device=device, sms=case.sms)
++
++    torch.manual_seed(20261219)
++    x = (torch.randn((capacity_m, case.hidden), device=device) * 0.05).to(
++        torch.bfloat16
++    )
++    ids, weights = _make_routes(capacity_m, experts=(0, 1, 2, 3), seed=20261220)
++    ids = ids.to(device)
++    weights = weights.to(device)
++    actual = run_bound_mixed_trellis(
++        x, weights, ids, binding, buffers
++    )[:capacity_m].clone()
++    torch.cuda.synchronize(device)
++    expected = _reference_moe(x, ids, weights, case, torch.bfloat16)
++    _assert_close(
++        actual, expected, "k25_prefill_ws_rows128", max_relative=2.5e-2
++    )
+diff --git a/tests/moe/test_trellis_k25_geometry.py b/tests/moe/test_trellis_k25_geometry.py
+new file mode 100644
+index 00000000..4aeff046
+--- /dev/null
++++ b/tests/moe/test_trellis_k25_geometry.py
+@@ -0,0 +1,407 @@
++"""Host-emulation tests for the K2.5 (bits=25, MUL1) trellis tile geometry.
++
++No GPU execution and no CUTLASS JIT are needed: the kernel lane geometry is
++replicated in Python integers and the tile/8-window extraction is checked
++against a self-contained pure-torch model of the ExLlamaV3 fractional-rate
++format.  Integer tiers K2..K6 are checked through the same host model so the
++new K2.5 branch cannot change them.
++"""
++
++from __future__ import annotations
++
++import pytest
++import torch
++
++pytest.importorskip("cutlass")
++
++from b12x.moe._shared.kernels.trellis_ring import (
++    TRELLIS_BITS_K25,
++    trellis_actual_bits,
++    trellis_group_shift,
++    trellis_is_half,
++    trellis_k2,
++    trellis_tile_bytes,
++    trellis_tile_u32,
++    trellis_window_end,
++    trellis256_lane_geom_bits,
++)
++
++INTEGER_BITS = (2, 3, 4, 5, 6)
++ALL_BITS = INTEGER_BITS + (TRELLIS_BITS_K25,)
++MUL1_MULTIPLIER = 0x83DCD12D
++K25_RING_BITS = 640
++K25_WORDS = 20
++K25_TILE_U16 = 40
++# Number of bits between the newest windows of consecutive four-weight groups.
++K25_GROUP_SHIFT = 10
++# Offsets in a lane funnel word for weights (index & 3) = 0, 1, 2, 3.
++K25_WINDOW_SHIFTS = (8, 5, 3, 0)
++
++
++def _host_lane_geom(
++    bits: int,
++    lane: int,
++    weight_offset: int = 0,
++    weight_count: int = 8,
++) -> tuple[int, int, int, int]:
++    """Pure-Python replica of ``trellis256_lane_geom_bits`` (Int32 semantics)."""
++
++    ring_u32 = trellis_tile_u32(int(bits))
++    t_offset = 8 * int(lane) + int(weight_offset)
++    if trellis_is_half(bits):
++        last = t_offset + int(weight_count) - 1
++        b1 = (t_offset >> 1) * 5 + 2 + 3 * (t_offset & 1) + 640
++        b0 = b1 - 16
++        b2 = (last >> 1) * 5 + 2 + 3 * (last & 1) + 640
++    else:
++        bit_rate = int(bits)
++        b1 = (t_offset + 257) * bit_rate
++        b0 = b1 - 16
++        b2 = b1 + (int(weight_count) - 1) * bit_rate
++    i0 = b0 >> 5
++    i2 = (b2 - 1) >> 5
++    ia = i0 - ring_u32 * int(i0 >= ring_u32)
++    ib = i2 - ring_u32 * int(i2 >= ring_u32)
++    s2 = (i2 + 1) * 32 - b2
++    return ia, ib, s2, i2 - i0
++
++
++def _derived_lane_geom(
++    bits: int,
++    lane: int,
++    weight_offset: int = 0,
++    weight_count: int = 8,
++) -> tuple[int, int, int, int]:
++    """Independent derivation from the prefix-sum window ends in the contract."""
++
++    ring_bits = trellis_tile_u32(bits) * 32
++    ring_u32 = ring_bits // 32
++    first = 8 * int(lane) + int(weight_offset)
++    last = first + int(weight_count) - 1
++    first_bit = trellis_window_end(first, bits) - 16
++    last_bit = trellis_window_end(last, bits) - 1
++    # Adding one ring keeps negative starts positive without changing wrap.
++    b0 = first_bit + ring_bits
++    b2_last = last_bit + ring_bits
++    i0 = b0 // 32
++    i2 = b2_last // 32
++    ia = i0 % ring_u32
++    ib = i2 % ring_u32
++    # Funnel bit 0 must be the newest ring bit of the last window.
++    s2 = 31 - (last_bit % 32)
++    return ia, ib, s2, i2 - i0
++
++
++def _k25_step_widths() -> torch.Tensor:
++    positions = torch.arange(256, dtype=torch.long)
++    return 2 + (positions & 1)
++
++
++def _k25_ring_ends() -> torch.Tensor:
++    return torch.cumsum(_k25_step_widths(), dim=0)
++
++
++def _u16_pairs_to_u32_words(u16: torch.Tensor) -> torch.Tensor:
++    """(..., 40) uint16 pairs -> (..., 20) little-endian uint32 ring words.
++
++    This is the ExLlamaV3 / kernel memory convention: the first uint16 of each
++    pair is the low half of the word, matching ``np.frombuffer(data, '<u4')``
++    and ``exl3_frac.unpack``.
++    """
++
++    assert int(u16.shape[-1]) == K25_TILE_U16
++    low = u16[..., 0::2].to(torch.long)
++    high = u16[..., 1::2].to(torch.long)
++    return (high << 16) | low
++
++
++def _ring_bits_from_words(words: torch.Tensor) -> torch.Tensor:
++    """(..., 20) uint32 words -> (..., 640) MSB-first ring bits."""
++
++    assert int(words.shape[-1]) == K25_WORDS
++    shifts = torch.arange(31, -1, -1, dtype=torch.long)
++    bits = (words.to(torch.long)[..., :, None] >> shifts) & 1
++    return bits.reshape(*words.shape[:-1], K25_RING_BITS)
++
++
++def _oracle_k25_windows(words: torch.Tensor) -> torch.Tensor:
++    """(..., 20) uint32 words -> (..., 256) uint16 windows in ring order."""
++
++    bits = _ring_bits_from_words(words)
++    ends = _k25_ring_ends()
++    offsets = torch.arange(16, dtype=torch.long)
++    positions = (ends[:, None] - 16 + offsets[None, :]) % K25_RING_BITS
++    weights = torch.tensor(
++        [1 << shift for shift in range(15, -1, -1)], dtype=torch.long
++    )
++    states = (bits[..., positions] * weights).sum(dim=-1)
++    return states & 0xFFFF
++
++
++def _mul1_decode(states: torch.Tensor) -> torch.Tensor:
++    """Exact MUL1 decode (one fp16 fma rounding) of 16-bit states."""
++
++    x = ((states.to(torch.long) & 0xFFFF) * MUL1_MULTIPLIER) & 0xFFFFFFFF
++    byte_sum = sum((x >> shift) & 0xFF for shift in (0, 8, 16, 24))
++    # 0x6400 + byte_sum is exact fp16 (1024 + byte_sum) for byte_sum <= 1020.
++    h = (0x6400 + byte_sum).to(torch.int16).view(torch.float16)
++    kinv = torch.tensor([0x1EEE], dtype=torch.int16).view(torch.float16)
++    kbias = torch.tensor([0xC931 - 0x10000], dtype=torch.int16).view(torch.float16)
++    # Product and sum are exact in float64; the single cast matches fma.rn.f16.
++    value = (
++        h.to(torch.float64) * kinv.to(torch.float64) + kbias.to(torch.float64)
++    ).to(torch.float16)
++    return value
++
++
++def _tile_perm() -> torch.Tensor:
++    """Ring position -> row-major 16x16 tile element (ExLlamaV3 frac_perm)."""
++
++    perm = torch.empty(256, dtype=torch.long)
++    for position in range(256):
++        t = position >> 3
++        j = position & 7
++        r = (t & 3) * 2 + (j & 1) + (8 if j & 2 else 0)
++        c = (t >> 2) + (8 if j & 4 else 0)
++        perm[position] = r * 16 + c
++    return perm
++
++
++def _host_extract_k25_windows(ring_words: list[int], lane: int):
++    """Replicate the kernel's 64-bit funnel merge and 8-window split for K2.5."""
++
++    ia, ib, s2, span = _host_lane_geom(TRELLIS_BITS_K25, lane, 0, 8)
++    assert _host_lane_geom(TRELLIS_BITS_K25, lane, 0, 8) == _derived_lane_geom(
++        TRELLIS_BITS_K25, lane, 0, 8
++    )
++    merged = (int(ring_words[ia]) << 32) | int(ring_words[ib])
++    wa = (merged >> s2) & 0xFFFFFFFF
++    wb = (merged >> (s2 + trellis_group_shift(TRELLIS_BITS_K25))) & 0xFFFFFFFF
++    states = []
++    for index in range(8):
++        source = wb if index < 4 else wa
++        states.append((source >> K25_WINDOW_SHIFTS[index & 3]) & 0xFFFF)
++    return ia, ib, s2, span, wa, wb, states
++
++
++def test_k25_helpers_match_contract() -> None:
++    assert TRELLIS_BITS_K25 == 25
++    for bits in ALL_BITS:
++        half = bits == TRELLIS_BITS_K25
++        expected_k2 = 5 if half else 2 * bits
++        assert trellis_is_half(bits) is half
++        assert trellis_k2(bits) == expected_k2
++        assert trellis_actual_bits(bits) == expected_k2 / 2.0
++        assert trellis_tile_u32(bits) == 4 * expected_k2
++        assert trellis_tile_bytes(bits) == 16 * expected_k2
++        assert trellis_group_shift(bits) == 2 * expected_k2
++        ring_bits = trellis_tile_u32(bits) * 32
++        assert ring_bits == trellis_tile_bytes(bits) * 8
++        for p in range(256):
++            if half:
++                expected_end = (p >> 1) * 5 + 2 + 3 * (p & 1)
++            else:
++                expected_end = (p + 1) * bits
++            assert trellis_window_end(p, bits) == expected_end
++        assert trellis_window_end(0, bits) == (2 if half else bits)
++        assert trellis_window_end(255, bits) == ring_bits
++    assert trellis_tile_u32(25) == 20
++    assert trellis_tile_bytes(25) == 80
++    assert trellis_group_shift(25) == 10
++    assert callable(trellis256_lane_geom_bits)
++
++
++@pytest.mark.parametrize("bits", ALL_BITS)
++def test_host_lane_geom_matches_derived_geometry_for_all_lanes(bits: int) -> None:
++    ring_u32 = trellis_tile_u32(bits)
++    for lane in range(32):
++        for weight_offset in range(8):
++            for weight_count in range(1, 9 - weight_offset):
++                got = _host_lane_geom(bits, lane, weight_offset, weight_count)
++                want = _derived_lane_geom(bits, lane, weight_offset, weight_count)
++                assert got == want, (bits, lane, weight_offset, weight_count)
++                ia, ib, s2, span = got
++                assert 0 <= ia < ring_u32
++                assert 0 <= ib < ring_u32
++                assert 0 <= s2 < 32
++                assert span >= 0
++                if bits == TRELLIS_BITS_K25:
++                    assert span <= 1, (lane, weight_offset, weight_count, span)
++    assert trellis_tile_u32(bits) == ring_u32
++
++
++def test_k25_ring_wraps_at_20_words() -> None:
++    assert trellis_tile_u32(25) == 20
++    # Lane 0's first window starts at ring bit 626, i.e. word 19, and its
++    # last window ends at word 0: the read must wrap across the 640-bit ring.
++    assert _host_lane_geom(25, 0, 0, 8) == (19, 0, 12, 1)
++    assert trellis_window_end(0, 25) - 16 + K25_RING_BITS == 626
++    assert trellis_window_end(7, 25) - 1 == 19
++    # Lane 1 starts at word 0 and ends at word 1, exercising the inward split.
++    assert _host_lane_geom(25, 1, 0, 8) == (0, 1, 24, 1)
++    for lane in range(32):
++        ia, ib, s2, span = _host_lane_geom(25, lane, 0, 8)
++        assert 0 <= ia < K25_WORDS and 0 <= ib < K25_WORDS
++        assert span == (ib - ia) % K25_WORDS
++        assert span == 1
++        b0 = trellis_window_end(8 * lane, 25) + K25_RING_BITS - 16
++        assert b0 % 32 % 2 == 0
++        assert b0 % 32 <= 30
++        assert s2 == 31 - ((trellis_window_end(8 * lane + 7, 25) - 1) % 32)
++
++
++def test_k25_oracle_is_tail_biting_prefix_sum() -> None:
++    widths = _k25_step_widths()
++    assert widths.tolist() == [2 + (i & 1) for i in range(256)]
++    ends = _k25_ring_ends()
++    assert int(ends[0]) == 2
++    assert int(ends[15]) == 40
++    assert int(ends[255]) == K25_RING_BITS
++    for position in range(256):
++        assert int(ends[position]) == trellis_window_end(position, 25)
++
++
++def test_k25_extraction_and_decode_matches_oracle_for_all_lanes() -> None:
++    generator = torch.Generator().manual_seed(20261215)
++    tiles = torch.randint(
++        0, 1 << 16, (6, K25_TILE_U16), generator=generator, dtype=torch.long
++    )
++    edge_tiles = torch.tensor(
++        [
++            [0] * K25_TILE_U16,
++            [0xFFFF] * K25_TILE_U16,
++            [0xAAAA] * K25_TILE_U16,
++            [0x5555] * K25_TILE_U16,
++        ],
++        dtype=torch.long,
++    )
++    u16 = torch.cat((tiles, edge_tiles), dim=0)
++    words = _u16_pairs_to_u32_words(u16)
++    # Check the uint16-pair packing convention explicitly.
++    assert int(words[0, 0]) == int(u16[0, 0]) | (int(u16[0, 1]) << 16)
++
++    oracle_states = _oracle_k25_windows(words)
++    oracle_values = _mul1_decode(oracle_states)
++    perm = _tile_perm()
++    tiles_row_major = torch.empty_like(oracle_values)
++    tiles_row_major[:, perm] = oracle_values
++
++    for tile_index in range(int(words.shape[0])):
++        ring_words = [int(v) for v in words[tile_index].tolist()]
++        for lane in range(32):
++            ia, ib, s2, span, wa, wb, states = _host_extract_k25_windows(
++                ring_words, lane
++            )
++            assert span == 1
++            merged = (ring_words[ia] << 32) | ring_words[ib]
++            expected_states = oracle_states[
++                tile_index, 8 * lane : 8 * lane + 8
++            ].tolist()
++            assert states == expected_states, (tile_index, lane, ia, ib, s2)
++            decoded = _mul1_decode(torch.tensor(states, dtype=torch.long))
++            expected_values = oracle_values[
++                tile_index, 8 * lane : 8 * lane + 8
++            ]
++            assert torch.equal(
++                decoded.view(torch.int16), expected_values.view(torch.int16)
++            ), (tile_index, lane)
++            # Ring position p lands at row-major element tile_perm[p].
++            for j in range(8):
++                position = 8 * lane + j
++                assert torch.equal(
++                    tiles_row_major[tile_index, int(perm[position])], decoded[j]
++                )
++            # Each weight's window starts at the contract end offset from the
++            # newest window in the 64-bit merged ring stream.
++            last_end = trellis_window_end(8 * lane + 7, 25)
++            for index in range(8):
++                position = 8 * lane + index
++                offset = last_end - trellis_window_end(position, 25)
++                stream_window = (merged >> (s2 + offset)) & 0xFFFF
++                assert stream_window == states[index], (
++                    tile_index,
++                    lane,
++                    index,
++                    offset,
++                )
++            # The wa/wb split at group_shift=10 gives each group 24 live bits.
++            group_mask = (1 << 24) - 1
++            for index in range(4):
++                assert ((wb >> K25_WINDOW_SHIFTS[index]) & 0xFFFF) == states[index]
++                assert ((wa >> K25_WINDOW_SHIFTS[index]) & 0xFFFF) == states[index + 4]
++            # The four-weight groups only consume bits 0..23 of each word.
++            assert all(
++                ((word >> shift) & 0xFFFF)
++                == (((word & group_mask) >> shift) & 0xFFFF)
++                for word in (wa, wb)
++                for shift in K25_WINDOW_SHIFTS
++            )
++
++
++def test_k25_group_split_is_exact_four_weight_groups() -> None:
++    # Verify the [8, 5, 3, 0] shifts with group_shift=10 equal the direct
++    # full-stream offsets [18, 15, 13, 10, 8, 5, 3, 0] for indices 0..7.
++    last_end = trellis_window_end(7, 25)
++    offsets = [last_end - trellis_window_end(i, 25) for i in range(8)]
++    assert offsets == [18, 15, 13, 10, 8, 5, 3, 0]
++    reconstructed = []
++    for index in range(8):
++        base = 0 if index >= 4 else K25_GROUP_SHIFT
++        shift = K25_WINDOW_SHIFTS[index & 3]
++        reconstructed.append(base + shift)
++    assert reconstructed == offsets
++    for index in range(8):
++        # Oldest bit of the field is at shift+15; all fields fit in 24 bits.
++        assert K25_WINDOW_SHIFTS[index & 3] + 15 <= 23
++
++
++def test_k25_self_contained_oracle_matches_tooling_oracle() -> None:
++    exl3_frac = pytest.importorskip("exl3_frac")
++    assert exl3_frac.step_widths(25).tolist() == _k25_step_widths().tolist()
++    assert exl3_frac.ring_ends(25).tolist() == _k25_ring_ends().tolist()
++    assert exl3_frac.tile_perm().tolist() == _tile_perm().tolist()
++    for bits in ALL_BITS:
++        expected_widths = [2 + (i & 1) for i in range(256)] if bits == 25 else [bits] * 256
++        assert exl3_frac.step_widths(bits).tolist() == expected_widths
++        assert exl3_frac.ring_ends(bits).tolist() == [
++            trellis_window_end(i, bits) for i in range(256)
++        ]
++    generator = torch.Generator().manual_seed(2505)
++    u16 = torch.randint(0, 1 << 16, (4, K25_TILE_U16), generator=generator, dtype=torch.long)
++    import numpy as np
++
++    packed_np = (
++        u16.to(torch.int32).numpy().astype(np.uint16).view(np.int16).reshape(4, K25_TILE_U16)
++    )
++    got_windows = exl3_frac.unpack(packed_np, 25)
++    words = _u16_pairs_to_u32_words(u16)
++    want_windows = _oracle_k25_windows(words)
++    assert got_windows.astype(np.int64).tolist() == want_windows.tolist()
++    got_values = exl3_frac.decode(got_windows, "mul1")
++    want_values = _mul1_decode(want_windows).numpy()
++    assert np.array_equal(got_values.view(np.uint16), want_values.view(np.uint16))
++
++
++def test_native_trellis_k25_reference_matches_oracle() -> None:
++    """Exercise the tests/_reference oracle path used by the GPU tests."""
++
++    from tests._reference.native_trellis import Reference
++
++    generator = torch.Generator().manual_seed(20261221)
++    u16 = torch.randint(
++        0, 1 << 16, (3, K25_TILE_U16), generator=generator, dtype=torch.long
++    )
++    words = _u16_pairs_to_u32_words(u16)
++    want_values = _mul1_decode(_oracle_k25_windows(words))
++    want_tiles = torch.empty_like(want_values)
++    want_tiles[:, _tile_perm()] = want_values
++    # Native int16 tensor bytes must decode to the same values (memory <u4).
++    signed = u16.to(torch.long)
++    signed = torch.where(signed >= 0x8000, signed - 0x10000, signed).to(torch.int16)
++    got = Reference("mul1").decode_tiles(signed.numpy().tobytes(), 25)
++    assert got.shape == (3, 16, 16)
++    got_tensor = torch.from_numpy(got).to(torch.float32)
++    want_tensor = want_tiles.to(torch.float32).reshape(3, 16, 16)
++    assert torch.equal(got_tensor, want_tensor)
++    with pytest.raises(ValueError, match="mul1"):
++        Reference("mcg").decode_tiles(signed.numpy().tobytes(), 25)

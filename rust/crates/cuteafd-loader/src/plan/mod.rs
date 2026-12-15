@@ -1676,6 +1676,12 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
     // One contract for every routed format present (EXL3 K3 and K4 tiers
     // share theirs); mixed packages keep the layouts they all have.
     let contracts: Vec<ExpertContract> = routed_operands.values().filter_map(|op| model.experts(op)).collect();
+    // A V4.1 K2.5/K3 checkpoint also stores K3 layers; operand-only detection
+    // names those K3 layers with the K2/K3 package, but the checkpoint-wide
+    // decoder pair is K2.5/K3.
+    let contracts: Vec<ExpertContract> = if contracts.iter().any(|c| c.package.contains(":exl3-k2h3")) {
+        contracts.into_iter().filter(|c| !c.package.contains(":exl3-k23")).collect()
+    } else { contracts };
     let contract = contracts.first().cloned().map(|mut first| {
         for other in &contracts[1..] {
             first.spark_worlds.retain(|w| other.spark_worlds.contains(w));

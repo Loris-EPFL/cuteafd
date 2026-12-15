@@ -99,6 +99,16 @@ def relative(path):
     return str(path.relative_to(ROOT))
 
 
+def test_exl3_tier_arguments_accept_k25_package_tag():
+    spec = importlib.util.spec_from_file_location('placement_jobs_k25', ROOT / 'scripts/build/export-placement-inputs.py')
+    publisher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(publisher)
+    assert publisher.exl3_tier_arguments('23') == '2,3'
+    assert publisher.exl3_tier_arguments('2h3') == '25,3'
+    with pytest.raises(ValueError, match='invalid EXL3 tier tag'):
+        publisher.exl3_tier_arguments('2h')
+
+
 def test_placement_job_specs_match_what_the_exporters_derive():
     spec = importlib.util.spec_from_file_location('placement_jobs_check', ROOT / 'scripts/build/export-placement-inputs.py')
     publisher = importlib.util.module_from_spec(spec)

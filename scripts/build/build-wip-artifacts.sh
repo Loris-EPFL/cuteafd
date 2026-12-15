@@ -235,6 +235,9 @@ wip_native_key() {
       grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F)_AOT=OFF$' |
       grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID)=' |
       LC_ALL=C sort
+    # K2.5 prefill arm changes the exported Spark program set; key only when
+    # set so every existing integer/slot native key stays unchanged.
+    [[ -z "${CUTEAFD_V41_K25_PREFILL:-}" ]] || printf 'k25-prefill %s\n' "$CUTEAFD_V41_K25_PREFILL"
     printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
       "$coordinator_aot" "$xgrammar" "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot"
     # Bind the resolved scope, even when these are shell defaults rather than

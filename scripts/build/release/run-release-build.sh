@@ -113,13 +113,26 @@ python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$build_root" "$so
   || die "build filesystem preflight failed (never build under /mnt/scratch)"
 
 if [[ -d "$source_dir/.git" || -f "$source_dir/.git" ]]; then
+  # Restore CuteAFD's locked SparkInfer patch series before the source checks;
+  # a fresh clone checks out the upstream base revision in the submodule.
+  if [[ -f "$source_dir/scripts/build/sparkinfer-patches.py" &&
+        -f "$source_dir/third_party/sparkinfer.lock.json" ]]; then
+    python3 "$source_dir/scripts/build/sparkinfer-patches.py" apply \
+      --source "$source_dir/third_party/sparkinfer" \
+      --lock "$source_dir/third_party/sparkinfer.lock.json" || \
+      die "could not restore the locked SparkInfer tree"
+  fi
   if [[ "$allow_dirty" != 1 ]]; then
-    dirty="$(git -C "$source_dir" status --porcelain=v1 -uall | head -20)"
-    [[ -z "$dirty" ]] || {
+    dirty="$(git -C "$source_dir" status --porcelain=v1 -uall || true)"
+    unexpected="$(printf '%s\n' "$dirty" | grep -v '^ M third_party/sparkinfer$' || true)"
+    if [[ -n "$unexpected" ]]; then
       echo "dirty source tree in $source_dir:" >&2
-      echo "$dirty" >&2
+      printf '%s\n' "$dirty" | head -20 >&2
       die "refusing a dirty source tree without --allow-dirty"
-    }
+    fi
+    if [[ -n "$dirty" ]]; then
+      echo "== SparkInfer working tree carries the locked patch series (source manifest will record it) =="
+    fi
   fi
   source_revision="$(git -C "$source_dir" rev-parse HEAD 2>/dev/null || echo unknown)"
   submodule_state="$(git -C "$source_dir" submodule status --recursive 2>/dev/null | tr '\n' '|' || true)"

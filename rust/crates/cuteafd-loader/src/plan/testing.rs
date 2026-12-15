@@ -372,7 +372,7 @@ pub fn exl3(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
 /// A complete EXL3 MUL1 projection `[n, k]` at `bits`.
 pub fn exl3_mul1(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
     vec![
-        t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]),
+        t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, crate::tile_u16(bits)]),
         t(format!("{name}.suh"), "F16", &[k]),
         t(format!("{name}.svh"), "F16", &[n]),
         t(format!("{name}.mul1"), "I32", &[]),
@@ -1244,18 +1244,23 @@ fn v4_block(cfg: &crate::families::deepseek_v4::DeepseekV4Config, prefix: &str, 
 /// The fixed official V4.1 header contract over sparse payloads, split into its
 /// 48 required shard names. This never reads HF_HOME or allocates tensor data.
 pub fn write_v41_snapshot(dir: &Path) {
-    write_v41_snapshot_format(dir, false, None);
+    write_v41_snapshot_format(dir, false, None, false);
 }
 
 /// ModelOpt's calibrated W4A4 expert headers with the official non-expert tensors.
 pub fn write_v41_nvfp4_snapshot(dir: &Path) {
-    write_v41_snapshot_format(dir, true, None);
+    write_v41_snapshot_format(dir, true, None, false);
 }
 
 /// Raw routed-only EXL3 publication, with source-precision draft experts.
 pub fn write_v41_exl3_snapshot(dir: &Path, bits: usize) {
     assert!((2..=5).contains(&bits));
-    write_v41_snapshot_format(dir, false, Some(bits));
+    write_v41_snapshot_format(dir, false, Some(bits), false);
+}
+
+/// Mia 2.9 bpw layout: layers 0-17 and 26-39 K3, layers 18-25 K2.5 MUL1.
+pub fn write_v41_k25_snapshot(dir: &Path) {
+    write_v41_snapshot_format(dir, false, Some(3), true);
 }
 
 /// Manifest-only native segment inventory for synthetic planner snapshots.
@@ -1335,12 +1340,12 @@ pub fn write_v41_workspaces(dir: &Path) -> std::path::PathBuf {
     programs
 }
 
-fn write_v41_snapshot_format(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>) {
-    let key = format!("v41-headers-v1-{nvfp4}-{exl3_bits:?}");
-    header_templates::snapshot(dir, &key, |root| write_v41_snapshot_uncached(root, nvfp4, exl3_bits));
+fn write_v41_snapshot_format(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>, k25: bool) {
+    let key = format!("v41-headers-v1-{nvfp4}-{exl3_bits:?}-{k25}");
+    header_templates::snapshot(dir, &key, |root| write_v41_snapshot_uncached(root, nvfp4, exl3_bits, k25));
 }
 
-fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>) {
+fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>, k25: bool) {
     let mut config: Value = serde_json::from_str(include_str!(
         "../families/deepseek_v41/official-v41-config.json")).unwrap();
     if nvfp4 {
@@ -1361,7 +1366,8 @@ fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>
         let native = config["quantization_config"].clone();
         // The hybrid composite's compact block: Mia's routed-expert tiers over
         // the official native contract they replace (v41_config checks equality).
-        config["quantization_config"] = json!({"quant_method":"exl3","bits":bits as f64,
+        let config_bits = if k25 { 2.92 } else { bits as f64 };
+        config["quantization_config"] = json!({"quant_method":"exl3","bits":config_bits,
             "codebook":"mul1","out_scales":"always","head_bits":6,
             "original_quantization_config":native});
     }
@@ -1396,8 +1402,11 @@ fn write_v41_snapshot_uncached(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>
                 if name.ends_with(".scale") { continue; }
                 let prefix = name.strip_suffix(".weight").expect("official expert weight");
                 let (n,k) = if prefix.ends_with(".w2") { (5120,2304) } else { (2304,5120) };
-                // Mia's tiers: K2 on layers 18-22, the publication width elsewhere.
-                let tier = if (18..=22).contains(&layer) { 2 } else { exl3_bits.unwrap() };
+                // Mia's tiers: K2 on layers 18-22 for the older fixture, or
+                // K2.5 on layers 18-25 with K3 elsewhere for the 2.9 bpw layout.
+                let tier = if k25 {
+                    if (18..=25).contains(&layer) { crate::K25 } else { exl3_bits.unwrap() }
+                } else if (18..=22).contains(&layer) { 2 } else { exl3_bits.unwrap() };
                 (exl3_mul1(prefix,n,k,tier), true)
             } else if nvfp4 && name.starts_with("layers.") && name.contains(".ffn.experts.") {
                 if name.ends_with(".scale") { continue; }

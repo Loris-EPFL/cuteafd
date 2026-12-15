@@ -4,6 +4,7 @@ use crate::formats::exl3_storage::{
     check_quantization_config, derive_storage_map, mcg_marker_shape,
     Exl3Module, Exl3StorageMap, Exl3StorageSource,
 };
+use crate::formats::exl3_tiers::{is_tier, k2, tile_bytes, tile_u16, K25};
 use crate::SafetensorsTensorMetadata;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
@@ -59,17 +60,22 @@ impl V41Exl3Projection {
         [
             self.input_features / 16,
             self.output_features / 16,
-            16 * self.bits,
+            tile_u16(self.bits),
         ]
     }
 
     pub fn trellis_bytes(&self) -> usize {
-        self.input_features * self.output_features * self.bits / 8
+        (self.input_features / 16) * (self.output_features / 16) * tile_bytes(self.bits)
     }
 
     /// Check the physical safetensors header against the declared projection.
     /// The manifest alone is never proof of the actual checkpoint's layout.
     pub fn validate_tensor(&self, tensor: &SafetensorsTensorMetadata) -> Result<()> {
+        ensure!(
+            self.bits != K25 || self.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+            "EXL3 K2.5 projection {} requires the MUL1 codebook",
+            self.name
+        );
         let (prefix, suffix) = tensor
             .name
             .rsplit_once('.')
@@ -257,21 +263,31 @@ impl V41Exl3Manifest {
 pub(crate) fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
-    let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
+    let bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
     ensure!(
-        !bits.is_empty() && bits.iter().all(|b| (2..=6).contains(b)),
-        "EXL3 decoder family must contain K2..K6 projections"
+        !bits.is_empty() && bits.iter().all(|b| is_tier(*b)),
+        "EXL3 decoder family must contain K2..K6 or K2.5 projections"
+    );
+    ensure!(
+        projections.values().all(|p| p.bits != K25
+            || p.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1),
+        "EXL3 K2.5 requires the MUL1 codebook"
     );
     ensure!(bits.len() <= 2,
         "unsupported: EXL3 with {} expert tiers (2 supported); tensors: {}",
         bits.len(), bits.iter().filter_map(|bit| projections.values().find(|p| p.bits == *bit))
             .map(|p| format!("{} (K{})", p.name, p.bits)).collect::<Vec<_>>().join(", "));
+    // Tier lists are ascending by real bits (2.5 sits between K2 and K3).
+    let mut tiers: Vec<usize> = bits.into_iter().collect();
+    tiers.sort_by_key(|&bit| k2(bit));
     // Native mixed kernels retain an empty adjacent tier for uniform models.
-    if bits.len() == 1 {
-        let bit = *bits.first().unwrap();
-        bits.insert(if bit == 6 { 5 } else { bit + 1 });
+    if tiers.len() == 1 {
+        let bit = tiers[0];
+        let adjacent = if bit == K25 { 3 } else if bit == 6 { 5 } else { bit + 1 };
+        tiers.push(adjacent);
+        tiers.sort_by_key(|&bit| k2(bit));
     }
-    Ok(bits.into_iter().collect())
+    Ok(tiers)
 }
 
 /// The checkpoint's decoder tiers, or `preferred` (the tier pair the
@@ -281,9 +297,11 @@ pub(crate) fn decoder_family_preferring(
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
     let family = decoder_family(projections)?;
-    let covered = preferred.len() == 2
-        && preferred[0] + 1 == preferred[1]
-        && preferred.iter().all(|bits| (2..=6).contains(bits))
+    let adjacent = preferred.len() == 2 && k2(preferred[0]) < k2(preferred[1])
+        && (matches!((preferred[0], preferred[1]), (K25, 3))
+            || (matches!(preferred[0], 2..=5) && preferred[1] == preferred[0] + 1));
+    let covered = adjacent
+        && preferred.iter().all(|bits| is_tier(*bits))
         && projections.values().all(|p| preferred.contains(&p.bits));
     Ok(if covered { preferred.to_vec() } else { family })
 }
@@ -595,9 +613,13 @@ fn build_deepseek_v4_manifest(
                         module.codebook.marker()
                     );
                     ensure!(
-                        (2..=6).contains(&module.bits),
-                        "projection {name} is K{}; the expert kernels run K2..K6",
+                        is_tier(module.bits),
+                        "projection {name} is K{}; the expert kernels run K2..K6 or K2.5",
                         module.bits
+                    );
+                    ensure!(
+                        module.bits != K25 || module.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                        "projection {name} is K2.5, which requires the MUL1 codebook"
                     );
                     ensure!(
                         input % 128 == 0 && output % 128 == 0,
@@ -792,7 +814,7 @@ mod tests {
                         let k = bits(&name);
                         let (input, output) = if kind == V41Exl3ProjectionKind::Down { (384, 256) } else { (256, 384) };
                         let tensors = serde_json::json!({
-                            format!("{name}.trellis"): {"shape": [input / 16, output / 16, 16 * k], "torch_dtype": "int16"},
+                            format!("{name}.trellis"): {"shape": [input / 16, output / 16, crate::tile_u16(k)], "torch_dtype": "int16"},
                             format!("{name}.suh"): {"shape": [input], "torch_dtype": "float16"},
                             format!("{name}.svh"): {"shape": [output], "torch_dtype": "float16"},
                             format!("{name}.mcg"): {"shape": [], "torch_dtype": "int32"},
@@ -802,7 +824,7 @@ mod tests {
                             "quant_format": "exl3", "stored_tensors": tensors,
                         }));
                         headers.extend([
-                            header(format!("{name}.trellis"), DType::I16, vec![input / 16, output / 16, 16 * k], 2),
+                            header(format!("{name}.trellis"), DType::I16, vec![input / 16, output / 16, crate::tile_u16(k)], 2),
                             header(format!("{name}.suh"), DType::F16, vec![input], 2),
                             header(format!("{name}.svh"), DType::F16, vec![output], 2),
                             header(format!("{name}.mcg"), DType::I32, mcg.to_vec(), 4),
@@ -1166,6 +1188,85 @@ mod tests {
         assert_eq!(read_publication(&config, &[], shape, &k3, &[2, 3]).unwrap().decoder_tiers(), &[2, 3]);
         let (_, _, _, mixed) = deepseek_v4_publication_with(|name| if name.contains("down") { 4 } else { 3 }, &[1]);
         assert_eq!(read_publication(&config, &[], shape, &mixed, &[2, 3]).unwrap().decoder_tiers(), &[3, 4]);
+    }
+
+    #[test]
+    fn k25_family_is_ascending_by_real_bits_and_prefers_k2h3() -> Result<()> {
+        let mut projections = BTreeMap::new();
+        for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
+            let name = V41Exl3Naming::HfMlp.projection(false, 0, 0, kind).unwrap();
+            let (input, output) = if kind == V41Exl3ProjectionKind::Down { (384, 256) } else { (256, 384) };
+            projections.insert(name.clone(), V41Exl3Projection {
+                name, kind, bits: 25,
+                codebook: crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                input_features: input, output_features: output,
+            });
+        }
+        assert_eq!(decoder_family(&projections)?, vec![25, 3]);
+        assert_eq!(decoder_family_preferring(&projections, &[25, 3])?, vec![25, 3]);
+        assert_eq!(decoder_family_preferring(&projections, &[2, 3])?, vec![25, 3]);
+        let mut mixed = projections.clone();
+        for projection in mixed.values_mut().filter(|p| p.bits == 25) { projection.bits = 3; }
+        assert_eq!(decoder_family(&mixed)?, vec![3, 4]);
+        let mut bad_book = projections.clone();
+        bad_book.values_mut().next().unwrap().codebook = crate::formats::exl3_storage::Exl3Codebook::Mcg;
+        assert!(decoder_family(&bad_book).is_err());
+        let mixed_k25 = {
+            let mut p = projections.clone();
+            p.values_mut().next().unwrap().bits = 3;
+            p
+        };
+        assert_eq!(decoder_family(&mixed_k25)?, vec![25, 3]);
+        assert_eq!(decoder_family_preferring(&mixed_k25, &[25, 3])?, vec![25, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn k25_manifest_selects_the_k2h3_mul1_family_and_rejects_non_mul1() -> Result<()> {
+        let k25_layer0 = |name: &str| if name.contains("model.layers.0.") { 25 } else { 3 };
+        let (config, manifest, shape, mut headers) = deepseek_v4_publication_with(k25_layer0, &[]);
+        assert_eq!(headers.iter().find(|t| t.name.ends_with(".trellis")
+            && t.name.contains("model.layers.0.")).unwrap().shape[2], 40);
+        let converted = |name: &str| name.strip_suffix(".mcg").map(|stem| format!("{stem}.mul1"));
+        // MCG markers with K2.5 trellises are rejected.
+        let error = read_publication(&config, &[("quantize_config.json", &manifest)], shape, &headers, &[])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("K2.5, which requires the MUL1 codebook"), "{error:#}");
+        for tensor in &mut headers {
+            if let Some(renamed) = converted(&tensor.name) { tensor.name = renamed; }
+        }
+        let mut manifest = manifest;
+        let storage = manifest["tensor_storage"].as_object_mut().unwrap();
+        let entries = std::mem::take(storage);
+        for (name, mut entry) in entries {
+            let tensors = entry["stored_tensors"].as_object_mut().unwrap();
+            let renamed = tensors.iter().map(|(tensor, spec)| {
+                (converted(tensor).unwrap_or_else(|| tensor.clone()), spec.clone())
+            }).collect();
+            *tensors = renamed;
+            entry.as_object_mut().unwrap().remove("mcg_multiplier");
+            entry["mul1_multiplier"] = serde_json::json!(crate::formats::exl3_storage::EXL3_MUL1_MULTIPLIER);
+            storage.insert(name, entry);
+        }
+        let mut mul1_config = config;
+        mul1_config["quantization_config"]["codebook"] = Value::from("mul1");
+        manifest["codebook"] = Value::from("mul1");
+        let parsed = read_publication(&mul1_config, &[("quantize_config.json", &manifest)],
+            shape, &headers, &[])?;
+        assert_eq!(parsed.codebook(), crate::Exl3Codebook::Mul1);
+        assert_eq!(parsed.decoder_tiers(), &[25, 3]);
+        assert_eq!(parsed.package_name("v41"), "exl3-v41-k2h3-mul1");
+        assert_eq!(parsed.projections["model.layers.0.mlp.experts.0.gate_proj"].trellis_shape(),
+            [16, 24, 40]);
+        assert_eq!(parsed.projections["model.layers.0.mlp.experts.0.gate_proj"].trellis_bytes(),
+            16 * 24 * 80);
+        assert_eq!(parsed.projections["model.layers.1.mlp.experts.0.gate_proj"].trellis_shape(),
+            [16, 24, 48]);
+        assert_eq!(read_publication(&mul1_config, &[], shape, &headers, &[25, 3])?.decoder_tiers(),
+            &[25, 3]);
+        assert_eq!(read_publication(&mul1_config, &[], shape, &headers, &[2, 3])?.decoder_tiers(),
+            &[25, 3]);
+        Ok(())
     }
 
     /// A storage map that disagrees with the headers is an error naming the

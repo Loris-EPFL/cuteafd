@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 
 PROVENANCE_SCHEMA = 1
 SPARKINFER_LICENSE_SPDX = "Apache-2.0"
-PROVENANCE_FIELDS = {
+PROVENANCE_REQUIRED_FIELDS = {
     "schema",
     "component",
     "repository",
@@ -26,6 +26,8 @@ PROVENANCE_FIELDS = {
     "license",
     "notices",
 }
+PROVENANCE_OPTIONAL_FIELDS = {"patches"}
+PROVENANCE_FIELDS = PROVENANCE_REQUIRED_FIELDS | PROVENANCE_OPTIONAL_FIELDS
 
 
 class ReleaseProvenanceError(RuntimeError):
@@ -165,7 +167,7 @@ def expected_provenance(
     _validate_package_license(source, distributed_license)
     repository = str(lock_data["repository"])
     _validate_notices(source, notices, repository)
-    return {
+    provenance = {
         "schema": PROVENANCE_SCHEMA,
         "component": "sparkinfer",
         "repository": repository,
@@ -181,6 +183,9 @@ def expected_provenance(
             "sha256": file_sha256(notices),
         },
     }
+    if lock_data.get("patches"):
+        provenance["patches"] = lock_data["patches"]
+    return provenance
 
 
 def write_provenance(path: Path, provenance: dict[str, object]) -> None:
@@ -206,7 +211,11 @@ def verify_provenance(path: Path, expected: dict[str, object]) -> None:
         raise ReleaseProvenanceError(
             f"invalid SparkInfer release provenance {path}: {exc}"
         ) from exc
-    if not isinstance(actual, dict) or set(actual) != PROVENANCE_FIELDS:
+    if (
+        not isinstance(actual, dict)
+        or not PROVENANCE_REQUIRED_FIELDS <= set(actual)
+        or not set(actual) <= PROVENANCE_FIELDS
+    ):
         fields = sorted(actual) if isinstance(actual, dict) else type(actual).__name__
         raise ReleaseProvenanceError(
             f"SparkInfer release provenance fields are invalid: {fields}"

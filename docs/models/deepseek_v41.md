@@ -95,11 +95,10 @@ open driver does not provide; `SPARK_INTAKE=pinned` is the working mode there
 [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
 quantizes the routed experts at K3 (layers 0-17, 26-39) and a half-integer K2.5
 (layers 18-25: 40 words per 256-weight tile, alternating 2- and 3-bit trellis steps).
-The loader and the b12x kernels accept only integer K, so compose the hybrid after
-re-encoding those eight layers to K3 in the tile domain (no Hessian: unpack the
-windows, decode with the mul1 codebook, quantize at K3, pack; `suh`/`svh`/`mul1`
-are unchanged). The re-encode adds 1.72% relative tile-domain error on those layers
-and costs about 3 GiB per Spark (about 95 GiB each in total):
+The legacy workaround re-encoded those eight layers to K3 in the tile domain (no
+Hessian: unpack the windows, decode with the mul1 codebook, quantize at K3, pack;
+`suh`/`svh`/`mul1` are unchanged), adding 1.72% relative tile-domain error on those
+layers and costing about 3 GiB per Spark (about 95 GiB each in total):
 
 ```bash
 # in a CUDA container with exllamav3 1.7.4 built for the card (about 45 min on an RTX 5090)
@@ -109,7 +108,8 @@ python3 python/tools/hf/exl3_patch_storage_map.py quantization_config.json OUT/q
 
 Replace those shards and `quantization_config.json` in the Mia source directory on each
 Spark, then run `compose_v41_exl3_hybrid.py` as above with
-`--official-repo deepseek-ai/DeepSeek-V4.1-Flash-1214`. The composer prunes the module
+`--official-repo deepseek-ai/DeepSeek-V4.1-Flash-1214` (this re-encode workflow is
+superseded by the native K2.5 path below). The composer prunes the module
 map to the routed backbone experts, writes a `README.md` whose `base_model` names the
 official 1214 repository and copies its `encoding/encoding.py`, so the served profile
 resolves to the 1214 rules (`DropCompletedIsolated`). `VISION=spark` also needs the
@@ -153,6 +153,23 @@ neutral.
 Starting configs (WIP qualification; replace the Spark hosts and lanes):
 [2 Sparks, all experts remote](../../examples/configs/deepseek-v41-exl3-mia-2spark.config) ·
 [2 Sparks + RTX layer onboarding](../../examples/configs/deepseek-v41-exl3-mia-2spark-rtx.config).
+
+### Native K2.5 path (tiers [25,3])
+
+Tier 25 is the EXL3 K2.5 code (MUL1 codebook only; 20 uint32 / 80-byte tile,
+16-byte aligned). A checkpoint with the eight K2.5 layers and thirty-two K3
+layers resolves to checkpoint-wide tiers `[25, 3]` and builds the package
+`exl3-v41-k2h3-mul1` (K25 renders as `2h` in the package tag). Configure it with
+`CUTEAFD_EXPERT_FAMILIES=v41:exl3-k2h3-mul1` or let the WIP scope derive the
+tag from the routed trellis headers (40 uint16 -> 25 only beside a `.mul1`
+marker). Compose the hybrid with `compose_v41_exl3_hybrid.py --keep-half-int`
+on the unconverted Mia source; the composer keeps the half-integer shards and
+declares `bits_per_weight: 25` for their storage-map entries (the loader also
+accepts the original snapshot's exact `2.5`). Users no longer need the K3
+re-encode or `exl3_patch_storage_map.py` for 1214: the native path avoids the
+re-encode's tile-domain error and saves about 3 GiB per Spark, and the
+installed package name for 1214 changes from `exl3-v41-k23-mul1` to
+`exl3-v41-k2h3-mul1`. Launch keys are unchanged.
 
 ## Engineering summary
 

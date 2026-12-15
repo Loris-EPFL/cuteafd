@@ -253,7 +253,7 @@ impl OfficialV41Catalog {
 
     /// Private catalog headers are immutable between explicit draft selections.
     /// Reuse each layer's validated rank costs across admission candidates.
-    pub(crate) fn exl3_spark_arena_bytes(&self, layer: usize, world: usize) -> Result<Vec<u64>> {
+    pub fn exl3_spark_arena_bytes(&self, layer: usize, world: usize) -> Result<Vec<u64>> {
         let mut cache = self.exl3_arena_bytes.lock().expect("catalog arena cache poisoned");
         if let Some(bytes) = cache.get(&(layer, world)) { return Ok(bytes.clone()); }
         let manifest = self.exl3().context("Spark EXL3 budget needs EXL3 headers")?;

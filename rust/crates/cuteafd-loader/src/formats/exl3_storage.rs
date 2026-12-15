@@ -48,7 +48,7 @@ impl Exl3Codebook {
     pub fn multiplier(self) -> u32 { match self { Self::Mcg => EXL3_MCG_MULTIPLIER as u32, Self::Mul1 => EXL3_MUL1_MULTIPLIER as u32 } }
     pub fn package_suffix(self) -> &'static str { match self { Self::Mcg => "", Self::Mul1 => "-mul1" } }
     pub fn package_name(self, family: &str, tiers: &[usize]) -> String {
-        let tag: String = tiers.iter().map(|b| b.to_string()).collect();
+        let tag = super::exl3_tiers::tier_digits(tiers);
         format!("exl3-{family}-k{tag}{}", self.package_suffix())
     }
     pub fn check_aot_manifest(self, manifest: &Value) -> anyhow::Result<()> {
@@ -297,11 +297,19 @@ pub fn exl3_module<'a>(
     if trellis.dtype != DType::I16 {
         return Err(malformed("trellis", format!("trellis dtype {} (expected i16)", dtype_label(&trellis.dtype))));
     }
-    if *packed == 0 || packed % 16 != 0 || !(1..=8).contains(&(packed / 16)) {
-        return Err(malformed("trellis", format!("trellis last dim {packed} is not 16 x bits for 1..=8 bits")));
-    }
-    let (k, n, bits) = (k16 * 16, n16 * 16, packed / 16);
-    let expected = (k * n * bits / 8) as u64;
+    let bits = if *packed == super::exl3_tiers::tile_u16(super::exl3_tiers::K25) {
+        if codebook != Exl3Codebook::Mul1 {
+            return Err(malformed("trellis", format!(
+                "trellis last dim {packed} is K2.5, which requires the MUL1 codebook")));
+        }
+        super::exl3_tiers::K25
+    } else if *packed != 0 && packed % 16 == 0 && (1..=8).contains(&(packed / 16)) {
+        packed / 16
+    } else {
+        return Err(malformed("trellis", format!("trellis last dim {packed} is not 16 x bits for 1..=8 bits or 40 for K2.5")));
+    };
+    let (k, n) = (k16 * 16, n16 * 16);
+    let expected = (k as u64 / 16) * (n as u64 / 16) * super::exl3_tiers::tile_bytes(bits) as u64;
     if trellis.byte_length != expected {
         return Err(malformed("trellis", format!("{} bytes for {k} x {n} at K{bits} (expected {expected})",
             trellis.byte_length)));
@@ -457,7 +465,7 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
                 ensure!(multiplier.as_u64() == Some(EXL3_MUL1_MULTIPLIER), "{file} at {name}: unsupported MUL1 multiplier {multiplier}");
                 ensure!(module.codebook == Exl3Codebook::Mul1, "{file} at {name}: declared multiplier disagrees with header codebook marker");
             }
-            ensure!(entry.bits_per_weight.as_ref().and_then(Value::as_u64) == Some(module.bits as u64),
+            ensure!(entry.bits_per_weight.as_ref().is_some_and(|value| bits_per_weight_matches(value, module.bits)),
                 "{file} disagrees with the safetensors headers at {name}: map K{} (bits_per_weight {}) headers K{}",
                 entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), entry.bits_per_weight.as_ref().unwrap_or(&Value::Null), module.bits);
             let tensors = entry.stored_tensors.with_context(|| format!("{file} at {name}: no stored_tensors"))?;
@@ -513,6 +521,13 @@ fn parse_storage_metadata_for_role(path: &std::path::Path, bytes: &[u8],
         .with_context(|| format!("parsing {}", path.display()))?;
     de.end()?;
     Ok(result)
+}
+
+/// Per-module declared weight width: canonical tier code 25 for K2.5, or the
+/// legacy exact JSON 2.5 that exllamav3 wrote for a 40-uint16 MUL1 trellis.
+fn bits_per_weight_matches(value: &Value, bits: usize) -> bool {
+    value.as_u64() == Some(bits as u64)
+        || (bits == super::exl3_tiers::K25 && value.as_f64() == Some(2.5))
 }
 
 fn dtype_from_map(value: &str) -> Option<DType> {
@@ -600,8 +615,7 @@ pub fn parse_storage_map(file: &str, storage: &Value) -> Result<Exl3StorageMap, 
             || (entry.get("mul1_multiplier").is_some() && parsed.codebook != Exl3Codebook::Mul1) {
             return Err(map_error(module, "declared multiplier disagrees with header codebook marker".into()));
         }
-        let declared = entry.get("bits_per_weight").and_then(Value::as_u64);
-        if declared != Some(parsed.bits as u64) {
+        if !entry.get("bits_per_weight").is_some_and(|value| bits_per_weight_matches(value, parsed.bits)) {
             return Err(map_error(module, format!("bits_per_weight {} but its trellis is K{}",
                 entry.get("bits_per_weight").unwrap_or(&Value::Null), parsed.bits)));
         }
@@ -659,8 +673,10 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
         return Err(config("quant_method", method, "not an EXL3 checkpoint"));
     }
     let bits = object.get("bits").unwrap_or(&Value::Null);
-    if !bits.as_f64().is_some_and(|bits| bits.is_finite() && (1.0..=8.0).contains(&bits)) {
-        return Err(config("bits", bits, "EXL3 bits must be a number in 1..=8"));
+    let mul1 = object.get("codebook") == Some(&Value::from("mul1"));
+    if !bits.as_f64().is_some_and(|bits| bits.is_finite()
+        && ((1.0..=8.0).contains(&bits) || (bits == 25.0 && mul1))) {
+        return Err(config("bits", bits, "EXL3 bits must be a number in 1..=8 or 25 for K2.5 MUL1"));
     }
     for (key, value) in object {
         let ok = match key.as_str() {
@@ -703,7 +719,7 @@ mod tests {
     /// One exllamav3 projection `[n, k]` at `bits` with the given marker shape.
     fn projection(stem: &str, n: usize, k: usize, bits: usize, mcg: &[usize]) -> Vec<SafetensorsTensorMetadata> {
         vec![
-            header(&format!("{stem}.trellis"), DType::I16, &[k / 16, n / 16, 16 * bits]),
+            header(&format!("{stem}.trellis"), DType::I16, &[k / 16, n / 16, super::super::exl3_tiers::tile_u16(bits)]),
             header(&format!("{stem}.suh"), DType::F16, &[k]),
             header(&format!("{stem}.svh"), DType::F16, &[n]),
             header(&format!("{stem}.mcg"), DType::I32, mcg),
@@ -817,7 +833,7 @@ mod tests {
     fn gptqmodel_entry(stem: &str, bits: usize, k: usize, n: usize, mcg: Value) -> Value {
         serde_json::json!({"quant_format": "exl3", "bits_per_weight": bits, "mcg_multiplier": 3417055213u64,
             "stored_tensors": {
-                format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16, 16 * bits]},
+                format!("{stem}.trellis"): {"torch_dtype": "int16", "shape": [k / 16, n / 16, super::super::exl3_tiers::tile_u16(bits)]},
                 format!("{stem}.suh"): {"torch_dtype": "float16", "shape": [k]},
                 format!("{stem}.svh"): {"torch_dtype": "float16", "shape": [n]},
                 format!("{stem}.mcg"): {"torch_dtype": "int32", "shape": mcg}}})
@@ -931,11 +947,19 @@ mod tests {
         let mut mul1 = standard.clone();
         mul1["codebook"] = serde_json::json!("mul1");
         check_quantization_config(&mul1).unwrap();
+        let mut k25 = mul1.clone();
+        k25["bits"] = serde_json::json!(25);
+        check_quantization_config(&k25).unwrap();
+        let mut k25_mcg = k25.clone();
+        k25_mcg["codebook"] = serde_json::json!("mcg");
+        assert!(check_quantization_config(&k25_mcg).is_err());
         assert_eq!(Exl3Codebook::Mcg.package_name("glm", &[4, 5]), "exl3-glm-k45");
         assert_eq!(Exl3Codebook::Mul1.package_name("glm", &[4, 5]), "exl3-glm-k45-mul1");
+        assert_eq!(Exl3Codebook::Mul1.package_name("v41", &[25, 3]), "exl3-v41-k2h3-mul1");
+        assert_eq!(Exl3Codebook::Mul1.package_name("v41", &[2, 3]), "exl3-v41-k23-mul1");
         for (key, value, text) in [
             ("codebook", serde_json::json!("3inst"), "MCG or MUL1 codebook"),
-            ("out_scales", serde_json::json!("always"), "storage contract"),
+            ("out_scales", serde_json::json!("sometimes"), "storage contract"),
             ("bits", serde_json::json!(12), "1..=8"),
             ("quant_method", serde_json::json!("gptq"), "not an EXL3"),
             ("group_size", serde_json::json!(128), "storage contract"),
@@ -943,8 +967,48 @@ mod tests {
             let mut config = standard.clone();
             config[key] = value;
             let error = check_quantization_config(&config).unwrap_err();
-            assert!(matches!(&error, Exl3StorageError::Config { key: named, .. } if named == key), "{error}");
+            assert!(matches!(&error, Exl3StorageError::Config { key: named, .. } if key == named), "{error}");
             assert!(error.to_string().contains(text), "{error}");
         }
+    }
+
+    #[test]
+    fn k25_trellis_is_mul1_only_and_uses_the_canonical_or_legacy_width() {
+        let mut mul1 = projection("e.w1", 256, 512, 25, &[]);
+        mul1[3].name = "e.w1.mul1".into();
+        assert_eq!(mul1[0].shape, [32, 16, 40]);
+        assert_eq!(mul1[0].byte_length, 32 * 16 * 80);
+        let derived = derive_storage_map(&mul1).unwrap();
+        assert_eq!(derived["e.w1"].bits, 25);
+        assert_eq!(derived["e.w1"].codebook, Exl3Codebook::Mul1);
+        assert_eq!(derived["e.w1"].tensors["trellis"].shape, [32, 16, 40]);
+
+        // A 40-uint16 trellis with MCG (or a missing marker) is rejected.
+        let mcg = projection("e.w1", 256, 512, 25, &[]);
+        let error = derive_storage_map(&mcg).unwrap_err();
+        assert!(error.to_string().contains("K2.5, which requires the MUL1 codebook"), "{error}");
+
+        let entry = |width: Value| serde_json::json!({
+            "quant_format": "exl3", "bits_per_weight": width,
+            "mul1_multiplier": EXL3_MUL1_MULTIPLIER,
+            "stored_tensors": {
+                "e.w1.trellis": {"torch_dtype": "int16", "shape": [32, 16, 40]},
+                "e.w1.suh": {"torch_dtype": "float16", "shape": [512]},
+                "e.w1.svh": {"torch_dtype": "float16", "shape": [256]},
+                "e.w1.mul1": {"torch_dtype": "int32", "shape": []}}});
+        for width in [serde_json::json!(25), serde_json::json!(2.5)] {
+            let map = serde_json::json!({"e.w1": entry(width)});
+            let declared = parse_storage_map("quantization_config.json", &map).unwrap();
+            verify_storage_map("quantization_config.json", &declared, &derived).unwrap();
+        }
+        let bad = serde_json::json!({"e.w1": entry(serde_json::json!(3))});
+        let error = parse_storage_map("quantization_config.json", &bad).unwrap_err();
+        assert!(error.to_string().contains("bits_per_weight 3 but its trellis is K25"), "{error}");
+        let mut streaming = serde_json::json!({"tensor_storage": {"e.w1": entry(serde_json::json!(2.5))}});
+        parse_storage_metadata(std::path::Path::new("quantization_config.json"),
+            &serde_json::to_vec(&streaming).unwrap(), Some(&derived)).unwrap();
+        streaming["tensor_storage"]["e.w1"]["bits_per_weight"] = serde_json::json!(2);
+        assert!(parse_storage_metadata(std::path::Path::new("quantization_config.json"),
+            &serde_json::to_vec(&streaming).unwrap(), Some(&derived)).is_err());
     }
 }

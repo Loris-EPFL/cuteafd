@@ -74,21 +74,53 @@ def sources(tmp_path):
     mia_dense = {"head.trellis": ("I16", [1, 1, 96], b"\x00" * 192)}
     write_shard(mia / "model-00001-of-00002.safetensors", {**exl3, **mia_dense})
     write_shard(mia / "model-00002-of-00002.safetensors", {"vision.x.weight": ("BF16", [1], b"\x00\x00")})
+    storage = {f"layers.{l}.ffn.experts.{e}.w{w}": {"bits_per_weight": 3}
+               for l in range(LAYERS) for e in range(EXPERTS) for w in (1, 2, 3)}
     (mia / "quantization_config.json").write_text(json.dumps(
-        {"quant_method": "exl3", "bits": 2.9, "codebook": "mul1", "tensor_storage": {"x": {}}}))
+        {"quant_method": "exl3", "bits": 2.9, "codebook": "mul1", "tensor_storage": storage}))
     mia_map = {n: "model-00001-of-00002.safetensors" for n in {**exl3, **mia_dense}}
     mia_map["vision.x.weight"] = "model-00002-of-00002.safetensors"
     (mia / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mia_map}))
     return off, mia
 
 
-def run(tmp_path, sources, role):
+def run(tmp_path, sources, role, keep_half_int=False):
     off, mia = sources
     args = SimpleNamespace(role=role, model_id="local/test", hub_dir=str(tmp_path / f"hub-{role}"),
                            mia_source=str(mia), official_repo=None, official_rev=None,
-                           official_dir=str(off), engram_dir=str(off), reuse_dir=None)
+                           official_dir=str(off), engram_dir=str(off), reuse_dir=None,
+                           keep_half_int=keep_half_int)
     rev = compose_mod.compose(args)
     return Path(args.hub_dir) / "models--local--test" / "snapshots" / rev, rev
+
+
+def write_mia_k25(mia):
+    """Rewrite the Mia fixture with a K2.5 layer 0 and a K3 layer 1."""
+    exl3, storage = {}, {}
+    for layer in range(LAYERS):
+        last = 40 if layer == 0 else 48
+        declared = 2.5 if layer == 0 else 3
+        for expert in range(EXPERTS):
+            for w in (1, 2, 3):
+                stem = f"layers.{layer}.ffn.experts.{expert}.w{w}"
+                exl3[f"{stem}.trellis"] = ("I16", [1, 1, last], b"\x00" * (2 * last))
+                exl3[f"{stem}.suh"] = ("F16", [16], b"\x3c\x00" * 16)
+                exl3[f"{stem}.svh"] = ("F16", [16], b"\x3c\x01" * 16)
+                exl3[f"{stem}.mul1"] = ("I32", [], struct.pack("<i", -2082680531))
+                storage[stem] = {
+                    "quant_format": "exl3",
+                    "bits_per_weight": declared,
+                    "stored_tensors": {f"{stem}.trellis": {"shape": [1, 1, last], "torch_dtype": "int16"}},
+                }
+    exl3["head.trellis"] = ("I16", [1, 1, 96], b"\x00" * 192)
+    write_shard(mia / "model-00001-of-00002.safetensors", exl3)
+    (mia / "quantization_config.json").write_text(json.dumps({
+        "quant_method": "exl3", "bits": 2.9, "codebook": "mul1",
+        "tensor_storage": {**storage, "layers.0.attn.q_proj": {"bits_per_weight": 3}},
+    }))
+    index = {name: "model-00001-of-00002.safetensors" for name in exl3}
+    index["vision.x.weight"] = "model-00002-of-00002.safetensors"
+    (mia / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
 
 
 def test_index_partition_and_config(tmp_path, sources):
@@ -156,3 +188,43 @@ def test_wrong_expert_count_is_refused(tmp_path, sources):
     (mia / "model.safetensors.index.json").write_text(json.dumps(index))
     with pytest.raises(SystemExit):
         run(tmp_path, sources, "coordinator")
+
+
+def test_keep_half_int_keeps_k25_shards_and_declares_tier_25(tmp_path, sources):
+    off, mia = sources
+    write_mia_k25(mia)
+    snap, rev = run(tmp_path, sources, "coordinator", keep_half_int=True)
+    quant = json.loads((snap / "quantization_config.json").read_text())
+    assert set(quant["tensor_storage"]) == {
+        f"layers.{layer}.ffn.experts.{expert}.w{w}"
+        for layer in range(LAYERS) for expert in range(EXPERTS) for w in (1, 2, 3)
+    }
+    for name, entry in quant["tensor_storage"].items():
+        expected = 25 if name.startswith("layers.0.") else 3
+        assert entry["bits_per_weight"] == expected, name
+    cfg = json.loads((snap / "config.json").read_text())
+    assert "tensor_storage" not in cfg["quantization_config"]
+    assert cfg["quantization_config"]["codebook"] == "mul1"
+    # Coordinator stubs keep the real 40-uint16 header and marker payloads.
+    header, _, _ = read_shard(snap / "mia-00001-of-00002.safetensors")
+    assert header["layers.0.ffn.experts.0.w1.trellis"]["shape"] == [1, 1, 40]
+    assert header["layers.1.ffn.experts.0.w1.trellis"]["shape"] == [1, 1, 48]
+    ssnap, srev = run(tmp_path, sources, "spark", keep_half_int=True)
+    assert srev == rev
+    assert (ssnap / "mia-00001-of-00002.safetensors").read_bytes() == \
+        (mia / "model-00001-of-00002.safetensors").read_bytes()
+
+
+def test_keep_half_int_rejects_k25_without_mul1_marker(tmp_path, sources):
+    # A source with no K2.5 shard cannot be composed in keep mode.
+    with pytest.raises(SystemExit, match="requires K2.5"):
+        run(tmp_path / "plain", sources, "coordinator", keep_half_int=True)
+    off, mia = sources
+    write_mia_k25(mia)
+    reader = compose_mod.LocalReader(mia)
+    storage = {"layers.0.ffn.experts.0.w1": {"bits_per_weight": 25}}
+    token = type("Keep", (), {"match": lambda self, name: compose_mod.re.match(r"^layers\.(\d+)\.", name)})()
+    with pytest.raises(SystemExit, match="requires a .mul1"):
+        compose_mod.declare_half_int_storage(
+            reader, {"layers.0.ffn.experts.0.w1.trellis": "model-00001-of-00002.safetensors"},
+            storage, token, EXPERTS, LAYERS)

@@ -255,10 +255,60 @@ fn hadamard(values: &mut [f64]) {
     }
 }
 
+fn mul1_state_value(state: u16) -> f64 {
+    let prod = u32::from(state).wrapping_mul(0x83dcd12d);
+    let byte_sum = (prod & 0xff) + ((prod >> 8) & 0xff) + ((prod >> 16) & 0xff) + (prod >> 24);
+    let h = f16((0x6400u32 + byte_sum) as u16);
+    round_f16(h.mul_add(f16(0x1eee), f16(0xc931)))
+}
+
+/// Row-major tile element held by ring position `index` (ExLlamaV3 `tile_perm`).
+fn tile_perm(index: usize) -> usize {
+    let (t, j) = (index / 8, index % 8);
+    let row = (t % 4) * 2 + (j & 1) + if j & 2 != 0 { 8 } else { 0 };
+    let column = t / 4 + if j & 4 != 0 { 8 } else { 0 };
+    row * 16 + column
+}
+
+/// K2.5 (frac.cu KA=2, MASK=0xAAAA): a 640-bit ring per 256-weight tile,
+/// weight i consumes D(i) = 2 + (i & 1) bits and its 16-bit window ends at
+/// end(i) = (i >> 1) * 5 + 2 + 3 * (i & 1), wrapping mod 640.
+fn trellis_tile_k25(bytes: &[u8]) -> [f64; 256] {
+    const RING_BITS: usize = 640;
+    let words: Vec<u16> = bytes.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let mut ring = [0u8; RING_BITS];
+    for (index, pair) in words.chunks_exact(2).enumerate() {
+        let word = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
+        for bit in 0..32 {
+            ring[index * 32 + bit] = ((word >> (31 - bit)) & 1) as u8;
+        }
+    }
+    let mut decoded = [0.; 256];
+    for position in 0..256 {
+        let end = (position >> 1) * 5 + 2 + 3 * (position & 1);
+        let mut at = (end + RING_BITS - 16) % RING_BITS;
+        let mut window = 0u16;
+        for _ in 0..16 {
+            window = (window << 1) | u16::from(ring[at]);
+            at = (at + 1) % RING_BITS;
+        }
+        decoded[tile_perm(position)] = mul1_state_value(window);
+    }
+    decoded
+}
+
 // Tail-biting MCG / MUL1 code and lane order, independently ported from the
 // public GPTQModel/ExLlamaV3 reference (Apache-2.0).
 fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader::Exl3Codebook) -> Result<[f64; 256]> {
-    ensure!(matches!(bits, 2..=6) && bytes.len() == 32 * bits, "invalid EXL3 tile");
+    if bits == cuteafd_loader::K25 {
+        ensure!(codebook == cuteafd_loader::Exl3Codebook::Mul1,
+            "EXL3 K2.5 tile requires the MUL1 codebook");
+        ensure!(bytes.len() == cuteafd_loader::tile_bytes(bits), "invalid EXL3 tile");
+        return Ok(trellis_tile_k25(bytes));
+    }
+    ensure!(matches!(bits, 2..=6) && bytes.len() == cuteafd_loader::tile_bytes(bits),
+        "invalid EXL3 tile");
     let words: Vec<_> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     let mut symbols = [0u32; 256];
     for position in 0..16 {
@@ -288,12 +338,7 @@ fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader::Exl3Codeboo
                 let raw = 0x3b603b60 ^ (state.wrapping_mul(0xcbac1fed) & 0x8fff8fff);
                 f16(raw as u16) + f16((raw >> 16) as u16)
             }
-            cuteafd_loader::Exl3Codebook::Mul1 => {
-                let prod = state.wrapping_mul(0x83dcd12d);
-                let byte_sum = (prod & 0xff) + ((prod >> 8) & 0xff) + ((prod >> 16) & 0xff) + (prod >> 24);
-                let h = f16((0x6400u32 + byte_sum) as u16);
-                round_f16(h.mul_add(f16(0x1eee), f16(0xc931)))
-            }
+            cuteafd_loader::Exl3Codebook::Mul1 => mul1_state_value(state as u16),
         };
     }
     Ok(decoded)
@@ -320,7 +365,7 @@ fn exl3_projection(catalog: &OfficialV41Catalog, name: &str, input: &[f64],
     let mut out = vec![0.; n];
     let mut wanted = vec![columns.is_none(); n / 128];
     if let Some(columns) = columns { for &column in columns { wanted[column / 128] = true; } }
-    let tile_bytes = 32 * projection.bits;
+    let tile_bytes = cuteafd_loader::tile_bytes(projection.bits);
     for kb in 0..k / 16 {
         let x = &x[kb * 16..kb * 16 + 16];
         if x.iter().all(|&v| v == 0.) { continue; }
@@ -456,6 +501,16 @@ fn trellis_tiles_match_independent_numpy_source_vectors() -> Result<()> {
     }
     assert!(trellis_tile(&[0; 32], 1, cuteafd_loader::Exl3Codebook::Mcg).is_err());
     assert!(trellis_tile(&[0; 32], 1, cuteafd_loader::Exl3Codebook::Mul1).is_err());
+    // K2.5: 80-byte tile (20 uint32 words), MUL1 only, matches the independent
+    // ExLlamaV3 frac oracle (tests/testlib/trellis.py unpack/decode/tile_perm).
+    let k25: Vec<_> = (0..40).flat_map(|j| ((j * 7919 + 12345) as u16).to_le_bytes()).collect();
+    let tile = trellis_tile(&k25, 25, cuteafd_loader::Exl3Codebook::Mul1)?;
+    let mut hash = Sha256::new();
+    for value in tile { hash.update(value.to_le_bytes()); }
+    assert_eq!(format!("{:x}", hash.finalize()), "dbfc54f84f2329daabca9e72873047bbb07fa3339ae30afd5edcfc87a5ba7017");
+    assert!(trellis_tile(&k25, 25, cuteafd_loader::Exl3Codebook::Mcg).is_err());
+    assert!(trellis_tile(&k25[..79], 25, cuteafd_loader::Exl3Codebook::Mul1).is_err());
+    assert!(trellis_tile(&[0; 80], 25, cuteafd_loader::Exl3Codebook::Mul1).is_ok());
     Ok(())
 }
 

@@ -58,8 +58,11 @@ impl V41Exl3Info {
         );
         let tier_count = words[6] as usize;
         let bits: [u32; 4] = words[11..15].try_into().unwrap();
+        // Tier code 25 is the loader's K25 (K = 2.5); it is legal only for a
+        // MUL1 export, which the export manifest records and `validate_codebook`
+        // checks because the 16-word native ABI carries no codebook field.
         ensure!(
-            bits[..tier_count].iter().all(|bit| (2..=6).contains(bit))
+            bits[..tier_count].iter().all(|bit| (2..=6).contains(bit) || *bit == 25)
                 && bits[tier_count..].iter().all(|bit| *bit == 0)
                 && bits[..tier_count]
                     .iter()
@@ -86,6 +89,16 @@ impl V41Exl3Info {
             sum_pointers: words[9] as usize,
             sum_scalars: words[10] as usize,
         })
+    }
+
+    /// The native info words do not encode the codebook; reject a K2.5 binary
+    /// unless the export manifest selected the MUL1 codebook.
+    pub fn validate_codebook(&self, mul1: bool) -> Result<()> {
+        ensure!(
+            !self.bits[..self.tier_count].contains(&25) || mul1,
+            "EXL3 K2.5 native program requires the MUL1 codebook"
+        );
+        Ok(())
     }
 }
 
@@ -291,6 +304,25 @@ mod info_tests {
         words[6] = 3;
         words[13] = 5;
         assert!(V41Exl3Info::from_words(words).is_err());
+    }
+
+    #[test]
+    fn native_info_accepts_k25_only_with_the_mul1_codebook() {
+        let words = [2, 5120, 512, 6, 16, 6, 2, 32, 11, 6, 3, 25, 3, 0, 0, 2];
+        let info = V41Exl3Info::from_words(words).unwrap();
+        assert_eq!(&info.bits[..info.tier_count], &[25, 3]);
+        info.validate_codebook(true).unwrap();
+        let error = info.validate_codebook(false).unwrap_err();
+        assert!(error.to_string().contains("K2.5") && error.to_string().contains("MUL1"), "{error}");
+        let integer = V41Exl3Info::from_words([2, 5120, 512, 6, 16, 6, 2, 32, 11, 6, 3, 2, 3, 0, 0, 2]).unwrap();
+        integer.validate_codebook(false).unwrap();
+        // 25 stays a valid tier code only in a tier slot, not padding or an arbitrary value.
+        for words in [
+            [2, 5120, 512, 6, 16, 6, 2, 32, 11, 6, 3, 25, 0, 3, 0, 2],
+            [2, 5120, 512, 6, 16, 6, 2, 32, 11, 6, 3, 2, 3, 25, 0, 2],
+        ] {
+            assert!(V41Exl3Info::from_words(words).is_err());
+        }
     }
 
     #[test]

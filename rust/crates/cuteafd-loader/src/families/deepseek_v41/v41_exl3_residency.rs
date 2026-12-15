@@ -33,6 +33,16 @@ fn is_mcg_codebook(codebook: &crate::formats::exl3_storage::Exl3Codebook) -> boo
     *codebook == crate::formats::exl3_storage::Exl3Codebook::Mcg
 }
 
+/// Compressed payload bytes for `hidden x width` weights at one tier.
+fn payload_bytes(hidden: usize, width: usize, bits: usize) -> usize {
+    hidden * width * crate::k2(bits) / 16
+}
+
+fn tier_index(tiers: &[usize], bits: usize, message: &'static str) -> Result<usize> {
+    tiers.iter().position(|&tier| tier == bits)
+        .ok_or_else(|| anyhow::anyhow!(message))
+}
+
 #[derive(Debug, Serialize)]
 pub struct V41Exl3Residency {
     pub layer: V41Exl3Layer,
@@ -322,10 +332,14 @@ impl V41Exl3Manifest {
                     .with_context(|| format!("missing EXL3 compact projection naming for {kind:?}"))?;
                 let p = self.projections.get(&name)
                     .context("missing EXL3 compact projection")?;
-                let tier = plan.tiers.binary_search(&p.bits).map_err(|_| anyhow::anyhow!("missing compact EXL3 tier"))?;
+                ensure!(crate::is_tier(p.bits), "EXL3 compact projection tier outside K2..K6 or K2.5");
+                ensure!(p.bits != crate::K25
+                    || p.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                    "EXL3 K2.5 compact projection requires the MUL1 codebook");
+                let tier = tier_index(&plan.tiers, p.bits, "missing compact EXL3 tier")?;
                 offsets[expert][projection] = sizes[tier][projection];
                 let bytes = self.experts.hidden.checked_mul(widths[expert])
-                    .and_then(|n| n.checked_mul(p.bits)).context("compact EXL3 payload overflow")? / 8;
+                    .and_then(|n| n.checked_mul(crate::k2(p.bits))).context("compact EXL3 payload overflow")? / 16;
                 sizes[tier][projection] = sizes[tier][projection].checked_add(bytes)
                     .context("compact EXL3 tier size overflow")?;
             }
@@ -362,7 +376,7 @@ impl V41Exl3Manifest {
                 for load in loads {
                     load.expert = Some(expert);
                     if load.tensor.ends_with(".trellis") {
-                        load.bytes = self.experts.hidden * widths[expert] * p.bits / 8;
+                        load.bytes = payload_bytes(self.experts.hidden, widths[expert], p.bits);
                         load.destinations[0].1 = offsets[expert][projection];
                     } else {
                         let hidden = (projection < 2 && load.tensor.ends_with(".suh"))
@@ -418,8 +432,13 @@ impl V41Exl3Manifest {
                     .get(&name)
                     .context("missing EXL3 resident projection")?;
                 ensure!(
-                    (2..=6).contains(&p.bits),
-                    "EXL3 projection tier outside K2..K6"
+                    crate::is_tier(p.bits),
+                    "EXL3 projection tier outside K2..K6 or K2.5"
+                );
+                ensure!(
+                    p.bits != crate::K25
+                        || p.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                    "EXL3 K2.5 projection requires the MUL1 codebook"
                 );
                 row.push(p);
             }
@@ -443,9 +462,7 @@ impl V41Exl3Manifest {
                     p.intermediate_partition(world, rank)? == partition,
                     "inconsistent EXL3 intermediate partition"
                 );
-                let tier = tiers.binary_search(&p.bits).map_err(|_| {
-                    anyhow::anyhow!("projection decoder absent from checkpoint family")
-                })?;
+                let tier = tier_index(&tiers, p.bits, "projection decoder absent from checkpoint family")?;
                 let local = counts[tier][projection];
                 ensure!(
                     local < (1 << descriptor_bits),
@@ -469,7 +486,7 @@ impl V41Exl3Manifest {
         };
         let mut payload_buffers = Vec::new();
         for (tier, bit) in tiers.iter().enumerate() {
-            let one = hidden * width * bit / 8;
+            let one = payload_bytes(hidden, width, *bit);
             let w13 = add(
                 format!("tier{tier}_w13"),
                 (counts[tier][0] + counts[tier][1]) * one,
@@ -498,10 +515,8 @@ impl V41Exl3Manifest {
         for (expert, row) in projections.iter().enumerate() {
             for (slot_idx, p) in row.iter().enumerate() {
                 let projection = p.kind.slot();
-                let tier = tiers.binary_search(&p.bits).map_err(|_| {
-                    anyhow::anyhow!("projection decoder absent from checkpoint family")
-                })?;
-                let one = hidden * width * p.bits / 8;
+                let tier = tier_index(&tiers, p.bits, "projection decoder absent from checkpoint family")?;
+                let one = payload_bytes(hidden, width, p.bits);
                 let slot =
                     locals[expert][projection] + if projection == 1 { counts[tier][0] } else { 0 };
                 loads.push(V41Exl3Load {
@@ -695,7 +710,8 @@ pub(super) mod tests {
                                 assert_eq!(load.expert, Some(expert));
                                 assert_eq!(load.destinations[0].1, descriptor[(4 + projection) * stride + expert] as usize * 4);
                                 let tier = descriptor[projection * stride + expert] >> 9;
-                                assert_eq!(load.bytes, hidden * map.experts[expert].len() * 128 * plan.tiers[tier as usize] / 8);
+                                assert_eq!(load.bytes, hidden * map.experts[expert].len() * 128
+                                    * crate::k2(plan.tiers[tier as usize]) / 16);
                             }
                         }
                     }
@@ -758,6 +774,9 @@ pub(super) mod tests {
         shape.hidden = hidden;
         shape.intermediate = intermediate;
         shape.experts = experts;
+        let codebook = if tiers.contains(&crate::K25) {
+            crate::formats::exl3_storage::Exl3Codebook::Mul1
+        } else { crate::formats::exl3_storage::Exl3Codebook::Mcg };
         let mut projections = BTreeMap::new();
         for expert in 0..experts {
             for (index, (name, kind)) in [
@@ -774,7 +793,7 @@ pub(super) mod tests {
                     V41Exl3Projection {
                         name,
                         kind,
-                        codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg,
+                        codebook,
                         bits: tiers[(expert + index) % tiers.len()],
                         input_features: if index == 2 { intermediate } else { hidden },
                         output_features: if index == 2 { hidden } else { intermediate },
@@ -785,7 +804,7 @@ pub(super) mod tests {
         V41Exl3Manifest {
             experts: shape,
             naming: crate::V41Exl3Naming::CheckpointNative,
-            codebook: crate::formats::exl3_storage::Exl3Codebook::Mcg,
+            codebook,
             decoder_tiers: crate::families::deepseek_v41::v41_exl3::decoder_family(&projections).unwrap(),
             projections,
             storage: crate::formats::exl3_storage::Exl3StorageSource::GptqModel,
@@ -895,7 +914,7 @@ pub(super) mod tests {
                     let expected: usize = manifest
                         .projections
                         .values()
-                        .map(|p| 5120 * plan.intermediate * p.bits / 8)
+                        .map(|p| 5120 * plan.intermediate * crate::k2(p.bits) / 16)
                         .sum();
                     assert_eq!(payload, expected);
                 }
@@ -992,7 +1011,7 @@ pub(super) mod tests {
                             .filter(|b| b.name.starts_with("tier"))
                             .map(|b| b.bytes)
                             .sum();
-                        assert_eq!(payload, 384 * 3 * 5120 * plan.intermediate * bits / 8);
+                        assert_eq!(payload, 384 * 3 * 5120 * plan.intermediate * crate::k2(bits) / 16);
                         let descriptor = plan
                             .buffers
                             .iter()
@@ -1011,6 +1030,70 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn k25_residency_uses_half_tier_bytes_and_round_trips_compact_plans() -> Result<()> {
+        for (hidden, intermediate, experts) in [(5120, 2304, 16), (512, 640, 4)] {
+            let manifest = fixture_geometry(&[25, 3], hidden, intermediate, experts);
+            assert_eq!(manifest.decoder_tiers(), &[25, 3]);
+            for world in [1, 2, 3, 4, 5, 6].into_iter()
+                .filter(|&world| intermediate / 128 >= world) {
+                for balanced in [false, true] {
+                    for rank in 0..world {
+                        let plan = if balanced {
+                            manifest.balanced_residency(V41Exl3Layer::Backbone(0), world, rank)?
+                        } else {
+                            manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?
+                        };
+                        assert_eq!(plan.tiers, vec![25, 3]);
+                        assert_eq!(plan.projection_counts[0].iter().sum::<usize>()
+                            + plan.projection_counts[1].iter().sum::<usize>(), experts * 3);
+                        let buffers: usize = plan.buffers.iter()
+                            .filter(|b| b.name.starts_with("tier"))
+                            .map(|b| b.bytes).sum();
+                        let trellis_loads: usize = plan.loads.iter()
+                            .filter(|load| load.tensor.ends_with(".trellis"))
+                            .map(|load| load.bytes).sum();
+                        assert_eq!(buffers, trellis_loads);
+                        for load in &plan.loads {
+                            if load.tensor.ends_with(".trellis") {
+                                let name = load.tensor.strip_suffix(".trellis").unwrap();
+                                let p = &manifest.projections[name];
+                                let width = match &plan.unit_map {
+                                    Some(map) => map.experts[load.expert.unwrap()].len() * 128,
+                                    None => plan.intermediate,
+                                };
+                                assert_eq!(load.bytes, hidden * width * crate::k2(p.bits) / 16);
+                            }
+                        }
+                        if let Some(map) = &plan.unit_map {
+                            assert_eq!(plan.aot_layout(), format!("tp{world}-compact-rank{rank}"));
+                            let stride = plan.experts * plan.tiers.len();
+                            let descriptor = &plan.buffers.iter()
+                                .find(|b| b.name == "descriptor_map").unwrap().initial_words;
+                            for (expert, loads) in plan.loads.chunks_exact(9).enumerate() {
+                                assert_eq!(descriptor[3 * stride + expert] as usize,
+                                    map.experts[expert].len() * 128);
+                                for (projection, loads) in loads.chunks_exact(3).enumerate() {
+                                    let p = &manifest.projections[loads[0].tensor
+                                        .strip_suffix(".trellis").unwrap()];
+                                    let tier = descriptor[projection * stride + expert] >> 9;
+                                    assert_eq!(plan.tiers[tier as usize], p.bits);
+                                    assert_eq!(loads[0].bytes,
+                                        hidden * map.experts[expert].len() * 128 * crate::k2(p.bits) / 16);
+                                }
+                            }
+                        } else if intermediate / 128 % world == 0 && balanced {
+                            assert_eq!(plan.aot_layout(), format!("tp{world}-rank{rank}"));
+                            let legacy = manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?;
+                            assert_eq!(serde_json::to_value(&plan)?, serde_json::to_value(&legacy)?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

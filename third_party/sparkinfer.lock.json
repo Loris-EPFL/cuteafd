@@ -2,5 +2,11 @@
   "schema": 1,
   "repository": "https://github.com/tpurtell/sparkinfer-glmrt.git",
   "revision": "fc7e7a8060fb855debc2bddbc21e6d1045105751",
-  "source_tree_sha256": "c0193ca9037e222daba28e21177c6b2ebaf96dd78ad7c42238e21dfbc383bd01"
+  "source_tree_sha256": "4710af8c395367572db79724ead171dc9155875dff5fce78ad6f2678392ec313",
+  "patches": [
+    {
+      "path": "patches/sparkinfer/0001-native-k25-tier25.patch",
+      "sha256": "b0d1c0bb57b46c3a7590fe7e33fa77e593daeae8163f583b5a50d70ab7248816"
+    }
+  ]
 }
