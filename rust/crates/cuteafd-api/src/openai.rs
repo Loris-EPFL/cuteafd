@@ -915,9 +915,8 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Kimi shields while rendering. ERNIE's renderer and DeepSeek V4.1 1214's
     // isolated renderer keep every non-control segment one uninterrupted
     // literal run, as their checkpoints encode it; marker-only spans would
-    // split those BPE runs at marker boundaries. Ergo shields the final
-    // template inputs, including tool definitions, without touching tool-result ids.
-    if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_) | ModelEncoding::Ergo(_) | ModelEncoding::Qwen4Moe(_)) {
+    // split those BPE runs at marker boundaries.
+    if !v41_isolated && !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
     let audio_sources = if profile.capabilities.audio {
