@@ -248,6 +248,18 @@ def compose(a):
             (out / fname).write_bytes(official.read(fname, 0, official.size(fname)))
         except Exception:
             pass
+    # The serve path identifies the checkpoint from its own files: the model card's base_model chain
+    # and the official encoding/encoding.py (its history and control-token rules differ per release).
+    if a.official_repo:
+        (out / "README.md").write_text(
+            f"---\nbase_model: {a.official_repo}\nbase_model_relation: quantized\n---\n"
+            f"Hybrid of {a.official_repo} native tensors and a routed-expert EXL3 pack.\n")
+    try:
+        (out / "encoding").mkdir(exist_ok=True)
+        (out / "encoding" / "encoding.py").write_bytes(
+            official.read("encoding/encoding.py", 0, official.size("encoding/encoding.py")))
+    except Exception:
+        pass
 
     mia_shards = sorted(set(mia_names.values()))
     if a.role == "spark":
