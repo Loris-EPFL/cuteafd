@@ -90,6 +90,35 @@ GPU-direct reply landing needs DMA-BUF support, which the RTX 5090 with the
 open driver does not provide; `SPARK_INTAKE=pinned` is the working mode there
 (`auto` caches one probe decision per process, from the first peer only).
 
+### Mia-AiLab 1214 EXL3 v3 (2.9 bpw) on two Sparks
+
+[`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)
+quantizes the routed experts at K3 (layers 0-17, 26-39) and a half-integer K2.5
+(layers 18-25: 40 words per 256-weight tile, alternating 2- and 3-bit trellis steps).
+The loader and the b12x kernels accept only integer K, so compose the hybrid after
+re-encoding those eight layers to K3 in the tile domain (no Hessian: unpack the
+windows, decode with the mul1 codebook, quantize at K3, pack; `suh`/`svh`/`mul1`
+are unchanged). The re-encode adds 1.72% relative tile-domain error on those layers
+and costs about 3 GiB per Spark (about 95 GiB each in total):
+
+```bash
+# in a CUDA container with exllamav3 1.7.4 built for the card (about 45 min on an RTX 5090)
+python3 python/tools/hf/exl3_half_to_int_experts.py model-000{19..26}-of-00041.safetensors OUT/... --check
+python3 python/tools/hf/exl3_patch_storage_map.py quantization_config.json OUT/quantization_config.json
+```
+
+Replace those shards and `quantization_config.json` in the Mia source directory on each
+Spark, then run `compose_v41_exl3_hybrid.py` as above with
+`--official-repo deepseek-ai/DeepSeek-V4.1-Flash-1214`. The composer prunes the module
+map to the routed backbone experts, writes a `README.md` whose `base_model` names the
+official 1214 repository and copies its `encoding/encoding.py`, so the served profile
+resolves to the 1214 rules (`DropCompletedIsolated`). `VISION=spark` also needs the
+official dense shards in each Spark snapshot. Measured on 1 RTX 5090 (400 W) + 2 Sparks
+(`examples/configs/deepseek-v41-exl3-mia1214-2spark.config`, 1536-row chunks,
+`GPU_MEMORY_CAP=31.25GiB`, 8.52M pool): C1 code / prose / json 124 / 61 / 122 tok/s,
+C4 / C8 aggregate 123 / 145, 8K prefill 5,561 tok/s; the standard generated-row fidelity
+against the pinned 1214 reference passes (KL 0.0374, top-1 93.8%).
+
 Prefill chunk size on one 32 GB RTX 5090 + 2 Sparks (400 W, `GPU_MEMORY_CAP=30GiB`,
 cold 8,192-token prompt in the release smoke): `PREFILL_BATCH_TOKENS` 768 / 1536
 / 2752 gave 4,311 / 5,565 / 6,852 tok/s (768 control repeated 4,300), with C1 /
