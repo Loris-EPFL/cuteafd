@@ -76,7 +76,7 @@ impl Trace {
             .transpose()
     }
 
-    fn open_path(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
         let mut writers = WRITERS.get_or_init(Mutex::default).lock()
             .map_err(|_| io::Error::other("speculation trace registry poisoned"))?;
         // Identity also unifies symlinks and hard links. Only this worker writes.

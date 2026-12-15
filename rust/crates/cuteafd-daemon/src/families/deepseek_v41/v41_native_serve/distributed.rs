@@ -89,7 +89,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             args.tp2_query_projection, args.tp2_output_projection)?)?;
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(pushing)?;
     let weights = BackboneLaneWeights::load_in(&lib, &catalog, 16 << 20, Some(map),
-        args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas))?;
+        args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas),
+        args.expert_topp.rule())?;
     let query_shards=if args.tp2_query_projection {
         use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Weights};
         Some([0usize,1].map(|rank| (0..40).map(|layer|

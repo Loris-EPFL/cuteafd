@@ -1593,6 +1593,28 @@ mod tests {
             assert_eq!(args.l2.l2_prefetch.as_deref(), Some(value));
         }
     }
+    #[test]
+    fn expert_topp_defaults_to_085_and_accepts_off_or_one() {
+        use crate::families::deepseek_v41::v41_backbone_router::{ExpertTopp, ExpertToppSetting};
+        use clap::Parser;
+        let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
+        let parse = |flags: &[&str]| -> Result<ExpertToppSetting, ()> {
+            let Ok(cli) = super::Cli::try_parse_from(
+                base.iter().copied().chain(flags.iter().copied())) else { return Err(()); };
+            let super::Commands::ServeNative(args) = cli.command else {
+                panic!("expected native serving");
+            };
+            Ok(args.expert_topp)
+        };
+        assert_eq!(parse(&[]).unwrap(), ExpertToppSetting(Some(ExpertTopp { p: 0.85 })));
+        assert_eq!(parse(&["--expert-topp", "0.7"]).unwrap(), ExpertToppSetting(Some(ExpertTopp { p: 0.7 })));
+        for exact in ["off", "1", "1.0"] {
+            assert_eq!(parse(&["--expert-topp", exact]).unwrap(), ExpertToppSetting(None));
+        }
+        for bad in ["0", "1.5", "on", "NaN", "-0.2"] {
+            assert!(parse(&["--expert-topp", bad]).is_err(), "{bad}");
+        }
+    }
     use super::*;
 
     #[test]
@@ -1800,6 +1822,10 @@ pub(crate) struct NativeServeArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1,
         default_missing_value = "true", require_equals = true)]
     pub expert_usage: bool,
+    /// Routed-expert top-p pruning for decode/verify rows (`EXPERT_TOPP`):
+    /// 0 < p < 1, or `off`/`1` for exact routing; default 0.85 (Mia's recipe).
+    #[arg(long = "expert-topp", default_value = "0.85")]
+    pub expert_topp: crate::families::deepseek_v41::v41_backbone_router::ExpertToppSetting,
     #[arg(skip)]
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
     /// V4.1 decode lanes: 1 or 2 (default 1 on 1× RTX, 2 on 2× RTX; one at concurrency 1).

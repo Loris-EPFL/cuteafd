@@ -182,16 +182,19 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
-Optional levers that are off by default and trade precision or host resources
-for speed or memory at serve time. Every entry starts from the checkpoint's
-native format or the most conservative behaviour; the effect is measured on the
-stated hardware or marked unmeasured. Debug, profiling and capacity knobs are
-documented in their own sections, not here. A PR that adds an optional,
-default-off performance lever adds its row here in the same PR (AGENTS.md).
+Performance levers that trade precision or host resources for speed or memory at
+serve time. Each entry is off by default unless its row states a different
+default; every row names its opt-out or adjustment. Each starts from the
+checkpoint's native format or the most conservative behaviour; the effect is
+measured on the stated hardware or marked unmeasured. Debug, profiling and
+capacity knobs are documented in their own sections, not here. A PR that adds
+a performance lever, or changes its default or opt-out, adds or updates its row
+here in the same PR (AGENTS.md).
 
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `PREFIX_POINT_GAP` | Qwen4 | `PREFIX_POINT_GAP=8192` | Reuse the unchanged part of a long prompt when its suffix changes. | More recurrent state copies and cache pressure on cold prompts. |
+| `EXPERT_TOPP` | V4.1 | `EXPERT_TOPP=off` or `EXPERT_TOPP=1.0` (default `0.85`, Mia's recipe) | Row-local routed-expert top-p pruning for decode and verify rows: each row keeps its heaviest routed experts (Mia's TensorFold backbone rule, min-k 3, renormalised to the routed scale) and masks the rest (`u32::MAX`, weight 0), so a Spark reads fewer distinct experts per wave. 1214 EXL3 on 1× RTX 5090 + 2 Sparks, measured with the predecessor min-k-1 kernel at p=0.85: C1 62.5→72.1, C4 135.3→155.2, C8 171.7→205.6 tok/s; generated-row KL 0.0184→0.0200, top-1 0.9521→0.9508; GSM8K 400 greedy C8 97.25%→98.25%. | **Lossy**: changes routed-expert outputs on every decode/verify step; prefill rows and local (5090) layers stay exact. `EXPERT_TOPP=off` (or `1.0`) restores exact routing; the default-on p=0.85 semantics carry the min-k-3 rule, so qualify fidelity again before changing p. |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |
 | `DECODE_LANES` | V4.1 | `DECODE_LANES=1` or `DECODE_LANES=2` (unset = layout default: `1` on 1× RTX, `2` on 2× RTX; `1` at `CONCURRENCY=1`) | Independent decode lanes (auto: 128 rows on 1 RTX with one lane, 64 otherwise): one lane runs a single batch of up to `min(CONCURRENCY, 64)` requests and returns the second lane's workspaces, graphs, Spark link and decode execution to VRAM (KV pool or an extra local expert layer). Per-layout default chosen from matched V4.1 StridedPLE A/Bs (`10fa3a8e8c` & `a5aa26864b`, post-#2760 lane-scaled graph reserve, dSpark, warmed interleaved matched-prompt launches, 2026-11-25, 0.0 s power-cap/thermal slowdown, [#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474), [#2460 (1×128 vs 1×64 vs 2×64)](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7168830736)): **1× RTX min** (1× RTX PRO 6000 + 3 Sparks, 9 local layers, graph reserve 2,466→1,286 MiB) ties at C1–C2 and wins C4–C16 and 32K C8 with 1 lane under both policies — 1L/2L C1/C2/C4/C8/C16/32K C8 is 1.01/0.98/1.12/1.06/1.18/1.13× (130.8/151.4/237.0/308.9/440.4/246.3→131.7/148.3/266.3/328.4/519.8/277.4 tok/s) under `DRAFT_POLICY=history` and 1.02/1.00/1.22/1.07/1.05/1.16× (+4.6% to +21.5% across C4–C16/32K C8) at `DRAFT_LENGTH=7`, with +20.4% KV pool (7,545,856→9,084,928 tokens) and faster readiness (29.85→27.36 s); **2× RTX max** (2× RTX PRO 6000 + 6 Sparks, graph reserve 1,444/1,452→734/738 MiB) keeps 2 lanes by default because 1 lane onboards a 23rd local TP2 expert layer (22→23) that shifts KV pool 8,347,136→3,664,384 tokens while 2 lanes win C16 (1L/2L 0.91–0.93× on `10fa3a8e8c`, 0.888× clean on `a5aa26864b`) and retain the 2.28× larger KV pool and >32K context headroom. Matched 2026-11-26 min StridedPLE (boot C64, dev `874bdbc93d` 2×64 vs `15250dbfc2` 1×128, serial strict 10/10 both): C16/C32/C48/C64 438.2/640.7/710.8/704.3 → 486.6/721.9/749.6/768.6 tok/s; 128 wins all four, zero donor updates, no thermal slowdown (both ~1 s power cap at C48). | No precision change; one lane splits the verify-row budget (configurable via `DECODE_ROWS`) across all requests and caps total configured concurrency at 64; two lanes hold up to 32 each; dSpark drafts a confidence-selected subset when the 32-request native draft capacity would be exceeded. |
 | `DECODE_ROWS` | V4.1, GLM Flash, MiniMax, Inkling, Inkling Mini, Kimi K3, Qwen4, Muse | `DECODE_ROWS=128` or `256` (default `auto` = `64` except V4.1 one lane on 1 RTX = `128`, capped by boot demand; GLM Flash and Inkling Mini up to `128` on 1 GPU; MiniMax, Inkling, Kimi K3, Qwen4 and Muse up to `128` on 1 or 2 GPUs; other families refuse `>64` pending exports) | Raises the per-lane decode/verify row budget up to `CONCURRENCY × (max_draft + 1)` within the family's exported decode programs so high-concurrency batches can verify deeper drafts in one pass; effect is workload/acceptance-dependent. Measured (2026-11-23, one warmed interleaved matched-prompt launch/arm, no thermal slowdown): GLM Flash 1× RTX PRO 6000 + 2 Sparks (`glmf-exl3-min`, K3.25-Core-FP8, DFlash2, KV pool 2,375,168→2,343,168, −1.35%): on shipping pin `e1d168c7` (`a711428996`, lower-acceptance-tail prompt nonce, `pwr_cap` 1→2 s / 0→1 s) C16 312.3→305.6 tok/s (−2.1%) under `DRAFT_POLICY=history` and 281.2→260.7 (−7.3%) at `DRAFT_LENGTH=7`; on prior pin `c29797e1` (`302a6bd3cc`, higher-acceptance-tail prompt nonce) C16 300.5→313.5 (+4.3%) under `history` and 293.9→299.6 (+1.9%) at `DRAFT_LENGTH=7` (C1 flat in both sessions). V4.1 2× RTX PRO 6000 + 6 Sparks (`v41-flash-max`, dSpark, prior pin `c29797e1` at `7505936344`, 0.0 s power-cap): `DECODE_LANES=1 DECODE_ROWS=128` vs default `2×64` is 0.79/0.88/0.84× at C4/C8/C16 (442.2/605.3/891.0→349.2/532.6/745.4) under `history` and 0.80/0.95/0.97× (429.6/570.7/828.0→344.1/539.3/805.4) at `DRAFT_LENGTH=7` (recovering from #2460's 0.73× at `1×64` C16; C1 flat; KV pool 7,520,768→7,347,712, −2.30%). MiniMax M3.1 Flash 2× RTX PRO 6000 + 6 Sparks (`minimax-flash-max`, dSpark, Heads, `DRAFT_POLICY=clamped`, 2026-11-24, 0.0 s power-cap/thermal slowdown, capture-free): `DECODE_ROWS=128` vs `64` is flat on short-context sweep C1/C4/C8/C16 (76.3/175.8/261.1/332.0→73.6/178.1/255.7/329.7 tok/s) and distinct-v1 C1–C16 (67.4/117.7/157.7/213.7→66.4/116.6/157.9/213.0), and **+8.7%** at 32K C16 (224.9→244.6 tok/s, median 15.2→16.7, 32K C1 65.0→65.9; KV pool 2,089,408→2,081,728, −0.37%; 1+3 min card 1,048,576→1,048,576, 0%). Inkling 2× RTX PRO 6000 + 6 Sparks (`inkling2-exl3-max`, K4-MC original, dSpark, `DRAFT_POLICY=clamped`, 2026-11-24, `b766e8ccab`, one interleaved matched-prompt launch/arm, 0.0 s thermal/power-cap on `concurrency` and `sweep`, 32K `sw_power_cap` 7.0/2.0→6.0/2.0 s, KV pool 2,408,896→2,379,136, −1.24%): `concurrency` C1/C2/C4/C8/C16 73.9/104.7/147.0/199.1/265.0→74.0/104.5/146.4/199.3/267.4 tok/s (−0.4% to +0.9%), 32K `context_load` C1/C8/C16 42.6/202.4/296.6→42.6/200.0/301.3 (−1.2% to +1.6%), `sweep` C1/C4/C8/C16 134.5/325.1/365.1/602.7→134.3/321.8/367.9/865.0 (+43.5% at C16), readiness 33.53→32.06 s, strict lossless 10/10 at C16 on both arms. Kimi K3.1 2× RTX PRO 6000 + 6 Sparks (`kimi-k31-mc-max`, K2-MC original, dSpark, `DRAFT_POLICY=clamped`, 2026-11-24, 0.0 s power-cap/thermal slowdown, 0 captures): `DECODE_ROWS=128` vs `64` sweep C1/C2/C4/C8/C16 is 51.1/61.2/122.3/158.8/187.2→39.6/79.7/117.2/127.1/233.2 tok/s (−22.6%/+30.3%/−4.2%/−20.0%/+24.6%; `d128` C1 recorded 372 misses/eager runs vs 0 on `d64`), and 32K C1/C8/C16 is 34.4/113.4/159.4→39.6/124.3/164.2 tok/s (+15.3%/+9.6%/+3.0%); KV pool 2,224,128→2,161,024 (−2.84%; planned 2+6 max 2,225,024→2,161,024, −2.88%; planned 1+6 min 1,793,408→1,735,872, −3.21%), strict lossless 10/10 at C16 on both arms. Qwen4 1× RTX PRO 6000 + 0 Sparks (`qwen38-exl3-min`, local EXL3 K4.25, MTP ×3, `CONCURRENCY=32`, `DRAFT_POLICY=clamped`, 2026-11-24, 0.0 s thermal slowdown, 3.94→9.97 s power-cap, capture-free): `DECODE_ROWS=128` vs `64` is C1/C2/C4/C8/C16 218.0/365.4/620.1/1032.3/1485.0→217.8/363.0/605.9/997.6/1475.8 tok/s, **+25.7%** at C32 (1450.1→1822.4 tok/s, 32×4 = 128 verify rows), and 32K C1/C8/C16 205.7/870.8/1221.8→200.6/835.3/1179.6 tok/s (planned KV pool 1,114,880→1,102,336, −1.13%; live pool 1,016,064→1,003,776, −1.21%; strict lossless 10/10 on both arms; C8 `nsys` pair confirms identical GPU kernel count/geometry and −0.63% GPU kernel time). Muse Spark 2× RTX PRO 6000 + 6 Sparks (`muse-spark-exl3-k4-mc-max`, DFlash2, `DRAFT_POLICY=clamped`, 2026-11-24, one warmed interleaved matched-prompt launch/arm on `d225a2311b`, 0 s thermal slowdown, 32K `sw_power_cap` 13/12→7/20 s): plan-time KV pool unchanged at 2,010,560 tokens on 2+6 (head-owner GPU 1 +102.5 MiB, tight GPU 0 unchanged; 1+4 603,264→601,600, −0.28%; Spark +25.5 MiB/rank on 2+6); strict lossless at C16 10/10 on both arms; `concurrency` C1/C2/C4/C8/C16 40.21/48.63/74.48/101.46/132.17→40.11/48.76/73.62/101.56/130.82 tok/s, 32K `context_load` C1/C8/C16 30.35/104.15/124.20→30.15/104.44/126.13 tok/s, `sweep` C1/C4/C8/C16 73.82/187.84/287.00/264.96→72.98/180.77/290.68/203.41 tok/s (exact-row graph bank recorded 5,222 live captures in timed C16 vs 0 at 64). Default stays `auto` (`64`). | No precision change (controlled 128-row decode-shaped fidelity passes on V4.1, GLM Flash, MiniMax, Inkling, Inkling Mini, Kimi K3, Qwen4 and Muse); larger per-row workspaces, verify logits, replay records and Spark decode owners reduce the admitted KV pool accordingly. |
@@ -1324,6 +1327,7 @@ Keys here that are optional and off by default are also listed under
 | `EXLR8_MANIFEST` | published `bit325` | manifest name (`up1`, `bit325`, …) | Native EXLR8 experts; needs 1–2 RTX and 1–8 Sparks. |
 | `EXLR8_PREFILL_ACTIVATIONS` | `a16` | `a16`, `a8` | Native EXLR8 trellis prefill activations; decode stays A16. |
 | `V41_FP8_HEAD` | `auto` (engine `packed`) | `auto`, `off`, `draft`, `all`, `packed` | V4.1: unset/`auto` selects the exact packed BF16 target head and coarse dSpark plane on single/dual RTX, including push loading. `all` uses E4M3 for both; `off` keeps BF16; `draft` keeps BF16 plus E4M3 and requires mounted loading. Packed adds 300.214 MiB total over `all` (150.107 MiB/GPU on dual RTX); ordinary admission decides fit. |
+| `EXPERT_TOPP` | `0.85` | `off`, `1.0`, or 0 < p < 1 | V4.1 routed-expert top-p pruning for decode and verify rows, matching Mia's TensorFold backbone `EXPERT_TOPP` semantics (fraction-ranked, min-k 3, renormalised to the routed scaling factor). **Lossy**: the default 0.85 drops light routes on every decode/verify step; `EXPERT_TOPP=off` or `1.0` restores exact routing. See [Optional performance levers](#optional-performance-levers) for the measurements and `docs/models/deepseek_v41.md` for the fidelity notes. |
 | `FP8_SCALES` | `amax` | `amax`, `pow2`, `best` | Scale rule for FP8 copies made at load. |
 | `L2_PREFETCH` | `off` | `off`, `auto`, MiB | Pull the next layer's weights into L2 during one-lane decode. |
 | `QWEN_FP8_DECODE` | unset | `on`, `off` | Qwen GDN/attention projections to resident E4M3. |
@@ -1573,22 +1577,26 @@ experts, greedy text can differ from the unmodified build on multi-request steps
 fidelity panel, and read the union (`expert_usage`, the Spark's per-unit
 `distinct` experts) and per-wave `exchange.wave_ns_total` between arms.
 
-`CUTEAFD_DIAG_V41_EXPERT_TOPP=p[,raw]` (default unset = off, V4.1 A/B only) turns on
-row-local routed-expert top-p pruning, the counterpart of TensorFold's
-`EXPERT_TOPP=0.85`: a **lossy, opt-in** lever that drops each decode and verify row's
-lightest routed experts, so a Spark reads fewer distinct experts per layer even for
-a single request (OEA above needs two). Like OEA it is a coordinator-only diagnostic,
-not a launch key; pass `0 < p < 1`. Each row keeps its heaviest routed experts (by
-routing weight, lower slot first on ties) until their weights reach `p` of the row's
-total, at least one, and masks the rest as routes with id `u32::MAX` and an exact zero
-weight, which the Spark route pack reads no weights for. The kept weights are
-rescaled to the row's original total unless the `raw` mode is given. The rule reads
-only the row's own six weights, so a verify row prunes exactly as the same row
-decoded alone and `spec == decode` still holds; prefill rows and local (5090) layers
-are never pruned. It runs after the router graph, the batch rule and the usage
-record, in place on the wave's route planes, outside any captured graph. Pruned
-experts change the model's output on every step, so qualify a value with the
-generated-row fidelity verdict before using it; the key is not an accepted default.
+`EXPERT_TOPP` (launch key, default `0.85`, V4.1 only) is the production spelling of
+row-local routed-expert top-p pruning; the earlier diagnostic
+`CUTEAFD_DIAG_V41_EXPERT_TOPP` environment variable is removed. It drops each
+decode and verify row's lightest routed experts, so a Spark reads fewer distinct
+experts per layer even for a single request (OEA above needs two). The rule matches
+Mia's TensorFold backbone `prune_row` (`min_w=0`, `min_k=3`, renormalised to the
+routed scaling factor): a row ranks its six weights by fraction (lower slot first
+on ties) and keeps each slot when the fraction sum ranked before it is below `p` or
+its rank is below three; a row keeping every slot is left untouched. Dropped routes
+become id `u32::MAX` with an exact zero weight, which the Spark route pack reads no
+weights for. The rule reads only the row's own six weights, so a verify row prunes
+exactly as the same row decoded alone and `spec == decode` still holds; prefill rows
+and local (5090) layers are never pruned. It runs after the router graph, the batch
+rule and the usage record, in place on the wave's route planes, outside any captured
+graph. Pruned experts change the model's output on every step: **the default is
+lossy**. Set `EXPERT_TOPP=off` (or `1.0`) to restore exact routing; see
+[Optional performance levers](#optional-performance-levers) for the measurements.
+Mia's patch 0054 anchor-row protection belongs to her separate, default-off
+`TF_DSV41_DS_EXPERT_TOPP` DSpark proposal-only pruning and is not part of
+backbone `EXPERT_TOPP`.
 
 ## Family support: option values
 
@@ -1895,6 +1903,7 @@ original core is already FP8, not an MC publication.
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `V41_FP8_HEAD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXPERT_TOPP` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FP8_SCALES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `L2_PREFETCH` | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
 | `HOT_EXPERTS` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |

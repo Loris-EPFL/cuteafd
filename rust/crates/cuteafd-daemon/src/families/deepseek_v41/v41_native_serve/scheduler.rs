@@ -2300,6 +2300,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref())));
         let layer_us = pass.captured_layer_us();
         observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
+            lane, pass.captured_routes(),
             || lane_timing(lane, started, draft_us, verified_us, &seeds));
         if let Some(live) = live {
             live.push(console_round(tally, lane, false, started, draft_us, prepare_us, verified_us,
@@ -2349,6 +2350,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref())));
         let layer_us = pass.captured_layer_us();
         observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
+            lane, pass.captured_routes(),
             || lane_timing(lane, started, draft_us, executed_us - prepared_us, &seeds));
         if let Some(live) = live {
             live.push(console_round(tally, lane, false, started, draft_us, prepare_us, executed_us - prepared_us,
@@ -2825,8 +2827,11 @@ pub(super) fn lane_timing(lane: usize, started: Instant, draft_us: u64, verify_u
 /// Feed a completed lane round's acceptance to the draft policy. A request
 /// that finished on a token its next draft also proposed (or on its last
 /// verified row) was not judged there: its round is censored, not a miss.
+/// The optional verify route diagnostic records the same round's requests,
+/// raw confidence logits and captured routes before the policy observes it.
 fn observe_lane_round<'a, C: DraftChain<'a>>(draft: Option<&mut DraftRuntime<'_, 'a, C>>,
     active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>], accepted: &[u32], emissions: &[Vec<u32>],
+    lane: usize, routes: &[Vec<[u32; 6]>],
     timing: impl FnOnce() -> crate::shared::draft::history::RoundTiming,
 ) {
     let Some(draft) = draft else { return };
@@ -2836,6 +2841,16 @@ fn observe_lane_round<'a, C: DraftChain<'a>>(draft: Option<&mut DraftRuntime<'_,
                 accepted: count, censored: crate::shared::draft::history::finish_censored(r.finished, count as usize,
                     input, emitted.last().copied()) })).collect();
     if requests.len() != members.len() { return; }
+    if super::verify_routes::enabled() {
+        let logs = requests.iter().map(|request| super::verify_routes::RequestLog {
+            id: request.id, rows: request.rows as u32, accepted: request.accepted.saturating_sub(1),
+            censored: request.censored,
+            logits: draft.confidence_trace(request.id).map(<[f32]>::to_vec).unwrap_or_default(),
+        }).collect();
+        if let Err(error) = super::verify_routes::record(lane, logs, routes) {
+            tracing::warn!(%error, "verify route diagnostic write failed");
+        }
+    }
     draft.observe_round(&requests, Some(timing()));
 }
 /// Resolve one finishing row's retained frontier from its downloaded bytes.

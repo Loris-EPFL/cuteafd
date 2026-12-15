@@ -1,5 +1,6 @@
 //! Place attention/dense weights and reusable lane state beside their caches.
 use super::*;
+use crate::families::deepseek_v41::v41_backbone_router::ExpertTopp;
 impl<'a> BackboneLaneWeights<'a> {
     /// TP2 shared weights are budgeted and loaded by their rank owners, not here.
     pub fn distributed_device_bytes(
@@ -58,11 +59,12 @@ impl<'a> BackboneLaneWeights<'a> {
     #[cfg(test)]
     fn load_placed_with_split(library:&'a NativeLibrary,catalog:&OfficialV41Catalog,staging:usize,
         placement:Option<CachePlacement>,split_query_b:bool,split_output_b:bool)->Result<Self> {
-        Self::load_in(library, catalog, staging, placement, split_query_b, split_output_b, None)
+        Self::load_in(library, catalog, staging, placement, split_query_b, split_output_b, None, None)
     }
     pub(crate) fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         staging: usize, placement: Option<CachePlacement>, split_query_b: bool,
         split_output_b: bool, arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
+        expert_topp: Option<ExpertTopp>,
     ) -> Result<Self> {
         let original = library.cuda_get_device()?;
         let layers = (0..40)
@@ -91,7 +93,7 @@ impl<'a> BackboneLaneWeights<'a> {
                             )?)
                         },
                         router: BackboneRouterWeights::load_in(
-                            library, catalog, layer, router, staging, arena,
+                            library, catalog, layer, router, staging, arena, expert_topp,
                         )?,
                     })
                 })

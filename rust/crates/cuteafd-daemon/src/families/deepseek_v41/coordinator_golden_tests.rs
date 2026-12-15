@@ -175,7 +175,7 @@ pub(crate) fn mount_two_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::O
     let map = CachePlacement::encoder_decoder();
     let arenas = super::weight_layout::TargetArenas::new(library,
         super::weight_layout::target_layout(catalog, Some(map), true, super::v41_tensors::fp8_head(), false, false)?)?;
-    let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, Some(map), false, false, Some(&arenas))?;
+    let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, Some(map), false, false, Some(&arenas), None)?;
     collect(library, out, |f| weights.visit(f))?;
     drop(weights);
     let producers = CacheProducerWeights::load_in(library, catalog, 16 << 20, Some(map), Some(&arenas))?;
@@ -238,7 +238,7 @@ pub(crate) fn mount_one_gpu(library: &NativeLibrary, catalog: &cuteafd_loader::O
         let arenas = super::weight_layout::TargetArenas::new(library,
             super::weight_layout::target_layout(catalog, None, false, super::v41_tensors::fp8_head(), false, false)?)?;
         let arena = Some(arenas.get(device.id)?);
-        let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, None, false, false, Some(&arenas))?;
+        let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, None, false, false, Some(&arenas), None)?;
         collect(library, out, |f| weights.visit(&mut |n, b| f(format!("single.{n}"), b)))?;
         drop(weights);
         let producers = CacheProducerWeights::load_in(library, catalog, 16 << 20, None, Some(&arenas))?;
@@ -383,7 +383,7 @@ fn pushed_coordinator_operands(real_push: bool) -> Result<()> {
     let mut owners = Digests::new();
     let owners_ref = &mut owners;
     // Record the owners, keeping them alive until pushed and digested.
-    let weights = BackboneLaneWeights::load_in(&library, &catalog, 16 << 20, Some(map), false, false, Some(&arenas))?;
+    let weights = BackboneLaneWeights::load_in(&library, &catalog, 16 << 20, Some(map), false, false, Some(&arenas), None)?;
     let producers = CacheProducerWeights::load_in(&library, &catalog, 16 << 20, Some(map), Some(&arenas))?;
     let index = IndexLaneWeights::load_in(&library, &catalog, 16 << 20, Some(map), Some(&arenas))?;
     let engram = PlacedEngramWeights::load_in(&library, &catalog, map, 16 << 20, Some(&arenas))?;

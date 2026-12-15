@@ -656,8 +656,12 @@ impl LaneFfn<'_, '_, '_> {
             }
             router.set_local_mode(transport.has_local_layer(input.layer))?;
             let ring = router.ring_capture();
-            let routed = unsafe { if cooperative { router.execute_ffn_cooperative(input, image_mask, usage_phase).await? }
-                else { router.execute_ffn(input, image_mask, usage_phase)? } };
+            let routed = {
+                let _router_range = crate::shared::probe::ranges::range(library,
+                    || format!("v41/L{}/router", input.layer));
+                unsafe { if cooperative { router.execute_ffn_cooperative(input, image_mask, usage_phase).await? }
+                    else { router.execute_ffn(input, image_mask, usage_phase)? } }
+            };
             // Router-ready skew sample (`CUTEAFD_DIAG_V41_LANE_SKEW`): the
             // dispatch join below is what the measurement explains.
             if let Some(merge) = &merge { merge.observe(input.layer); }
@@ -789,7 +793,11 @@ impl LaneFfn<'_, '_, '_> {
             // SAFETY: the router outputs complete in its stream's order, which
             // the wave's staging copies follow; they stay unchanged until the
             // next layer's router runs, which follows this wave's staging.
-            let pending = unsafe { transport.dispatch_ffn(&routed, routed.stream, placement, rows)? };
+            let pending = {
+                let _dispatch_range = crate::shared::probe::ranges::range(library,
+                    || format!("v41/L{}/dispatch", input.layer));
+                unsafe { transport.dispatch_ffn(&routed, routed.stream, placement, rows)? }
+            };
             let dispatched_us = timing.elapsed().as_micros() as u64;
             if tp2_shared {
                 // The TP2 shared halves are queued inside `finish_tp2`, beside the prefetch.
@@ -807,11 +815,19 @@ impl LaneFfn<'_, '_, '_> {
                 return result;
             }
             let shared = shared.as_mut().context("decoder shared TP2 execution required")?;
-            let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
-                    else { shared.execute_ffn(input)? } };
+            let contribution = {
+                let _shared_range = crate::shared::probe::ranges::range(library,
+                    || format!("v41/L{}/shared", input.layer));
+                unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
+                    else { shared.execute_ffn(input)? } }
+            };
             let shared_us = timing.elapsed().as_micros() as u64;
             if let Some(l2) = l2 { l2.issue(input.layer)?; }
-            let result = unsafe { pending.finish(&contribution).await }?;
+            let result = {
+                let _collect_range = crate::shared::probe::ranges::range(library,
+                    || format!("v41/L{}/collect", input.layer));
+                unsafe { pending.finish(&contribution).await }
+            }?;
             if let Some(split) = ffn_split.as_deref_mut() {
                 split.remote_layers += 1;
                 split.remote_routed_us += routed_us;

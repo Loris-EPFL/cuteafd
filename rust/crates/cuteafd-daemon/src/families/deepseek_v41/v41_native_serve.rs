@@ -4,6 +4,7 @@ use speculative::DraftChain;
 pub(crate) mod speculative;
 pub(crate) mod scheduler;
 pub(crate) mod console;
+pub(crate) mod verify_routes;
 mod distributed;
 mod coordinator_push;
 pub(crate) mod scores;
@@ -159,6 +160,11 @@ pub(crate) fn start_worker(args: crate::cli::NativeServeArgs)
 
 fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
     args.expert_usage_enabled()?;
+    if let Some(rule) = args.expert_topp.rule() {
+        tracing::info!(p = rule.p, "V4.1 row-local expert top-p pruning armed (lossy, decode/verify rows; EXPERT_TOPP=off restores exact)");
+    } else {
+        tracing::info!("V4.1 routed-expert routing exact (EXPERT_TOPP off)");
+    }
     cuteafd_core::concurrency::validate("deepseek_v41", u64::from(args.concurrency))?;
     ensure!(args.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
         "V4.1 uses built-in bounded replay for partial matches; --prefix-partial is MiMo-only");
@@ -512,7 +518,8 @@ fn worker(
             super::v41_tensors::fp8_head(), false, false)?)?;
     let arena = Some(target_arenas.get(lib.cuda_get_device()?)?);
     let recorder = dense::Recorder::start(push_policy == PushPolicy::Required)?;
-    let weights = BackboneLaneWeights::load_in(&lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas))?;
+    let weights = BackboneLaneWeights::load_in(&lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas),
+        args.expert_topp.rule())?;
     let producers = CacheProducerWeights::load_in(&lib, &catalog, 16 << 20, None, Some(&target_arenas))?;
     let index_weights = IndexLaneWeights::load_in(&lib, &catalog, 16 << 20, None, Some(&target_arenas))?;
     let table = NativeRtxTensors::load_embedding_in(&lib, &catalog, embedding, arena)?;

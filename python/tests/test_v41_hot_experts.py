@@ -165,6 +165,78 @@ def test_fetch_writes_only_the_chosen_ranges_trellis_from_source_markers_from_ma
     assert (out / "hot-experts.json").read_text() == json.dumps(pack, indent=1, sort_keys=True) + "\n"
 
 
+def test_union_appearance_uses_per_row_probability_and_accepts_a_row_range():
+    # One of sixty raw route slots with top-6 over ten rows: 1 expert selection
+    # per 10 rows => p_row 0.1, not the per-slot 1/60 repeated 6*R times.
+    assert hot.appearance(1, 60, 1) == pytest.approx(0.1)  # top-6*count/total = 0.1
+    assert hot.appearance(1, 60, 5) == pytest.approx(1 - 0.9 ** 5)
+    assert hot.appearance(1, 60, [5, 15]) == pytest.approx((1 - 0.9 ** 5 + 1 - 0.9 ** 15) / 2)
+    assert hot.parse_rows("5-7") == [5, 6, 7]
+    assert hot.parse_rows("15") == 15
+
+
+def test_route_log_filters_top_p_masks_and_prefill_and_builds_k25_pack(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src", bits=(25, 3))
+    log = tmp_path / "expert-routes-desk.jsonl"
+    prefill = {"event": "expert_routes", "kind": "prefill", "layer": 0, "rows": 8,
+               "topk": [[0, 1, 2, 3, 0, 1]]}
+    masked = 4294967295
+    records = [
+        prefill,
+        {"event": "expert_routes", "kind": "decode", "layer": 0, "rows": 2,
+         "topk": [[0, 1, 2, masked, masked, -1], [0, 1, 2, -1, -1, -1]]},
+        # weight 0 masks expert 3 even though its id is in range
+        {"event": "expert_routes", "kind": "mtp_verify", "layer": 0, "rows": 1,
+         "topk": [[0, 1, 3, -1, -1, -1]], "weights": [[0.4, 0.3, 0.0, 0.0, 0.0, 0.0]]},
+        {"event": "expert_routes", "kind": "mtp_verify", "layer": 1, "rows": 2,
+         "topk": [[2, 3, -1, -1, -1, -1], [2, 3, masked, masked, masked, masked]]},
+    ]
+    log.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+    routing = hot.load_route_log([log], 2, 4)
+    assert routing["top_p_filtered"] is True
+    assert routing["counts"] == [[3, 3, 2, 0], [0, 0, 2, 2]]
+    assert routing["wave_hits"] == [[2, 2, 1, 0], [0, 0, 1, 1]]
+    assert routing["rows_by_layer"] == [3, 2]
+    assert routing["waves_by_layer"] == [2, 1]
+    assert routing["rows"] == 5 and routing["waves"] == 3
+    assert routing["masked_routes"] == 18
+    assert routing["skipped_kinds"] == {"prefill": 1}
+    probabilities, meta = hot.hit_probabilities(routing)
+    assert meta["hit_probability_model"] == "empirical_wave_union"
+    assert probabilities[0] == pytest.approx([1.0, 1.0, 0.5, 0.0])
+
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--route-log", log, "--source", source, "--k", 1,
+        "--out", out, "--select-only")
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert pack["decoder_tiers"] == [25, 3]
+    assert [(l["layer"], l["experts"], l["bits"]) for l in pack["layers_selected"]] == [
+        (0, [0], {"gate": 25, "up": 25, "down": 25}),
+        (1, [2], {"gate": 3, "up": 3, "down": 3}),
+    ]
+    assert pack["selection"]["route_source"] == "route_log"
+    assert pack["selection"]["top_p_filtered"] is True
+    assert pack["selection"]["hit_probability_model"] == "empirical_wave_union"
+    assert pack["selection"]["masked_routes"] == 18
+    assert pack["totals"]["estimated_spark_bytes_saved_per_wave"] > 0
+
+
+def test_stats_expert_usage_is_marked_raw_pre_top_p(tmp_path, monkeypatch):
+    source = fixture(tmp_path / "src")
+    stats = {"expert_usage": {"windows": {"total": {"decode_routed_rows": [6, 0, 0, 0, 0, 0, 0, 1]}}}}
+    path = tmp_path / "stats.json"
+    path.write_text(json.dumps(stats))
+    routing = hot.load_routing(path, 2, 4)
+    assert routing["route_source"] == "expert_usage_decode"
+    assert routing["top_p_filtered"] is False
+    out = tmp_path / "pack"
+    run(tmp_path, monkeypatch, "--counts", path, "--source", source, "--k", 1,
+        "--out", out, "--select-only")
+    pack = json.loads((out / "hot-experts.json").read_text())
+    assert pack["selection"]["top_p_filtered"] is False
+    assert pack["selection"]["hit_probability_model"] == "per_row_union"
+
+
 def test_fetch_resolves_marker_shards_renamed_from_the_source_index(tmp_path, monkeypatch):
     source = fixture(tmp_path / "src")
     marker = fixture(tmp_path / "marker")

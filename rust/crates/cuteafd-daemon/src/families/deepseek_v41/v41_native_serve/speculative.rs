@@ -236,9 +236,10 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         LOCAL_LAYERS.store(local_layers as u64, std::sync::atomic::Ordering::Relaxed);
         self.policy = Some(Policy::new(self.length, self.draft_width, cuteafd_core::HeadScore::Logit));
     }
-    /// What a verification round records besides its outputs: layer events under the timing profile.
+    /// What a verification round records besides its outputs: routes for the
+    /// opt-in verify route diagnostic, layer events under the timing profile.
     pub fn capture(&self) -> Capture {
-        Capture { routes: false, timing: crate::shared::draft::timing_profile() }
+        Capture { routes: super::verify_routes::enabled(), timing: crate::shared::draft::timing_profile() }
     }
     fn wants_confidence(&self) -> bool {
         self.policy.is_some() || tracing::enabled!(target: "cuteafd::draft_policy", tracing::Level::DEBUG)

@@ -661,6 +661,15 @@ esac
 v41_l2_prefetch="$(get L2_PREFETCH)"
 [[ -z "$v41_l2_prefetch" || "$v41_l2_prefetch" =~ ^(off|auto|[0-9]+)$ ]] ||
   release_die "L2_PREFETCH must be off, auto or a MiB count"
+# EXPERT_TOPP (V4.1; default 0.85 = Mia's recipe): row-local routed-expert top-p
+# pruning on decode/verify rows (lossy); off or 1 keeps exact routing. The
+# engine default is 0.85, so unset passes no flag.
+v41_expert_topp="$(get EXPERT_TOPP)"
+if [[ -n "$v41_expert_topp" && "$v41_expert_topp" != off && ! "$v41_expert_topp" =~ ^1(\.0+)?$ ]]; then
+  if [[ ! "$v41_expert_topp" =~ ^0?\.[0-9]+$ || "$v41_expert_topp" =~ ^0?\.0+$ ]]; then
+    release_die "EXPERT_TOPP must be off, 1, or 0 < p < 1 (e.g. 0.85)"
+  fi
+fi
 # HOT_EXPERTS (pack directory; unset: off): decode-only offline hot-expert
 # cache. Coordinator-only: the Sparks keep the identity expert map, so prefill
 # still reads every expert there. The pack is mounted read-only at the same
@@ -1244,6 +1253,7 @@ args+=("${draft_policy_args[@]}")
 [[ "$TP2_OUTPUT_PROJECTION" != on ]] || args+=(--tp2-output-projection)
 [[ "$TP2_DSPARK_EXPERTS" != on ]] || args+=(--tp2-dspark-experts)
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
+[[ -z "$v41_expert_topp" ]] || args+=(--expert-topp "$v41_expert_topp")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 release_serving_docker_args
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \

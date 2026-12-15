@@ -171,6 +171,19 @@ re-encode's tile-domain error and saves about 3 GiB per Spark, and the
 installed package name for 1214 changes from `exl3-v41-k23-mul1` to
 `exl3-v41-k2h3-mul1`. Launch keys are unchanged.
 
+Measured (RTX 5090 at 400 W + 2 Sparks TP2, DeepSeek V4.1 Flash 1214 Mia
+EXL3 2.92 bpw, T=0, thinking off): GPU unit tests pass on SM120 and SM121
+(3/3) and 9/9 mutations are caught. The standard-v2 fidelity panel gives
+KL 0.015839 and top1 0.95437 (prefill KL 0.017356), against the K3
+re-encode control's KL 0.01845 / top1 0.9521; GSM8K is 97.75% (391/400)
+vs 97.25%. An interleaved same-day A/B (control C1 59.6/61.9, C4
+122.6/125.5, C8 168.9/167.5; native K2.5 C1 62.0/62.0, C4 122.4/124.2,
+C8 162.4/170.2) shows decode parity within noise, with the same-day
+control ~5% below the previous session (day-to-day drift). SASS shows
+~3.9% fewer instructions in the K25 loop; decode is latency/occupancy-
+bound rather than bandwidth-bound, and the decode-schedule recipe and
+candidate kernel patches remain under measurement.
+
 ## Engineering summary
 
 - Attention: compressed MLA with a per-layer compression ratio schedule and
@@ -228,9 +241,14 @@ installed package name for 1214 changes from `exl3-v41-k23-mul1` to
 | --- | --- | --- |
 | `DECODE_LANES` | `1` on 1× RTX; `2` on 2× RTX (`1` at `CONCURRENCY=1`) | Independent decode lanes at `DECODE_ROWS=64`. Explicit `1` or `2` overrides the layout default; plan, admission and lane-scaled graph reserve follow the resolved count ([#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474)). |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
+| `EXPERT_TOPP` | `0.85` (Mia's recipe) | Row-local routed-expert top-p pruning on decode/verify waves: ranks each row's six routed weights by fraction, keeps min-k 3 or every slot whose predecessor fraction sum is below `p`, renormalises kept weights to the routed scaling factor and masks the rest. **Lossy and on by default**: `EXPERT_TOPP=off` (or `1.0`) restores exact routing. Prefill rows and local RTX layers stay exact; a verify row prunes exactly as it would decoded alone, so speculative verification stays lossless relative to the same pruned decode. |
+
+**`EXPERT_TOPP` is lossy and enabled by default for DeepSeek V4.1 serving**
+(`EXPERT_TOPP=0.85`, matching Mia's TensorFold recipe: min-k 3, `min_w=0`, renormalised to the routed scale, no anchor rows — patch 0054's anchor-row protection is her separate default-off `TF_DSV41_DS_EXPERT_TOPP` DSpark knob, not backbone `EXPERT_TOPP`). On the 1214 EXL3 hybrid (RTX 5090 + 2 Sparks, EXL3 2.92 bpw), p=0.85 measured with the predecessor min-k-1 kernel delivered C1/C4/C8 72.1/155.2/205.6 tok/s against 62.5/135.3/171.7 exact, with generated-row fidelity KL 0.0200 vs 0.01845 and top-1 95.08% vs 95.21% (0.9508 vs 0.9521), and GSM8K 400 greedy C8 98.25% vs 97.25%. Set `EXPERT_TOPP=off` (or `1.0`) in the launch config to restore exact routing; the default min-k-3 rule keeps at least as many experts as the measured variant, so re-qualify fidelity before adopting a different `p`.
 
 ## Known limits
 
+- `EXPERT_TOPP=0.85` is the lossy default (see Settings); use `EXPERT_TOPP=off` or `1.0` for exact routing. Measured fidelity above was collected with the predecessor min-k-1 kernel; Mia's min-k-3 semantics are now the kernel behavior and need a fresh generated-row panel.
 - Opt-in `L2_PREFETCH=auto`: Hugh Madden measured +2.4% C1 on a 5090; no clear gain on the RTX PRO 6000. The default remains off.
 - Opt-in `ENGRAM_WARM=on` (`serve-native --engram-warm`) reads both Engram tables (about 203 GB for the official checkpoint) once into the page cache on a background thread after readiness, for hosts with RAM for the tables whose checkpoint store has slow random reads. It costs host page cache equal to the table bytes (reclaimable; skipped when available memory is below the tables plus 16 GiB) and background read bandwidth after readiness. The default remains off.
 - `MAPPED_SCALE_PRELOAD_GIB=N` (`--mapped-scale-preload-gib N`, default 0) preloads the Engram scales (about 6 GiB) when they fit N, and every Engram table, rows and scales (about 189 GiB for the official checkpoint), when all of them fit N and available host memory. The tables then load into host memory before readiness (8 readers, releasing the page cache behind them) and no row is read from storage again; the plan charges them to the host ledger.

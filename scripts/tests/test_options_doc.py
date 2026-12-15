@@ -500,6 +500,11 @@ def test_optional_levers_are_default_off_and_documented():
                 assert lever["families"] == ["V4.1", "GLM Flash", "MiniMax", "Inkling", "Inkling Mini", "Kimi K3", "Qwen4", "Muse"]
                 assert default == "auto"
                 assert "`DECODE_ROWS=128`" in lever["enable"]
+            elif key == "EXPERT_TOPP":
+                # Lossy V4.1 default (0.85, Mia's recipe), with an explicit opt-out.
+                assert lever["families"] == ["V4.1"]
+                assert default == "0.85"
+                assert "`EXPERT_TOPP=off`" in lever["enable"] and "`EXPERT_TOPP=1.0`" in lever["enable"]
             else:
                 assert default.startswith(("off", "unset")), \
                     f"lever {key} default is {default!r}, not off/unset"

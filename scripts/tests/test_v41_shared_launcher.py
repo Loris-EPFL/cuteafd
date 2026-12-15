@@ -479,6 +479,49 @@ def test_v41_l2_prefetch_key_reaches_only_the_coordinator_command(tmp_root, monk
         assert not any("l2-prefetch" in arg or "L2_PREFETCH" in arg for arg in worker["argv"])
 
 
+@pytest.mark.parametrize("value", [None, "off", "1.0", "0.7"])
+def test_v41_expert_topp_key_reaches_only_the_coordinator_command(tmp_root, monkeypatch, value) -> None:
+    """EXPERT_TOPP=off|1.0|0<p<1 becomes serve-native --expert-topp VALUE; unset passes
+    nothing (the engine default 0.85); invalid values fail before any container."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        if value is not None:
+            config.write_text(config.read_text() + f"EXPERT_TOPP={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    command = parse_run(result["containers"][0]["argv"])["command"]
+    if value is None:
+        assert "--expert-topp" not in command
+    else:
+        assert command[command.index("--expert-topp") + 1] == value
+        assert command.count("--expert-topp") == 1
+    assert not any("expert-topp" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert not any("expert-topp" in arg or "EXPERT_TOPP" in arg for arg in worker["argv"])
+
+
+@pytest.mark.parametrize("value", ["on", "0", "1.5", "NaN"])
+def test_v41_expert_topp_rejects_invalid_values_before_any_container(tmp_root, monkeypatch, value) -> None:
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        config.write_text(config.read_text() + f"EXPERT_TOPP={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    with pytest.raises(RuntimeError, match=r"EXPERT_TOPP must be off, 1, or 0 < p < 1"):
+        capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+
+
 @pytest.mark.parametrize("value", [None, "off", "on", "yes"])
 def test_v41_engram_warm_key_reaches_only_the_coordinator_command(tmp_root, monkeypatch, value) -> None:
     """ENGRAM_WARM=on adds serve-native --engram-warm; off or unset passes nothing (the

@@ -596,6 +596,8 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             }
         }
         layer_schedule!(stage; layer, first; {}; self.resources.upload.library(); {
+            let library = self.resources.upload.library();
+            let _layer_range = crate::shared::probe::ranges::range(library, || format!("v41/L{layer}"));
 
             if layer != first {
                 let prepare_timing = Instant::now();
@@ -656,17 +658,21 @@ impl<'w, 'a> TargetPass<'w, 'a> {
                         tokio::task::yield_now().await;
                     }
                 }
-                let prepared = requests.with_requests(|requests| {
-                    if cooperative {
-                        self.resources.execution.prepare_layer_cooperative(requests.cache(), guard.batch.cache()?,
-                            &mut self.resources.lane, &mut self.resources.index)
-                    } else {
-                        self.resources.execution.prepare_layer(requests.cache(), guard.batch.cache()?,
-                            &mut self.resources.lane, &mut self.resources.index)
-                    }
-                })?;
+                let prepared = {
+                    let _attn_range = crate::shared::probe::ranges::range(library, || format!("v41/L{layer}/attn"));
+                    requests.with_requests(|requests| {
+                        if cooperative {
+                            self.resources.execution.prepare_layer_cooperative(requests.cache(), guard.batch.cache()?,
+                                &mut self.resources.lane, &mut self.resources.index)
+                        } else {
+                            self.resources.execution.prepare_layer(requests.cache(), guard.batch.cache()?,
+                                &mut self.resources.lane, &mut self.resources.index)
+                        }
+                    })?
+                };
                 // No RefCell guard or bank reference survives into this await.
                 let completed = prepared.execute(transport, placement, guard.batch.image_mask()).await?;
+                let _finish_range = crate::shared::probe::ranges::range(library, || format!("v41/L{layer}/finish"));
                 if cooperative {
                     self.resources.execution.complete_layer_cooperative(guard.batch.cache()?, &mut self.resources.lane, completed).await?;
                 } else { self.resources.execution.complete_layer(guard.batch.cache()?, &mut self.resources.lane, completed)?; }
