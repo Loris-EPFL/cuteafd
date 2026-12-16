@@ -12,6 +12,7 @@
 use super::copy;
 use super::length::DraftLength;
 use crate::shared::speculation_trace::Trace;
+use cuteafd_core::prediction::{PredictionPlan, PredictionRequest};
 use cuteafd_core::{DraftControl, DraftHistory, DraftOutcome, DrafterSpec, HeadScore};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -28,6 +29,16 @@ pub(crate) struct Proposal<'a> {
     pub greedy: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PredictionPending {
+    /// This round's proposal was the external prediction; `offered` drafts were
+    /// shaped before any later grammar/no-speculation truncation.
+    Used { band: usize, offered: usize },
+    /// Prediction was installed but this round fell back to DSpark (no match,
+    /// price backoff, or a zero budget).
+    Fallback,
+}
+
 pub(crate) struct Policy {
     history: DraftHistory,
     trace: Option<&'static Trace>,
@@ -35,6 +46,21 @@ pub(crate) struct Policy {
     /// Each live request's committed context after its last observed round,
     /// so a round's band is known when it is planned (`clamped`).
     contexts: std::collections::HashMap<u64, usize>,
+    /// Grammar-forced draft runs selected before the draft pass, keyed by
+    /// request identity and consumed by this round's shape fit.
+    forced_plans: std::collections::HashMap<u64, Vec<u32>>,
+    /// Requests whose this-round proposal was a grammar-forced run. Their
+    /// rows are charged to the round cost but never taught to history or
+    /// prediction pricing, and are never cut by the yield rules.
+    forced_pending: std::collections::HashSet<u64>,
+    /// External OpenAI `prediction` sources, keyed by request identity.
+    predictions: std::collections::HashMap<u64, PredictionRequest>,
+    /// This round's chosen prediction proposal per request (before shaping).
+    prediction_plans: std::collections::HashMap<u64, PredictionPlan>,
+    /// What this round did with an installed prediction, consumed by observe.
+    prediction_pending: std::collections::HashMap<u64, PredictionPending>,
+    /// Per-request (accepted, rejected) prediction tokens from the last observe.
+    last_prediction: Vec<(u64, u64, u64)>,
 }
 
 impl Policy {
@@ -48,9 +74,80 @@ impl Policy {
         cuteafd_bench::context::set_resolved("draft-mode", &length.label(block));
         tracing::info!(policy = %history.control().label(), block, head = ?head, copy_positions = spec.copy,
             requested_length = ?length.draft_length, "draft policy");
-        let policy = Self { history, trace: replay_trace(), rounds: 0, contexts: Default::default() };
+        let policy = Self { history, trace: replay_trace(), rounds: 0, contexts: Default::default(),
+            forced_plans: Default::default(), forced_pending: Default::default(),
+            predictions: Default::default(), prediction_plans: Default::default(),
+            prediction_pending: Default::default(), last_prediction: Vec::new() };
         policy.publish();
         policy
+    }
+
+    /// Install an external `prediction` token sequence for `id`. It never
+    /// enters the prompt or KV; only the draft policy's suffix index uses it.
+    pub fn install_prediction(&mut self, id: u64, tokens: &[u32]) {
+        if tokens.is_empty() {
+            self.predictions.remove(&id);
+        } else {
+            self.predictions.insert(id, PredictionRequest::new(tokens));
+        }
+    }
+
+    /// Install this round's grammar-forced tokens for `id` before the draft
+    /// pass. Empty removes the request from forced planning this round. Returns
+    /// whether a non-empty forced run is planned.
+    pub fn plan_forced(&mut self, id: u64, tokens: &[u32]) -> bool {
+        if tokens.is_empty() {
+            self.forced_plans.remove(&id);
+            false
+        } else {
+            self.forced_plans.insert(id, tokens.to_vec());
+            true
+        }
+    }
+
+    /// Plan this round's external prediction drafts before the draft pass.
+    /// Returns whether a priced prediction proposal will replace DSpark for
+    /// `id` this round (allowing the caller to skip the draft pass when every
+    /// member has one).
+    pub fn plan_prediction(&mut self, id: u64, history: &[u32], room: usize, max_drafts: usize) -> bool {
+        self.prediction_pending.remove(&id);
+        if self.forced_plans.contains_key(&id) {
+            self.prediction_plans.remove(&id);
+            return false;
+        }
+        let Some(state) = self.predictions.get_mut(&id) else {
+            self.prediction_plans.remove(&id);
+            return false;
+        };
+        state.sync(history);
+        let plan = if self.history.control() == DraftControl::Off {
+            None
+        } else {
+            state.plan(room, max_drafts)
+        };
+        match plan {
+            Some(plan) => { self.prediction_plans.insert(id, plan); true }
+            None => { self.prediction_plans.remove(&id); false }
+        }
+    }
+
+    /// Prediction usage accounting for the last observed round:
+    /// `(id, accepted, rejected)`.
+    pub fn take_prediction_counts(&mut self) -> Vec<(u64, u64, u64)> {
+        std::mem::take(&mut self.last_prediction)
+    }
+
+    /// Prediction usage for `id` before the round's `observe` consumes its
+    /// pending state: `(accepted, rejected)` draft tokens, or `None` when this
+    /// round did not verify a prediction proposal. Reading the pending state
+    /// lets the scheduler publish usage before the terminal chunk can race the
+    /// response renderer.
+    pub fn prediction_usage(&self, id: u64, proposed: usize, accepted: usize) -> Option<(u64, u64)> {
+        let PredictionPending::Used { offered, .. } = self.prediction_pending.get(&id)? else { return None; };
+        let proposed = proposed.min(*offered);
+        if proposed == 0 { return None; }
+        let accepted = accepted.min(proposed);
+        Some((accepted as u64, (proposed - accepted) as u64))
     }
 
     pub fn block(&self) -> usize { self.history.spec().block }
@@ -63,10 +160,20 @@ impl Policy {
     /// Drafts to ask the drafter for, per request. `requests` are (identity,
     /// room) in verifier order; `rows` is the round's verify-row budget.
     pub fn plan(&mut self, requests: &[(u64, usize)], rows: usize) -> Vec<usize> {
-        let known: Vec<usize> = requests.iter().filter_map(|(id, _)| self.contexts.get(id).copied()).collect();
+        // Forced requests verify their grammar run, not dSpark drafts: keep
+        // them out of history planning and row reservation. Their indices still
+        // receive a zero draft depth in the returned vector.
+        let mut depths = vec![0usize; requests.len()];
+        let active: Vec<(usize, (u64, usize))> = requests.iter().copied().enumerate()
+            .filter(|(_, (id, _))| !self.forced_plans.contains_key(id)).collect();
+        let planned: Vec<(u64, usize)> = active.iter().map(|&(_, request)| request).collect();
+        if planned.is_empty() { return depths; }
+        let known: Vec<usize> = planned.iter().filter_map(|(id, _)| self.contexts.get(id).copied()).collect();
         let context = if known.is_empty() { 0 } else { known.iter().sum::<usize>() / known.len() };
-        self.history.begin_round(context, requests.len());
-        self.history.plan(requests, rows)
+        self.history.begin_round(context, planned.len());
+        let planned_depths = self.history.plan(&planned, rows);
+        for ((index, _), depth) in active.into_iter().zip(planned_depths) { depths[index] = depth; }
+        depths
     }
 
     /// Fit every proposal to its plan under `rows` verify rows. `proposals`
@@ -84,8 +191,77 @@ impl Policy {
     pub fn shape_with_padding(&mut self, proposals: &mut [Proposal<'_>], rows: usize,
         per_sequence: Option<usize>, bucket: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
         let most = drafts_per_sequence(per_sequence);
+        let ids: Vec<u64> = proposals.iter().map(|proposal| proposal.id).collect();
+        let budget = rows.saturating_sub(proposals.len());
+        for proposal in proposals.iter() { self.forced_pending.remove(&proposal.id); }
+
+        // Grammar-forced runs are certain acceptance: allocate them first,
+        // never rejected by the history cut or the prediction yield rule, but
+        // charged against the physical verify-row budget they consume.
+        let mut forced: Vec<Option<Vec<u32>>> = proposals.iter().map(|proposal| {
+            self.forced_plans.remove(&proposal.id).map(|mut tokens| {
+                tokens.truncate(most);
+                tokens
+            })
+        }).collect();
+        let wanted: Vec<usize> = forced.iter().map(|run| run.as_ref().map_or(0, Vec::len)).collect();
+        let granted_forced = super::forced::allocate(&wanted, budget);
+        for (run, grant) in forced.iter_mut().zip(&granted_forced) {
+            if let Some(tokens) = run { tokens.truncate(*grant); }
+        }
+        let forced_rows: usize = forced.iter().map(|run| run.as_ref().map_or(0, Vec::len)).sum();
+
+        // External prediction proposals are selected before the draft pass and
+        // override the dSpark proposal for their request after the row fit. A
+        // forced proposal owns its request's rows: discard any prediction plan
+        // it might have had and leave prediction state untouched this round.
+        let mut predicted: Vec<Option<PredictionPlan>> = proposals.iter().zip(&forced).map(|(proposal, run)| {
+            if run.is_some() {
+                self.prediction_plans.remove(&proposal.id);
+                self.prediction_pending.remove(&proposal.id);
+                None
+            } else {
+                self.prediction_plans.remove(&proposal.id).map(|mut plan| {
+                    plan.tokens.truncate(most);
+                    plan
+                })
+            }
+        }).collect();
+        let prediction_budget = budget.saturating_sub(forced_rows);
+        let mut prediction_rows: usize = predicted.iter().map(|p| p.as_ref().map_or(0, |p| p.tokens.len())).sum();
+        if prediction_rows > prediction_budget {
+            // Same highest-probability prefix allocation as history settle.
+            let wanted: Vec<usize> = predicted.iter().map(|p| p.as_ref().map_or(0, |p| p.tokens.len())).collect();
+            let mut granted = vec![0usize; predicted.len()];
+            for _ in 0..prediction_budget {
+                let next = (0..predicted.len())
+                    .filter(|&i| predicted[i].is_some() && granted[i] < wanted[i])
+                    .max_by(|&a, &b| {
+                        let pa = predicted[a].as_ref().unwrap().probability;
+                        let pb = predicted[b].as_ref().unwrap().probability;
+                        pa.total_cmp(&pb)
+                            .then_with(|| granted[b].cmp(&granted[a]))
+                            .then_with(|| ids[b].cmp(&ids[a]))
+                    });
+                let Some(next) = next else { break; };
+                granted[next] += 1;
+            }
+            for i in 0..predicted.len() {
+                let empty = predicted[i].as_mut().is_some_and(|plan| {
+                    plan.tokens.truncate(granted[i]);
+                    plan.tokens.is_empty()
+                });
+                if empty { predicted[i] = None; }
+            }
+            prediction_rows = predicted.iter().map(|p| p.as_ref().map_or(0, |p| p.tokens.len())).sum();
+        }
         let mut neural = Vec::with_capacity(proposals.len());
-        for proposal in proposals.iter_mut() {
+        for ((proposal, run), plan) in proposals.iter_mut().zip(&forced).zip(predicted.iter()) {
+            if run.is_some() || plan.is_some() {
+                self.history.suppress(proposal.id);
+                neural.push(0);
+                continue;
+            }
             let kept = self.history.refine(proposal.id, proposal.tokens.len().min(most), proposal.head);
             proposal.tokens.truncate(kept);
             let room = most.saturating_sub(kept);
@@ -97,10 +273,29 @@ impl Policy {
             }
             neural.push(kept);
         }
-        let ids: Vec<u64> = proposals.iter().map(|proposal| proposal.id).collect();
-        for ((proposal, length), neural) in proposals.iter_mut().zip(self.history.settle_with_padding(&ids, rows, bucket)).zip(&mut neural) {
-            proposal.tokens.truncate(length);
-            *neural = (*neural).min(length);
+        let history_rows = rows.saturating_sub(forced_rows + prediction_rows);
+        let settled = self.history.settle_with_padding(&ids, history_rows,
+            |history_total| bucket(history_total + forced_rows + prediction_rows));
+        for (i, proposal) in proposals.iter_mut().enumerate() {
+            if let Some(tokens) = &forced[i] {
+                proposal.tokens.clear();
+                proposal.tokens.extend_from_slice(tokens);
+                neural[i] = 0;
+                self.forced_pending.insert(proposal.id);
+                super::forced::record(tokens.len(), usize::from(!tokens.is_empty()));
+            } else if let Some(plan) = &predicted[i] {
+                proposal.tokens.clear();
+                proposal.tokens.extend_from_slice(&plan.tokens);
+                neural[i] = 0;
+                self.prediction_pending.insert(proposal.id,
+                    PredictionPending::Used { band: plan.band, offered: plan.tokens.len() });
+            } else {
+                proposal.tokens.truncate(settled[i]);
+                neural[i] = neural[i].min(proposal.tokens.len());
+                if self.predictions.contains_key(&proposal.id) {
+                    self.prediction_pending.insert(proposal.id, PredictionPending::Fallback);
+                }
+            }
             debug_assert!(proposal.tokens.len() <= most, "verify rows exceed the per-sequence cap");
         }
         neural
@@ -120,7 +315,38 @@ impl Policy {
                 self.contexts.insert(outcome.id, start + outcome.accepted + 1);
             }
         }
-        let record = self.history.observe(outcomes, self.trace.is_some());
+        let mut history_outcomes = Vec::with_capacity(outcomes.len());
+        let mut prediction_counts = Vec::new();
+        for outcome in outcomes {
+            // Forced grammar rows are charged to observe_cost above and their
+            // request context advances, but they are neither dSpark drafts nor
+            // prediction copies: never teach the history/prediction pricing or
+            // record them as fallbacks.
+            if self.forced_pending.remove(&outcome.id) { continue; }
+            if let Some(state) = self.predictions.get_mut(&outcome.id) {
+                match self.prediction_pending.remove(&outcome.id).unwrap_or(PredictionPending::Fallback) {
+                    PredictionPending::Used { band, offered } => {
+                        let proposed = outcome.proposed.min(offered);
+                        let accepted = outcome.accepted.min(proposed);
+                        if proposed == 0 {
+                            state.observe_fallback(0);
+                        } else {
+                            state.observe_prediction(band, proposed, accepted);
+                            prediction_counts.push((outcome.id, accepted as u64, (proposed - accepted) as u64));
+                        }
+                    }
+                    PredictionPending::Fallback => {
+                        state.observe_fallback(outcome.accepted);
+                        history_outcomes.push(*outcome);
+                    }
+                }
+            } else {
+                history_outcomes.push(*outcome);
+            }
+        }
+        self.last_prediction = prediction_counts;
+        let record = if history_outcomes.is_empty() { None }
+            else { self.history.observe(&history_outcomes, self.trace.is_some()) };
         let timing = timing.filter(|_| self.trace.is_some());
         if let (Some(trace), Some(mut record)) = (self.trace, record) {
             attach_request_ids(&mut record);
@@ -133,7 +359,15 @@ impl Policy {
         if self.rounds % PUBLISH_ROUNDS == 0 { self.publish(); }
     }
 
-    pub fn release(&mut self, id: u64) { self.history.release(id); self.contexts.remove(&id); }
+    pub fn release(&mut self, id: u64) {
+        self.history.release(id);
+        self.contexts.remove(&id);
+        self.forced_plans.remove(&id);
+        self.forced_pending.remove(&id);
+        self.predictions.remove(&id);
+        self.prediction_plans.remove(&id);
+        self.prediction_pending.remove(&id);
+    }
 
     fn publish(&self) {
         if let Ok(mut slot) = SNAPSHOT.lock() { *slot = Some(Arc::new(self.history.snapshot())); }
@@ -519,5 +753,115 @@ mod tests {
         assert!(scheduler.contains("Policy::new(length, width, engine.draft_head_kind())"));
         let policy = Policy::new(length(None), 7, HeadScore::CandidateProbability);
         assert_eq!(policy.history.spec().copy, copy::COPY_EXTENSION);
+    }
+
+    #[test]
+    fn prediction_overrides_dspark_shape_works_without_a_plan_and_accounts_usage() {
+        let prediction: Vec<u32> = (2000..2060).collect();
+        let prompt: Vec<u32> = (1000..1040).collect();
+        let mut history = prompt.clone();
+        history.extend_from_slice(&prediction[..8]);
+        let mut policy = Policy::new(length(None), 7, HeadScore::None);
+        policy.install_prediction(1, &prediction);
+        // COPY_FIRST skips the dSpark plan entirely when every member is predicted.
+        assert!(policy.plan_prediction(1, &history, 40, 39));
+        let mut tokens = vec![999];
+        let neural = policy.shape(&mut [Proposal { id: 1, tokens: &mut tokens, head: None,
+            history: &history, greedy: false }], 64);
+        assert_eq!(neural, vec![0]);
+        assert_eq!(tokens, prediction[8..16].to_vec());
+        // Usage is readable before observe consumes the pending round state.
+        assert_eq!(policy.prediction_usage(1, 8, 8), Some((8, 0)));
+        policy.observe(&[outcome(1, 9, 9, false)]);
+        assert_eq!(policy.prediction_usage(1, 8, 8), None);
+        assert_eq!(policy.take_prediction_counts(), vec![(1, 8, 0)]);
+
+        // A wrong output has no match: hand back to DSpark and record fallback.
+        let mut wrong = prompt.clone();
+        wrong.extend_from_slice(&[3000, 3001, 3002, 3003, 3004]);
+        policy.plan(&[(1, 40)], 64);
+        assert!(!policy.plan_prediction(1, &wrong, 40, 39));
+        let mut dspark = vec![77, 78];
+        let neural = policy.shape(&mut [Proposal { id: 1, tokens: &mut dspark, head: None,
+            history: &wrong, greedy: true }], 64);
+        assert_eq!((neural, dspark.as_slice()), (vec![2], &[77, 78][..]));
+        assert_eq!(policy.prediction_usage(1, 2, 1), None);
+        policy.observe(&[outcome(1, 3, 2, false)]);
+        assert!(policy.take_prediction_counts().is_empty());
+
+        // A verified prediction round that is partially accepted reports rejects.
+        policy.release(1);
+        policy.install_prediction(2, &prediction);
+        assert!(policy.plan_prediction(2, &history, 40, 39));
+        let mut tokens = Vec::new();
+        policy.shape(&mut [Proposal { id: 2, tokens: &mut tokens, head: None,
+            history: &history, greedy: false }], 64);
+        assert_eq!(tokens.len(), 8);
+        policy.observe(&[outcome(2, 5, 3, false)]);
+        assert_eq!(policy.take_prediction_counts(), vec![(2, 2, 2)]);
+    }
+
+    #[test]
+    fn forced_runs_take_rows_first_and_are_not_taught_or_rejected() {
+        let mut policy = Policy::new(length(None), 7, HeadScore::None);
+        let left = vec![900, 901, 902];
+        policy.install_prediction(1, &left);
+        assert!(policy.plan_forced(1, &[500, 501, 502]));
+        // A forced request owns its proposal: prediction does not plan for it,
+        // and history does not reserve dSpark drafts for it.
+        assert!(!policy.plan_prediction(1, &left, 40, 39));
+        let depths = policy.plan(&[(1, 40), (2, 40)], 64);
+        assert_eq!(depths[0], 0);
+        assert!(depths[1] > 0);
+        let (mut forced, mut drafted) = (vec![9, 9], vec![100, 101]);
+        let neural = policy.shape(&mut [
+            Proposal { id: 1, tokens: &mut forced, head: None, history: &left, greedy: true },
+            Proposal { id: 2, tokens: &mut drafted, head: None, history: &left, greedy: true },
+        ], 64);
+        assert_eq!(neural[0], 0);
+        assert_eq!(forced, vec![500, 501, 502],
+            "forced rows are kept despite cold history and installed prediction");
+        assert_eq!(drafted.len(), 2);
+        // Prediction usage ignores forced requests, and observe does not teach
+        // history or prediction state from forced outcomes.
+        assert_eq!(policy.prediction_usage(1, 3, 3), None);
+        assert!(policy.take_prediction_counts().is_empty());
+        let before = policy.history.stats().rounds;
+        policy.observe(&[outcome(1, 4, 4, false), outcome(2, 3, 3, false)]);
+        assert_eq!(policy.history.stats().rounds, before + 1,
+            "only the non-forced request's round teaches history");
+
+        // Under row pressure forced rows are allocated first, never dropped by
+        // the yield rule; only the physical budget caps them.
+        assert!(policy.plan_forced(1, &[500, 501, 502]));
+        policy.plan(&[(1, 40), (2, 40)], 64);
+        let (mut forced, mut drafted) = (vec![], vec![77, 78]);
+        policy.shape(&mut [
+            Proposal { id: 1, tokens: &mut forced, head: None, history: &left, greedy: true },
+            Proposal { id: 2, tokens: &mut drafted, head: None, history: &left, greedy: true },
+        ], 3);
+        assert_eq!(forced, vec![500]);
+        assert!(drafted.is_empty(), "forced rows consume the single draft row first");
+    }
+
+    #[test]
+    fn forced_rows_are_charged_their_real_rows_in_the_round_cost() {
+        let mut policy = Policy::new(length(None), 7, HeadScore::None);
+        for round in 0..64u64 {
+            let rows = if round % 2 == 0 { 5 } else { 9 };
+            let forced: Vec<u32> = (0..(rows - 1) as u32).map(|t| 500 + t).collect();
+            assert!(policy.plan_forced(1, &forced));
+            let mut tokens = Vec::new();
+            policy.shape(&mut [Proposal { id: 1, tokens: &mut tokens, head: None,
+                history: &[], greedy: true }], 64);
+            assert_eq!(tokens.len(), rows - 1);
+            let context = 4096 + round as usize;
+            let round_us = 10_000 + 2_000 * rows as u64;
+            policy.observe_timed(&[outcome(1, rows, rows, false)], Some(RoundTiming {
+                lane: 0, round_us, draft_us: 0, verify_us: round_us, context: vec![context] }));
+        }
+        let (intercept, slope) = policy.history.cost_line(4096).expect("forced rounds warmed the cost line");
+        assert!((intercept - 0.010).abs() < 1e-6, "intercept {intercept}");
+        assert!((slope - 0.002).abs() < 1e-9, "slope {slope}");
     }
 }

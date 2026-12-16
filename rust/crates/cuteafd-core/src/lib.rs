@@ -29,6 +29,7 @@ mod draft_history;
 pub use draft_history::{clamped, CutRule, RoundCost, DraftControl, DraftHistory, DraftHistoryStats, DraftOutcome, DrafterSpec, HeadScore, PositionTrace,
     RequestTrace, RoundTrace, Track, COPY_COLD_RATE, KEEP_CUT, NEURAL_COLD_RATE, PRIOR_STRENGTH, REQUEST_WINDOW,
     SERVER_WINDOW};
+pub mod prediction;
 mod dspark_rng;
 pub use dspark_rng::{DsparkRng, DsparkRngReservation};
 mod target_sampling;

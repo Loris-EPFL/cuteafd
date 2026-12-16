@@ -59,7 +59,7 @@ fn run(queue: &Requests, prompt: &[u32], rows: usize, cold: bool, output_depende
     let images = if image {
         vec![cuteafd_loader::V41Image::decode(IMAGE_BYTES)?]
     } else { Vec::new() };
-    let request = NativeRequest { image_groups: Vec::new(),
+    let request = NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), image_groups: Vec::new(),
         prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images, media: Vec::new(), audio: Vec::new(),
         max_tokens: rows, sampling: cuteafd_core::TargetSamplingParams::greedy(), stop_token_ids: Vec::new(),
         events, probe: Some(Arc::clone(&probe)), usage: None,

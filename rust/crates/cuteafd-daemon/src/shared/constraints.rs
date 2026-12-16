@@ -47,7 +47,7 @@ impl<'a> Compiler<'a> {
         self.order.retain(|key| key != spec);
         self.order.push_back(spec.clone());
         Ok(State { matcher: grammar.matcher()?, mask: vec![0; self.vocab.div_ceil(32)], stops: self.stops.clone(),
-            terminated: false })
+            vocab: self.vocab, terminated: false })
     }
 }
 
@@ -81,10 +81,39 @@ where
     Ok(collected)
 }
 
+/// The sole allowed token in a grammar mask, or `None` when the mask is empty,
+/// admits several tokens, or admits any stop token. A stop token beside one
+/// content token is still two candidates (min_tokens or a future ban processor
+/// could change that); only a mask with exactly one non-stop bit may be treated
+/// as forced. Mask bits outside the vocabulary are ignored.
+fn single_allowed_token(mask: &[u32], vocab: usize, stops: &[u32]) -> Option<u32> {
+    let mut found = None;
+    let mut count = 0usize;
+    for (index, &raw) in mask.iter().enumerate() {
+        let mut word = raw;
+        let start = index * 32;
+        if start >= vocab { word = 0; }
+        else if start + 32 > vocab {
+            word &= (1u32 << (vocab - start)) - 1;
+        }
+        count += word.count_ones() as usize;
+        if count > 1 { return None; }
+        if word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            found = Some((start + bit) as u32);
+        }
+    }
+    if count != 1 { return None; }
+    let token = found?;
+    if (token as usize) >= vocab || stops.contains(&token) { return None; }
+    Some(token)
+}
+
 pub(crate) struct State<'a> {
     matcher: CuteafdXGrammarMatcher<'a>,
     mask: Vec<u32>,
     stops: Vec<u32>,
+    vocab: usize,
     /// The grammar accepted one of its stop tokens. XGrammar then refuses
     /// every further mask and token, so the request ends here: callers finish
     /// it (`terminated`), and any mask asked for meanwhile admits only stops.
@@ -122,6 +151,30 @@ impl State<'_> {
         ensure!(self.matcher.accept_token(token)?, "emitted token violates request grammar");
         self.terminated = self.stops.contains(&token);
         Ok(())
+    }
+    /// The next token(s) the grammar forces before any free choice: walk a
+    /// private fork while the allowed-token mask admits exactly one token.
+    ///
+    /// The authoritative matcher is never mutated (only a fork advances), so
+    /// callers may commit tokens in any order: accepted tokens reach the real
+    /// matcher through [`Self::accept`] as they are emitted, and a rejected
+    /// round simply discards the fork. A mask that admits no token, more than
+    /// one token, or any stop token stops the walk: the target owns EOS/stop
+    /// emission, and competing stop or alternative tokens mean the masked
+    /// distribution is not truly forced. Mask bits outside the vocabulary are
+    /// ignored. Returns at most `max` forced tokens.
+    pub fn forced_run(&self, max: usize) -> Result<Vec<u32>> {
+        if max == 0 || self.terminated { return Ok(Vec::new()); }
+        let mut branch = self.matcher.fork()?;
+        let mut mask = vec![0u32; self.mask.len()];
+        let mut forced = Vec::with_capacity(max.min(64));
+        for _ in 0..max {
+            if !branch.fill_bitmask(&mut mask)? { break; }
+            let Some(token) = single_allowed_token(&mask, self.vocab, &self.stops) else { break; };
+            if !branch.accept_token(token)? { break; }
+            forced.push(token);
+        }
+        Ok(forced)
     }
     /// Keep the drafts the grammar accepts, stopping at the first it rejects.
     ///
@@ -719,7 +772,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         // The committed anchor `{` (token 1) is already in the authoritative state.
         assert!(matcher.accept_token(1).unwrap(), "the anchor must be an allowed token");
-        let mut state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let mut state = State { matcher, mask: vec![0u32; 1], stops: vec![6], vocab: 8, terminated: false };
         let before = state.mask().unwrap().map(<[u32]>::to_vec);
 
         // Hypothetical draft prefix: anchor, space, "x", colon.
@@ -771,7 +824,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         assert!(matcher.accept_token(7).unwrap(), "free text accepts the anchor");
         assert!(matcher.is_completed().unwrap(), "free text is completable, the case that used to drop drafts");
-        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], vocab: 8, terminated: false };
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[7, 2, 3, 7, 2]), [7, 2, 3, 7, 2], "free-text drafts are all kept");
         assert_eq!(truncated(&[7, 2, 1, 4, 5, 7]), [7, 2, 1, 4, 5], "drafts continue through the tag, then stop after it");
@@ -785,7 +838,7 @@ mod tests {
         // The anchor (the closing brace) is already in the authoritative state.
         for token in [1, 2, 3, 4, 5] { assert!(matcher.accept_token(token).unwrap()); }
         assert!(matcher.is_completed().unwrap());
-        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State { matcher, mask: vec![0u32; 1], stops: vec![6], vocab: 8, terminated: false };
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[5, 6, 1]), [5], "after the closing brace no draft is verified");
         assert_eq!(truncated(&[5, 1, 2]), [5], "a token past the completed value is rejected");
@@ -928,5 +981,163 @@ mod tests {
         assert_eq!(batch.rows.len(), 4);
         assert!(batch.rows[2..].iter().all(|row| row.mask.is_some()), "the sibling keeps its grammar");
         assert_eq!(batch.rows.iter().map(|row| row.position).collect::<Vec<_>>(), [10, 11, 20, 21]);
+    }
+
+    /// A tiny WordLevel tokenizer whose tokens mirror the DSML parameter
+    /// schema grammar. The DSML separators are built with `\u{FF5C}` escapes so
+    /// this source never embeds the provider's special-token spellings.
+    fn write_forced_tokenizer(dir: &std::path::Path) -> Result<std::path::PathBuf> {
+        let pre = format!("<\u{FF5C}DSML\u{FF5C} parameter name=");
+        let end = format!("</\u{FF5C}DSML\u{FF5C} parameter>");
+        let mut vocab = serde_json::Map::new();
+        for (token, id) in [
+            ("[UNK]", 0), (pre.as_str(), 1), ("\"x\"", 2), (" string=\"true\">", 3),
+            ("a", 4), (end.as_str(), 5), ("<eos>", 6), ("\"y\"", 7), ("b", 8),
+        ] {
+            vocab.insert(token.to_string(), serde_json::json!(id));
+        }
+        let document = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab}
+        });
+        let path = dir.join("forced_tokenizer.json");
+        std::fs::write(&path, document.to_string())?;
+        Ok(path)
+    }
+
+    fn forced_compiler<'a>(library: &'a NativeLibrary, tokenizer: &std::path::Path)
+        -> Result<Compiler<'a>> {
+        Ok(Compiler::with_vocab(library, tokenizer.to_path_buf(), 9, vec![6]))
+    }
+
+    fn tool_schema_constraint(schema: serde_json::Value, strict: bool) -> NativeConstraint {
+        NativeConstraint(serde_json::json!({"type":"structural_tag", "format":{
+            "type":"ds41_tool_schema", "strict":strict, "json_schema":schema
+        }}).to_string())
+    }
+
+    #[test]
+    fn single_allowed_token_ignores_padding_and_rejects_stops_or_choices() -> Result<()> {
+        // Word 0 holds tokens 0..31; token 33 sits in word 1. Hidden padding
+        // bits beyond the vocabulary never create a candidate.
+        let mask = [0u32, 1u32 << 1, 0xFFFF_0000];
+        assert_eq!(single_allowed_token(&mask, 34, &[6]), Some(33));
+        assert_eq!(single_allowed_token(&mask, 33, &[6]), None, "token 33 is out of vocabulary");
+        let stop_only = [1u32 << 6];
+        assert_eq!(single_allowed_token(&stop_only, 9, &[6]), None, "stops are never forced");
+        let choice = [1u32 << 4 | 1u32 << 6];
+        assert_eq!(single_allowed_token(&choice, 9, &[6]), None,
+            "a stop beside one content token is still two candidates");
+        assert_eq!(single_allowed_token(&[0u32; 1], 8, &[6]), None, "an empty mask forces nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn forced_run_walks_fixed_keys_and_stops_at_the_first_free_choice() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") else { return Ok(()); };
+        // SAFETY: the library outlives every compiler and matcher in this test.
+        let library = unsafe { NativeLibrary::load(path)? };
+        let dir = tempfile::tempdir()?;
+        let tokenizer = write_forced_tokenizer(dir.path())?;
+        let mut compiler = forced_compiler(&library, &tokenizer)?;
+        // strict fixed key with a const value: every token through the closing
+        // DSML parameter tag is forced.
+        let strict = tool_schema_constraint(serde_json::json!({
+            "type":"object","properties":{"x":{"const":"a"}},
+            "required":["x"],"additionalProperties":false
+        }), true);
+        let mut state = compiler.matcher(&strict)?;
+        let before = state.mask()?.map(<[u32]>::to_vec);
+        assert_eq!(state.forced_run(16)?, vec![1, 2, 3, 4, 5]);
+        assert_eq!(state.forced_run(3)?, vec![1, 2, 3], "max caps the walk");
+        assert_eq!(state.forced_run(0)?, Vec::<u32>::new());
+        // The authoritative matcher still stands at the grammar root and can
+        // be advanced later by ordinary emitted-token commits.
+        assert_eq!(state.mask()?.map(<[u32]>::to_vec), before,
+            "forced_run must not mutate the authoritative matcher");
+        // Emitting the first token through `accept` advances the real matcher
+        // only by that emitted token; the rest of the forced run is still
+        // discoverable from the new authoritative state.
+        state.accept(1)?;
+        assert_eq!(state.forced_run(16)?, vec![2, 3, 4, 5]);
+
+        // Free string value: key and flag are forced, then tokens compete.
+        let free = tool_schema_constraint(serde_json::json!({
+            "type":"object","properties":{"x":{"type":"string"}},
+            "required":["x"],"additionalProperties":false
+        }), true);
+        let free_state = compiler.matcher(&free)?;
+        assert_eq!(free_state.forced_run(16)?, vec![1, 2, 3],
+            "the run stops before the value's free token choice");
+
+        // Single-member enum forces its value; a two-member enum stops at the
+        // value choice.
+        let single_enum = tool_schema_constraint(serde_json::json!({
+            "type":"object","properties":{"x":{"enum":["a"]}},
+            "required":["x"],"additionalProperties":false
+        }), true);
+        assert_eq!(compiler.matcher(&single_enum)?.forced_run(16)?, vec![1, 2, 3, 4, 5]);
+        let two_enum = tool_schema_constraint(serde_json::json!({
+            "type":"object","properties":{"x":{"enum":["a","b"]}},
+            "required":["x"],"additionalProperties":false
+        }), true);
+        assert_eq!(compiler.matcher(&two_enum)?.forced_run(16)?, vec![1, 2, 3]);
+
+        // Two required fixed keys in schema order: both parameter tags force.
+        let two_keys = tool_schema_constraint(serde_json::json!({
+            "type":"object","properties":{
+                "x":{"const":"a"}, "y":{"const":"b"}
+            },"required":["x","y"],"additionalProperties":false
+        }), true);
+        assert_eq!(compiler.matcher(&two_keys)?.forced_run(16)?,
+            vec![1, 2, 3, 4, 5, 1, 7, 3, 8, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn forced_run_respects_strict_non_strict_and_eos_stop_interplay() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") else { return Ok(()); };
+        // SAFETY: the library outlives every compiler and matcher in this test.
+        let library = unsafe { NativeLibrary::load(path)? };
+        let dir = tempfile::tempdir()?;
+        let tokenizer = write_forced_tokenizer(dir.path())?;
+        let mut compiler = forced_compiler(&library, &tokenizer)?;
+        // Non-strict tools use the generic open object: with at least one
+        // parameter required by the schema, only the parameter tag prefix is
+        // forced and the key is a free choice between quoted names. (Without
+        // minProperties the open object admits zero parameters, so the root
+        // mask also admits the stop/end alternative and nothing is forced.)
+        let open = tool_schema_constraint(serde_json::json!({
+            "type":"object","additionalProperties":true,"minProperties":1
+        }), false);
+        assert_eq!(compiler.matcher(&open)?.forced_run(16)?, vec![1]);
+        let empty_open = tool_schema_constraint(serde_json::json!({
+            "type":"object","additionalProperties":true
+        }), false);
+        assert_eq!(compiler.matcher(&empty_open)?.forced_run(16)?, Vec::<u32>::new(),
+            "an open object that may be empty does not force the parameter prefix");
+
+        // A grammar that may end now or consume one content token offers both
+        // that token and the stop token: two candidates, never forced.
+        let choice = NativeConstraint(serde_json::json!({"type":"structural_tag","format":{
+            "type":"optional","content":{"type":"token","token":4}
+        }}).to_string());
+        assert_eq!(compiler.matcher(&choice)?.forced_run(16)?, Vec::<u32>::new());
+        // A completed grammar (only stop remains) forces nothing and does not
+        // consume the stop.
+        let one = NativeConstraint(serde_json::json!({"type":"structural_tag","format":{
+            "type":"token","token":4
+        }}).to_string());
+        let mut complete = compiler.matcher(&one)?;
+        assert_eq!(complete.forced_run(16)?, vec![4]);
+        complete.accept(4)?;
+        assert_eq!(complete.mask()?.map(<[u32]>::to_vec), Some(vec![1u32 << 6]));
+        assert_eq!(complete.forced_run(16)?, Vec::<u32>::new());
+        complete.accept(6)?;
+        assert!(complete.terminated());
+        assert_eq!(complete.forced_run(16)?, Vec::<u32>::new());
+        Ok(())
     }
 }

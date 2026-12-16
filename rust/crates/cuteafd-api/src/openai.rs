@@ -362,6 +362,36 @@ impl PrefixCacheSource {
     }
 }
 
+/// Request-local accepted/rejected prediction token counts, shared by the
+/// engine (which verifies prediction proposals) and the response renderer.
+#[derive(Clone, Debug, Default)]
+pub struct PredictionTokens {
+    inner: Arc<PredictionTokensInner>,
+}
+#[derive(Debug, Default)]
+struct PredictionTokensInner {
+    requested: std::sync::atomic::AtomicBool,
+    accepted: AtomicU64,
+    rejected: AtomicU64,
+}
+impl PredictionTokens {
+    pub fn new(requested: bool) -> Self {
+        let tokens = Self::default();
+        tokens.inner.requested.store(requested, Ordering::Relaxed);
+        tokens
+    }
+    pub fn requested(&self) -> bool {
+        self.inner.requested.load(Ordering::Relaxed)
+    }
+    pub fn add(&self, accepted: u64, rejected: u64) {
+        if accepted > 0 { self.inner.accepted.fetch_add(accepted, Ordering::Relaxed); }
+        if rejected > 0 { self.inner.rejected.fetch_add(rejected, Ordering::Relaxed); }
+    }
+    pub fn snapshot(&self) -> (u64, u64) {
+        (self.inner.accepted.load(Ordering::Relaxed), self.inner.rejected.load(Ordering::Relaxed))
+    }
+}
+
 /// Request-local finish detail, published with the terminal usage.
 ///
 /// The engine sets `repetition` when the loop guard aborts a reply. The detail
@@ -384,6 +414,11 @@ impl FinishDetail {
 
 pub struct NativeRequest {
     pub prompt: String,
+    /// OpenAI `prediction` content parts (text only), tokenized by the V4.1
+    /// owner and used only as a draft source; never part of the prompt or KV.
+    pub prediction: Vec<String>,
+    /// Shared accepted/rejected prediction token accounting for the response.
+    pub prediction_tokens: PredictionTokens,
     pub literal_spans: cuteafd_loader::LiteralSpans,
     pub constraint: Option<NativeConstraint>,
     pub images: Vec<cuteafd_loader::V41Image>,
@@ -830,6 +865,8 @@ struct MediaWork {
 /// chat route and the gateway engine backend.
 pub(crate) struct Built {
     prompt: String,
+    prediction: Vec<String>,
+    prediction_tokens: PredictionTokens,
     literal_spans: cuteafd_loader::LiteralSpans,
     constraint: Option<NativeConstraint>,
     max_tokens: usize,
@@ -877,6 +914,12 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         })?;
     }
     images::guard_content(&body, profile.capabilities).map_err(Rejection::bad)?;
+    let prediction = if matches!(profile.encoding, ModelEncoding::DeepseekV41) {
+        parse_prediction(&body)?
+    } else {
+        Vec::new()
+    };
+    if let Some(object) = body.as_object_mut() { object.remove("prediction"); }
     let probe = headers.get(probe::HEADER).and_then(|v| v.to_str().ok()).and_then(|id| probe::registry().claim(id));
     let probe_preparer = probe.as_ref().filter(|p| p.spec.feature_scoring())
         .and(profile.probe_media_preparer.as_ref());
@@ -1320,9 +1363,63 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     }
     let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
         else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
-    Ok(Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
+    let prediction_tokens = PredictionTokens::new(!prediction.is_empty());
+    Ok(Built { prompt, prediction, prediction_tokens, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
+}
+
+/// Parse OpenAI `prediction`:
+/// `{"type":"content","content":"..." | [{"type":"text","text":"..."}]}`.
+/// Malformed shapes and unsupported content-part types are typed 400s; empty
+/// text parts are skipped; the payload cap is 4 MiB.
+fn parse_prediction(body: &Value) -> Result<Vec<String>, Rejection> {
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    let Some(raw) = body.get("prediction").filter(|value| !value.is_null()) else { return Ok(Vec::new()); };
+    let object = raw.as_object().ok_or_else(|| Rejection::bad("prediction must be an object"))?;
+    match object.get("type") {
+        Some(Value::String(kind)) if kind == "content" => {}
+        Some(Value::String(kind)) =>
+            return Err(Rejection::bad(format!("unsupported prediction.type {kind:?}; only \"content\" is supported"))),
+        Some(_) => return Err(Rejection::bad("prediction.type must be a string")),
+        None => return Err(Rejection::bad("prediction.type is required")),
+    }
+    let content = object.get("content").ok_or_else(|| Rejection::bad("prediction.content is required"))?;
+    let mut parts = Vec::new();
+    match content {
+        Value::String(text) => {
+            if text.len() > MAX_BYTES { return Err(Rejection::bad("prediction.content exceeds 4 MiB")); }
+            if !text.is_empty() { parts.push(text.clone()); }
+        }
+        Value::Array(items) => {
+            let mut total = 0usize;
+            for (index, item) in items.iter().enumerate() {
+                let part = item.as_object().ok_or_else(||
+                    Rejection::bad(format!("prediction.content[{index}] must be an object")))?;
+                match part.get("type") {
+                    Some(Value::String(kind)) if kind == "text" => {}
+                    Some(Value::String(kind)) => return Err(Rejection::bad(format!(
+                        "unsupported prediction content part type {kind:?}; only \"text\" is supported"))),
+                    Some(_) => return Err(Rejection::bad(format!(
+                        "prediction.content[{index}].type must be a string"))),
+                    None => return Err(Rejection::bad(format!(
+                        "prediction.content[{index}].type is required"))),
+                }
+                let text = match part.get("text") {
+                    Some(Value::String(text)) => text,
+                    Some(_) => return Err(Rejection::bad(format!(
+                        "prediction.content[{index}].text must be a string"))),
+                    None => return Err(Rejection::bad(format!(
+                        "prediction.content[{index}].text is required"))),
+                };
+                total = total.checked_add(text.len()).filter(|&bytes| bytes <= MAX_BYTES)
+                    .ok_or_else(|| Rejection::bad("prediction.content exceeds 4 MiB"))?;
+                if !text.is_empty() { parts.push(text.clone()); }
+            }
+        }
+        _ => return Err(Rejection::bad("prediction.content must be a string or an array of text parts")),
+    }
+    Ok(parts)
 }
 
 /// Prepared media for one request (decoded on blocking threads).
@@ -1413,6 +1510,7 @@ pub(crate) struct Running {
     pub(crate) audio_tokens: usize,
     prefix_cache_source: PrefixCacheSource,
     finish_detail: FinishDetail,
+    prediction_tokens: PredictionTokens,
     usage: Option<crate::usage::UsageHandle>,
     /// The prompt usage and matched client stop string, observed as the
     /// generator sees them.
@@ -1455,7 +1553,7 @@ impl Submitter {
     /// handle; the gateway accounts its own turns from their events instead.
     pub(crate) async fn submit(&self, profile: &ModelProfile, built: Built, usage: Option<crate::usage::UsageHandle>,
         chat_accounting: bool) -> Result<Running, Rejection> {
-        let Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
+        let Built { prompt, prediction, prediction_tokens, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, mut validator, work, probe,
             streaming, include_usage, id, model, tap, finish_detail, .. } = built;
         let queue_started = std::time::Instant::now();
         let permit = match self.admission.reserve(self.queue.clone()).await {
@@ -1482,6 +1580,8 @@ impl Submitter {
             image_groups: prepared.image_groups,
             media: prepared.media,
             prompt,
+            prediction,
+            prediction_tokens: prediction_tokens.clone(),
             literal_spans,
             constraint,
             images: prepared.images,
@@ -1548,7 +1648,7 @@ impl Submitter {
                 }
             }
         };
-        Ok(Running { prefix_cache_source, finish_detail, usage: response_usage, chunks: Box::pin(chunks), failure, image_tokens, audio_tokens, tap, streaming, include_usage, id, model })
+        Ok(Running { prefix_cache_source, finish_detail, prediction_tokens, usage: response_usage, chunks: Box::pin(chunks), failure, image_tokens, audio_tokens, tap, streaming, include_usage, id, model })
     }
 }
 
@@ -1647,7 +1747,7 @@ async fn chat(State(state): State<NativeState>, headers: axum::http::HeaderMap,
 
 /// Render an accepted request as Chat Completions SSE or JSON.
 async fn respond(running: Running) -> Response {
-    let Running { chunks, failure, image_tokens, audio_tokens, prefix_cache_source, finish_detail, usage: request_usage, streaming, include_usage, id, model, .. } = running;
+    let Running { chunks, failure, image_tokens, audio_tokens, prefix_cache_source, finish_detail, prediction_tokens, usage: request_usage, streaming, include_usage, id, model, .. } = running;
     if streaming {
         let stream = async_stream::stream! {
             let mut chunks = chunks;
@@ -1670,6 +1770,7 @@ async fn respond(running: Running) -> Response {
                         let mut value = serde_json::to_value(&chunk).unwrap();
                         add_media_usage(&mut value, image_tokens, audio_tokens);
                         add_prefix_source(&mut value, &prefix_cache_source);
+                        add_prediction_usage(&mut value, &prediction_tokens);
                         add_finish_detail(&mut value, &finish_detail);
                         if include_usage {
                             let taken = value.get_mut("usage").map(Value::take);
@@ -1694,6 +1795,7 @@ async fn respond(running: Running) -> Response {
                 if final_speculation_ready(request_usage.as_ref()).await {
                     add_speculation_usage(&mut usage, request_usage.as_ref());
                 }
+                add_prediction_usage(&mut usage, &prediction_tokens);
                 add_finish_detail(&mut usage, &finish_detail);
                 yield Ok(format!("data: {}\n\n", serde_json::to_string(&usage).unwrap()));
             }
@@ -1730,6 +1832,7 @@ async fn respond(running: Running) -> Response {
     let speculation_ready = final_speculation_ready(request_usage.as_ref()).await;
     let mut value = serde_json::to_value(response).expect("chat response serializes");
     add_media_usage(&mut value, image_tokens, audio_tokens);
+    add_prediction_usage(&mut value, &prediction_tokens);
     add_prefix_source(&mut value, &prefix_cache_source);
     add_finish_detail(&mut value, &finish_detail);
     if speculation_ready { add_speculation_usage(&mut value, request_usage.as_ref()); }
@@ -1744,6 +1847,19 @@ async fn final_speculation_ready(usage: Option<&crate::usage::UsageHandle>) -> b
         }
     }
     true
+}
+
+/// Add `completion_tokens_details.accepted_prediction_tokens` /
+/// `rejected_prediction_tokens` only when the request supplied `prediction`;
+/// every other response stays byte-identical.
+fn add_prediction_usage(response: &mut Value, tokens: &PredictionTokens) {
+    if !tokens.requested() { return; }
+    let Some(usage) = response.get_mut("usage").and_then(Value::as_object_mut) else { return; };
+    let details = usage.entry("completion_tokens_details").or_insert_with(|| json!({}));
+    let Some(details) = details.as_object_mut() else { return; };
+    let (accepted, rejected) = tokens.snapshot();
+    details.insert("accepted_prediction_tokens".into(), json!(accepted));
+    details.insert("rejected_prediction_tokens".into(), json!(rejected));
 }
 
 fn add_speculation_usage(response: &mut Value, usage: Option<&crate::usage::UsageHandle>) {
@@ -1845,6 +1961,70 @@ fn add_media_usage(response: &mut Value, image_tokens: usize, audio_tokens: usiz
             if image_tokens > 0 { details.insert("image_tokens".into(), json!(image_tokens)); }
             if audio_tokens > 0 { details.insert("audio_tokens".into(), json!(audio_tokens)); }
         }
+    }
+}
+
+#[cfg(test)]
+mod prediction_tests {
+    use super::*;
+
+    #[test]
+    fn prediction_parses_strings_and_text_parts_and_rejects_unsupported_shapes() {
+        assert_eq!(parse_prediction(&json!({})).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_prediction(&json!({"prediction": null})).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_prediction(&json!({"prediction": {"type": "content", "content": "hello"}})).unwrap(),
+            vec!["hello".to_string()]);
+        assert_eq!(parse_prediction(&json!({"prediction": {"type": "content", "content": []}})).unwrap(),
+            Vec::<String>::new());
+        assert_eq!(parse_prediction(&json!({"prediction": {"type": "content", "content": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}]}})).unwrap(),
+            vec!["a".to_string(), "b".to_string()]);
+        for bad in [
+            json!({"prediction": "hello"}),
+            json!({"prediction": {}}),
+            json!({"prediction": {"type": "audio", "content": "hello"}}),
+            json!({"prediction": {"type": 3, "content": "hello"}}),
+            json!({"prediction": {"type": "content", "content": 5}}),
+            json!({"prediction": {"type": "content", "content": [{"type": "image_url", "image_url": "x"}]}}),
+            json!({"prediction": {"type": "content", "content": [{"type": "text"}]}}),
+            json!({"prediction": {"type": "content", "content": [{"type": "text", "text": 3}]}}),
+        ] {
+            let rejection = parse_prediction(&bad).expect_err("shape must be refused");
+            assert_eq!(rejection.status, StatusCode::BAD_REQUEST, "{bad}");
+            assert!(rejection.message.contains("prediction"), "{}", rejection.message);
+        }
+        let oversized = "x".repeat(4 * 1024 * 1024 + 1);
+        let rejection = parse_prediction(&json!({"prediction": {"type": "content", "content": oversized}}))
+            .expect_err("4 MiB cap");
+        assert!(rejection.message.contains("4 MiB"));
+    }
+
+    #[test]
+    fn prediction_enters_the_job_not_the_prompt() {
+        let profile = ModelProfile::new(MODEL, ModelEncoding::DeepseekV41);
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "Say hello."}],
+            "prediction": {"type": "content", "content": [{"type": "text", "text": "PREDICTED_OUTPUT"}]}
+        });
+        let built = build(&profile, NativeLimits::default(), &Default::default(), body).unwrap();
+        assert_eq!(built.prediction, vec!["PREDICTED_OUTPUT".to_string()]);
+        assert!(built.prediction_tokens.requested());
+        assert!(!built.prompt.contains("PREDICTED_OUTPUT"));
+    }
+
+    #[test]
+    fn prediction_usage_is_additive_only_when_requested() {
+        let mut value = json!({"usage": {"completion_tokens_details": {"reasoning_tokens": 1}}});
+        add_prediction_usage(&mut value, &PredictionTokens::default());
+        assert!(value["usage"]["completion_tokens_details"].get("accepted_prediction_tokens").is_none());
+        let tokens = PredictionTokens::new(true);
+        tokens.add(3, 2);
+        let mut value = json!({"usage": {"prompt_tokens": 5}});
+        add_prediction_usage(&mut value, &tokens);
+        assert_eq!(value["usage"]["completion_tokens_details"]["accepted_prediction_tokens"], 3);
+        assert_eq!(value["usage"]["completion_tokens_details"]["rejected_prediction_tokens"], 2);
+        assert_eq!(value["usage"]["prompt_tokens"], 5);
     }
 }
 

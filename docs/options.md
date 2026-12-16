@@ -1162,6 +1162,10 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `SPECULATOR_DEPTH` | 3 for local Qwen/Step-5, else 1 | positive int | Native MTP draft depth. |
 | `DRAFT_LENGTH` | unset (follows `DRAFT_POLICY`) | positive int | Measurement override: verify a fixed number of draft tokens per step, min(value, the drafter's native block), further capped by the row budget at high concurrency. Overrides `DRAFT_POLICY`; acceptance history is still recorded. Every family and speculator (DFlash2, dSpark, MTP, Markov). Without a speculator it is ignored with one startup log; reports and cards say `no speculation`. |
 | `SPECULATOR_FP8` | `auto` | `auto`, `on`, `off` | GLM/Qwen/MiMo/Kimi drafter precision: unset, `auto` and `on` select single-copy FP8 body linear projection weights; `off` keeps BF16. Rust resolves the same MiMo precision for planning and serving, independent of checkpoint alias or core view. Kimi block DSpark supports TP1 and physical TP2 with native BF16 norms/Markov tensors; FP8 applies to content-paired K3.1 DSpark in every core view and layout. Kimi MLA includes QKV-A, Q-B, absorbed UK/UV and output; embeddings, norms, codebooks and prediction heads remain native. Independent of `DRAFT_KV_CACHE`. Inkling accepts `auto` or `off` only (checkpoint native). |
+| `PREDICTION` | `on` | `on`, `off` | OpenAI `prediction` (Predicted Outputs) copy-drafting for DeepSeek V4.1 (`on` by default; requires dSpark and an active draft policy). Request `{"prediction":{"type":"content","content":...}}` content parts are tokenized without BOS, joined by a prediction sentinel, capped by `PREDICTION_MAX`, and seeded only into the draft policy's suffix index behind a sentinel before the prompt; they never enter the prompt, KV cache or penalties. Verification is exact: greedy output is bitwise identical with or without `prediction`, sampled requests use the standard sample-and-match acceptance, and verified proposal lengths adapt 8 → 15 drafts within the per-request cap (`max verify rows 40`). Verified prediction rounds skip the dSpark draft pass when every lane member has a priced prediction match, or fall back to dSpark when no suffix match exists. `PREDICTION=off` does not tokenize or draft the request field (API shape validation still runs; usage reports zero counts). Response usage adds `completion_tokens_details.accepted_prediction_tokens` and `rejected_prediction_tokens` when `prediction` was supplied. |
+| `PREDICTION_MAX` | `65536` | `0`–`262144` | Maximum tokenized `prediction` tokens per request, sentinels between multi-part predictions included; `0` disables prediction tokenization. |
+| `JUMP_FORWARD` | `on` | `on`, `off` | DeepSeek V4.1 grammar-forced draft rows on constrained decode: when the request grammar's allowed-token mask admits exactly one non-stop token, `State::forced_run` walks a private matcher fork and places up to `FORCED_RUN_MAX` such leading tokens directly as verify rows (certain acceptance; the target forward still runs for KV). The authoritative matcher only advances on commit (`/v1/stats`: `forced_rows`, `forced_runs`, `rounds_skipping_draft`). When every lane member has a forced run, the dSpark draft pass is skipped; v1 places no dSpark rows after a forced run. Strictly lossless (greedy bitwise identical; sampled sample-and-match identical); stopping tokens/EOS are never forced, and forced rows charge their real row count to the draft policy cost model. |
+| `FORCED_RUN_MAX` | `16` | `1`–`64` | Maximum grammar-forced tokens placed per request per verification round (further capped by the remaining output budget and the resolved decode/verify row budget: 39 drafts with dSpark, `DECODE_ROWS-1` otherwise). Larger runs continue on the next round. |
 | `DRAFT_POLICY` | `history` | `history`, `clamped`, `off` | How many drafted positions each request verifies. `history` keeps the leading drafts while the product of their calibrated per-position probabilities stays above 0.3. Both `history` and `clamped` share one scored neural explore row per round or lane. Choose the least recently judged position/score bin, then nearest the joint keep cut, then ticket order. Skip it if it would grow the padded verify shape into a bucket larger than eight rows; exact-row paths allow it within their verify budget. Token-only and copy tracks keep per-request exploration. `clamped` is `history` with each round's cut set to clamp(2 / (x + 1), 0.3, 0.45), where x is the round's non-row time per request over its per-row time, learned online per context band from the engine's own round times (0.3 until the band's line exists); see Optional performance levers. `off` verifies no drafts. See the score sources and verify-row budget below. |
 | `DRAFT_CONTEXT_SLOTS` | `max(20, drafts)` | positive int | GLM/MiMo drafter context slots. |
 | `DRAFT_SEQUENCES` | engine default | positive int | Maximum drafts in one batch. |
@@ -1462,6 +1466,20 @@ GLM Flash admission does not: its records, a few KiB per GPU over the target,
 route, context and draft exchanges, come out of the release memory padding
 (`MEMORY_PADDING`, 100 MiB by default). The per-issue host logging slows decode,
 so leave it off for measurements.
+
+`CUTEAFD_DIAG_ENGRAM_TIMELINE=1` is a private coordinator-only V4.1 Engram
+diagnostic, not a launch configuration key; the launcher forwards every
+`CUTEAFD_DIAG_*` variable unchanged. It logs one `cuteafd::engram_timeline`
+INFO line per monotonic timestamp (`t_us`) for the decode path: token/prepare
+entry (`prefetch_drafts`, `requests_prepare_start`, `prepare_decode_start`,
+`hashes_done`), gather admission (`gather_submitted`, `wait_start`, `wait_ready`,
+`poll_ready`, `daemon_wait_start`, `daemon_wait_return`), decode look-ahead
+(`decode_command`, `decode_start`, `decode_read_issue`, `decode_read_land`,
+table 0 = layer 1, table 1 = layer 14), table-reactor read jobs
+(`reactor_read_job` with first/last row completion) and GPU upload
+(`upload_enqueue`, `upload_enqueued`, `upload_consume`). It adds no reads,
+copies, waits or behavior change and only extra logging while set; unset: one
+cached false check, no log output.
 
 `CUTEAFD_DIAG_STACK_ON_TIMEOUT=1` is a private coordinator-only diagnostic for any
 family, not a launch configuration key; pass it through
@@ -1872,6 +1890,10 @@ original core is already FP8, not an MC publication.
 | `DRAFT_CONTEXT_WINDOW` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `SPECULATOR_FP8` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `DRAFT_POLICY` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `PREDICTION` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `PREDICTION_MAX` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `JUMP_FORWARD` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `FORCED_RUN_MAX` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `DRAFT_CONTEXT_SLOTS` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `DRAFT_SEQUENCES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `SPECULATION_TRACE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

@@ -66,8 +66,15 @@ impl RequestBatch {
     /// live request generations and lane positions before consuming its lease.
     pub async fn wait_engram_gather(&mut self, layer: usize, timeout: std::time::Duration) -> Result<()> {
         ensure!(!self.finished, "request batch finished");
+        let timeline = cuteafd_loader::engram_timeline_enabled().then(std::time::Instant::now);
+        let layer_id = cuteafd_core::ENGRAM_LAYERS.get(layer).copied().map_or(layer, |id| id as usize);
+        if timeline.is_some() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "daemon_wait_start",
+                layer_index = layer, layer = layer_id);
+        }
         let wave = self.engram.as_mut().context("decoder replay has no engram work")?;
-        tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(timeout, async {
             // Worker-only waits are notified. A full pool containing any queued
             // copy also needs CUDA-thread event queries, including after cancel.
             wave.reclaim_copies()?;
@@ -79,7 +86,14 @@ impl RequestBatch {
                 wave.reclaim_copies()?;
             }
             wave.wait_gather(layer).await
-        }).await.context("target engram gather timed out")?
+        }).await.context("target engram gather timed out")?;
+        if let Some(started) = timeline {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "daemon_wait_return",
+                layer_index = layer, layer = layer_id,
+                ok = result.is_ok(), elapsed_us = started.elapsed().as_micros() as u64);
+        }
+        result
     }
     pub(crate) fn engram_wave(&self) -> Result<&EngramWave> {
         self.engram.as_ref().context("decoder replay has no engram work")
@@ -333,6 +347,12 @@ impl<'a> Requests<'a> {
     /// rows already cached or in flight are not read again.
     /// Advisory: the verify gather reads whatever has not landed.
     pub fn prefetch_drafts(&self, lane: usize, proposals: &[(CacheLease, &[u32])]) {
+        if cuteafd_loader::engram_timeline_enabled() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "prefetch_drafts", lane,
+                proposals = proposals.len(),
+                tokens = proposals.iter().map(|(_, tokens)| tokens.len()).sum::<usize>());
+        }
         // Image requests keep their masks at gather time; drafts never carry images,
         // but a request's own image history is resolved there, not here.
         if self.image_requests > 0 { return; }
@@ -577,6 +597,12 @@ impl<'a> Requests<'a> {
     }
     /// Start hashes, prefetch and bounded gather as soon as token IDs are known.
     pub fn prepare(&self, requests: &[RequestTokens<'_>]) -> Result<RequestBatch> {
+        if cuteafd_loader::engram_timeline_enabled() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "requests_prepare_start",
+                requests = requests.len(),
+                tokens = requests.iter().map(|request| request.tokens.len()).sum::<usize>());
+        }
         let work = requests
             .iter()
             .map(|r| {

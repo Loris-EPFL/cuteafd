@@ -212,10 +212,11 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             {
                 let active = active.borrow();
                 let requests = requests.borrow();
-                let verify_rows = draft.borrow().as_ref().map_or(1, |d| d.max_verify_rows());
+                let draft_max = draft.borrow().as_ref().map(|d| d.max_verify_rows());
                 let mut short = false;
                 for &slot in &members {
                     let r = active[slot].as_ref().unwrap();
+                    let verify_rows = super::request_verify_rows(r, draft_max);
                     let need = requests.cache().committed_end(r.lease)? as usize
                         + (r.job.max_tokens - r.generated).min(verify_rows);
                     short |= need > requests.units(r.lease)?.len() * UNIT_TOKENS;
@@ -240,9 +241,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             let seeds = {
                 let active = active.borrow();
                 let requests = requests.borrow();
-                let verify_rows = draft.borrow().as_ref().map_or(1, |d| d.max_verify_rows());
+                let draft_max = draft.borrow().as_ref().map(|d| d.max_verify_rows());
                 let capacity: Vec<_> = members.iter().map(|&slot| {
                     let r = active[slot].as_ref().unwrap();
+                    let verify_rows = super::request_verify_rows(r, draft_max);
                     (r.lease, (r.job.max_tokens-r.generated).min(verify_rows) as u32)
                 }).collect();
                 // The boundary check above reserved every member's round: validate the bindings only.
@@ -256,6 +258,22 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             // The anchors' rows are known since the last commit: fetch them across the draft phase.
             super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members,
                 &drafting.iter().map(|seed| vec![seed.1]).collect::<Vec<_>>());
+            let forced_runs = super::plan_forced_runs(&active.borrow(), &members,
+                draft.borrow().as_ref().map_or(usize::MAX, |d| d.max_verify_rows().saturating_sub(1)));
+            if !drafting.is_empty() {
+                if let Some(draft) = draft.borrow_mut().as_deref_mut() {
+                    let active_ref = active.borrow();
+                    let forced: Vec<(u64, &[u32])> = members.iter().zip(&forced_runs).map(|(&slot, tokens)|
+                        (active_ref[slot].as_ref().unwrap().id(), tokens.as_slice())).collect();
+                    draft.prepare_forced(lane, &forced);
+                    let contexts: Vec<_> = members.iter().map(|&slot| {
+                        let request = active_ref[slot].as_ref().unwrap();
+                        (request.id(), request.tokens.as_slice(),
+                            request.job.max_tokens.saturating_sub(request.generated))
+                    }).collect();
+                    draft.prepare_prediction(lane, &contexts);
+                }
+            }
             let (drafted, draft_us) = if drafting.is_empty() { (Vec::new(), 0) } else { loop {
                 let proposed = {
                     let mut draft = draft.borrow_mut();
@@ -274,6 +292,9 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             } };
             let mut inputs = drafted;
             validate_proposals(&active.borrow(), &members, &inputs)?;
+            if draft.borrow().is_none() {
+                super::apply_forced_inputs(&active.borrow(), &members, &mut inputs, &forced_runs);
+            }
             if let Some(draft) = draft.borrow_mut().as_deref_mut() {
                 shape_inputs(draft, &active.borrow(), &members, &mut inputs);
             }
@@ -290,7 +311,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                             crate::shared::serve::RequestFailure::new(r.id(), error))?; }
                     if crate::shared::probe::no_speculation(&r.job.probe) { input.truncate(1); }
                 }
-                let batch = prepare_decode_lane(&mut requests, &active, &members, &inputs, draft.is_some())?;
+                let speculative_rows = draft.is_some() || inputs.iter().any(|input| input.len() > 1);
+                let batch = prepare_decode_lane(&mut requests, &active, &members, &inputs, speculative_rows)?;
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
             let prepared_us = started.elapsed().as_micros() as u64;
@@ -388,6 +410,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 }
                 let (accepted, emitted, emissions, accepted_inputs) = publish_commit_lane(&mut active.borrow_mut(),
                     &members, &mut batch, decision)?;
+                super::record_prediction_usage(draft.borrow().as_deref(), &active.borrow(),
+                    &members, &inputs, &accepted_inputs);
                 let live = console::live();
                 // A loop abort can cut a round's emission short: count only what
                 // was actually emitted, not the accepted-but-unemitted tail.

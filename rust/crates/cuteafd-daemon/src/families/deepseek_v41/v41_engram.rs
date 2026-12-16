@@ -179,7 +179,19 @@ impl<'a> EngramDeviceRows<'a> {
     /// Early upload does not join/publish the unit chain. Only its matching
     /// gate waits for this event, so L14 cannot serialize layers 2..13.
     pub fn enqueue_lease(&mut self, mut lease: EngramGatherLease, wave: &EngramWave) -> Result<()> {
+        let timeline = cuteafd_loader::engram_timeline_enabled();
+        if timeline {
+            if let Ok(gathered) = lease.view() {
+                tracing::info!(target: "cuteafd::engram_timeline",
+                    t_us = cuteafd_loader::engram_timeline_us(), event = "upload_enqueue",
+                    layer_index = gathered.layer_index, rows = gathered.rows);
+            }
+        }
         let result = self.enqueue_source(&mut lease);
+        if timeline {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "upload_enqueued", ok = result.is_ok());
+        }
         wave.retain_copy(lease);
         result
     }
@@ -209,6 +221,11 @@ impl<'a> EngramDeviceRows<'a> {
     pub fn staged(&self, layer: usize) -> bool { self.staged[layer].is_some() }
     pub fn consume(&mut self, layer: usize) -> Result<EngramDeviceView> {
         let rows = self.staged[layer].context("Engram layer upload absent")?;
+        if cuteafd_loader::engram_timeline_enabled() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = cuteafd_loader::engram_timeline_us(), event = "upload_consume",
+                layer_index = layer, layer = cuteafd_core::ENGRAM_LAYERS[layer] as usize, rows);
+        }
         // SAFETY: event belongs to this slot and includes its dequantization.
         unsafe {
             crate::shared::memory::chain::join(self.library, self.consume_stream.raw)?;

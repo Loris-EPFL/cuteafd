@@ -1936,6 +1936,21 @@ pub(crate) struct NativeServeArgs {
 
     /// Enable greedy RTX dSpark proposal generation and target verification.
     #[arg(long)] pub dspark: bool,
+    /// Grammar-forced jump-forward draft rows for V4.1 constrained decoding
+    /// (`JUMP_FORWARD=off|on`, default on).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    pub jump_forward: String,
+    /// Maximum grammar-forced tokens placed per verification round
+    /// (`FORCED_RUN_MAX`, 1..=64, default 16; further capped by row/output budget).
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub forced_run_max: u32,
+    /// OpenAI `prediction` copy-drafting for V4.1 (`PREDICTION=on|off`, default on).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    pub prediction: String,
+    /// Maximum tokenized prediction tokens per request, sentinels included
+    /// (`PREDICTION_MAX`, 0..=262144, default 65536; 0 disables prediction).
+    #[arg(long, default_value_t = 65536, value_parser = clap::value_parser!(u32).range(0..=262144))]
+    pub prediction_max: u32,
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
     /// Compatibility spelling: decode lanes always advance independently.

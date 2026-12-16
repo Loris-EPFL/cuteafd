@@ -289,11 +289,12 @@ pub(super) mod tests {
         let now = Instant::now();
         ticket.announce(1, 0, 1, false, 0, (now, now));
         let (events, output) = mpsc::unbounded_channel();
-        let job = NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
+        let job = NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
             prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
             max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events,
             usage: None, probe: None };
-        (Active { constraint: None, ticket, lease: CacheLease::unbound_for_test(id as usize), job,
+        (Active { constraint: None, forced: crate::shared::draft::forced::Settings::default(),
+            ticket, lease: CacheLease::unbound_for_test(id as usize), job,
             decoder, anchor: 0, generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
             tokens: vec![0], image_keys: super::super::super::prefix::media_keys(&[0], &[]).unwrap(),
             next_after_commit: None,
@@ -350,7 +351,7 @@ pub(super) mod tests {
             let (request, output, _) = active_fixture(id, 0);
             slots.insert(id as usize); kv.insert(id); draft.insert(id);
             let now = std::time::Instant::now();
-            pending.push_back((super::super::admission::Prepared { job: request.job, prompt: vec![0], images: vec![] },
+            pending.push_back((super::super::admission::Prepared { job: request.job, prompt: vec![0], images: vec![], prediction: Vec::new() },
                 id, request.lease, id as usize, request.image_keys, None, (now, now)));
             outputs.push(output);
         }

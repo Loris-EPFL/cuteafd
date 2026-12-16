@@ -230,13 +230,18 @@ struct Engine {
     retry: VecDeque<Active>, free: Vec<usize>, outstanding: usize, wake_armed: bool, decode_streak: usize,
     /// Reads in flight per capped FUSE connection (remote-only files).
     per_connection: std::collections::HashMap<u32, u32>,
+    /// Per job index: first SQE submission and first completed row, when the
+    /// timeline diagnostic is enabled.
+    timeline: Vec<Option<(Instant, Option<Instant>)>>,
+    timeline_enabled: bool,
 }
 impl Engine {
     fn new(ring: IoUring) -> Self {
         let capacity = (ring.params().sq_entries() as usize - 1).min(uring::worker_limit().expect("validated ring worker limit") as usize);
         Self { ring, jobs: (0..SLOTS).map(|_| None).collect(), active: vec![None; capacity],
             retry: VecDeque::new(), free: (0..capacity).rev().collect(), outstanding: 0, wake_armed: false, decode_streak: 0,
-            per_connection: std::collections::HashMap::new() }
+            per_connection: std::collections::HashMap::new(),
+            timeline: vec![None; SLOTS], timeline_enabled: super::engram_timeline_enabled() }
     }
     fn arm(&mut self, fd: &OwnedFd) -> Result<()> {
         if !self.wake_armed {
@@ -266,6 +271,9 @@ impl Engine {
     }
     fn enqueue(&mut self, active: Active) -> Result<()> {
         let index = self.free.pop().ok_or_else(|| invalid("reactor capacity exceeded"))?;
+        if self.timeline_enabled && self.timeline[active.job].is_none() {
+            self.timeline[active.job] = Some((Instant::now(), None));
+        }
         let job = self.jobs[active.job].as_mut().expect("live read job");
         let read = &job.request.buffer.reads[active.row];
         if let Some((connection, _)) = read.cap { *self.per_connection.entry(connection).or_insert(0) += 1; }
@@ -282,6 +290,18 @@ impl Engine {
         self.outstanding += 1;
         Ok(())
     }
+    /// Any first-layer (`DecodeFirst`) read is queued, retrying or in flight.
+    /// Layer-14 (`Decode`) SQEs must wait: submitting them while L1's reads are
+    /// outstanding puts both readers in the NVMe queue together and roughly
+    /// doubles L1's completion time on a page-cache miss burst.
+    fn decode_first_busy(&self) -> bool {
+        let active_first = |job: usize| self.jobs[job].as_ref()
+            .is_some_and(|job| job.request.priority == ReadPriority::DecodeFirst);
+        self.active.iter().flatten().any(|active| active_first(active.job))
+            || self.retry.iter().any(|active| active_first(active.job))
+            || self.jobs.iter().any(|job| job.as_ref().is_some_and(|job|
+                job.request.priority == ReadPriority::DecodeFirst && job.next < job.request.buffer.reads.len()))
+    }
     fn schedule(&mut self) -> Result<()> {
         let reserve = (self.active.len() / 8).clamp(1, 64);
         while self.outstanding < self.active.len() {
@@ -293,7 +313,9 @@ impl Engine {
                 .map(|active| active.job).or_else(|| self.jobs.iter().position(|job| job.as_ref().is_some_and(|job|
                     job.request.priority == priority && job.next < job.request.buffer.reads.len()
                     && !self.blocked(&job.request.buffer.reads[job.next]))));
-            let decode = candidate(ReadPriority::DecodeFirst).or_else(|| candidate(ReadPriority::Decode));
+            let decode = candidate(ReadPriority::DecodeFirst).or_else(|| {
+                if self.decode_first_busy() { None } else { candidate(ReadPriority::Decode) }
+            });
             let prefill = candidate(ReadPriority::PrefillFirst).or_else(|| candidate(ReadPriority::Prefill));
             // Bound starvation under a continuous decode stream, without using
             // decode's reserved admission capacity for prefill.
@@ -301,8 +323,7 @@ impl Engine {
             let selected = if self.decode_streak >= 256 && prefill_allowed { prefill.or(decode) }
                 else { decode.or(if prefill_allowed { prefill } else { None }) };
             // Pick a class/sub-priority before considering retries, so an
-            // L14 short read cannot jump ahead of any ready L1 SQE. No join:
-            // L14 fills capacity whenever L1 is waiting for CQEs or refill.
+            // L14 short read cannot jump ahead of any ready L1 SQE.
             let retry = selected.and_then(|id| self.retry.iter().position(|active|
                 self.jobs[active.job].as_ref().is_some_and(|job|
                     job.request.priority == self.jobs[id].as_ref().unwrap().request.priority
@@ -351,10 +372,28 @@ impl Engine {
                     std::io::Error::from_raw_os_error(-count)
                 } else { std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short immutable table") }));
             }
+            if self.timeline_enabled {
+                if let Some((_, first)) = self.timeline[active.job].as_mut() {
+                    if first.is_none() { *first = Some(Instant::now()); }
+                }
+            }
             job.left -= 1;
             if job.left == 0 {
                 let job = self.jobs[active.job].take().expect("completed job retained");
                 let result = job.error.map_or(Ok(job.stats), Err);
+                if self.timeline_enabled {
+                    if let Some((started, first)) = self.timeline[active.job].take() {
+                        let ended = Instant::now();
+                        let ended_us = super::engram_timeline_us();
+                        let at = |instant: Instant| ended_us.saturating_sub(
+                            ended.saturating_duration_since(instant).as_micros() as u64);
+                        tracing::info!(target: "cuteafd::engram_timeline", t_us = ended_us,
+                            event = "reactor_read_job", priority = ?job.request.priority,
+                            width = job.request.width, rows = job.request.buffer.reads.len(),
+                            started_us = at(started), first_us = first.map_or(ended_us, at),
+                            last_us = ended_us);
+                    }
+                }
                 // A cancelled caller may have dropped the receiver. All writes
                 // are complete before its owned buffer is dropped here.
                 let _ = job.request.reply.send(Reply { buffer: job.request.buffer, result });
@@ -543,9 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn first_layer_precedes_ready_later_reads_without_excluding_refill_gaps() -> Result<()> {
-        for (first, later) in [(ReadPriority::PrefillFirst, ReadPriority::Prefill),
-            (ReadPriority::DecodeFirst, ReadPriority::Decode)] {
+    fn first_layer_precedes_ready_later_reads_and_decode_joins_only_after_first() -> Result<()> {
+        for (first, later, join) in [(ReadPriority::PrefillFirst, ReadPriority::Prefill, true),
+            (ReadPriority::DecodeFirst, ReadPriority::Decode, false)] {
             let ring = match uring::new_ring() { Ok(ring) => ring, Err(_) => return Ok(()) };
             let mut engine = Engine::new(ring);
             let file = Arc::new(File::open("/dev/zero").map_err(|source| error("test data", source))?);
@@ -556,8 +595,9 @@ mod tests {
                     reads: (0..count).map(|_| Read { file: Arc::clone(&file), offset: 0, slot: 0, cap: None }).collect() },
                     width: 1, priority, reply }, next: 0, left: count, error: None, stats: Default::default() }
             };
-            // A later-layer retry is already queued. Ready first-layer reads
-            // still win; later reads fill immediately after the first two.
+            // A later-layer retry is already queued. First-layer reads win.
+            // Prefill later reads fill spare capacity; layer-14 reads wait for
+            // layer 1 to finish so both do not share the device queue.
             engine.jobs[0] = Some(job(later, engine.active.len() * 2));
             engine.jobs[0].as_mut().unwrap().next = 1;
             engine.retry.push_back(Active { job: 0, row: 0, done: 0, submitted: Instant::now() });
@@ -566,9 +606,40 @@ mod tests {
             assert_eq!(engine.active[0].unwrap().job, 1);
             assert_eq!(engine.active[1].unwrap().job, 1);
             assert_eq!(engine.jobs[1].as_ref().unwrap().next, 2);
-            assert!(engine.jobs[0].as_ref().unwrap().next > 1, "no L1 drain/join exclusion");
-            assert!(engine.retry.is_empty());
+            if join {
+                assert!(engine.jobs[0].as_ref().unwrap().next > 1, "prefill later reads fill spare capacity");
+                assert!(engine.retry.is_empty());
+            } else {
+                assert_eq!(engine.jobs[0].as_ref().unwrap().next, 1, "Decode waits while DecodeFirst is in flight");
+                assert_eq!(engine.retry.len(), 1, "Decode retry is held until DecodeFirst lands");
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_later_priority_waits_for_inflight_first_layer_reads() -> Result<()> {
+        let ring = match uring::new_ring() { Ok(ring) => ring, Err(_) => return Ok(()) };
+        let mut engine = Engine::new(ring);
+        let file = Arc::new(File::open("/dev/zero").map_err(|source| error("test data", source))?);
+        let job = |priority, count| {
+            let (reply, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            Job { request: Request { buffer: Buffer { bytes: vec![0; count],
+                reads: (0..count).map(|_| Read { file: Arc::clone(&file), offset: 0, slot: 0, cap: None }).collect() },
+                width: 1, priority, reply }, next: 0, left: count, error: None, stats: Default::default() }
+        };
+        engine.jobs[0] = Some(job(ReadPriority::DecodeFirst, 1));
+        engine.jobs[1] = Some(job(ReadPriority::Decode, 2));
+        engine.schedule()?;
+        assert_eq!(engine.jobs[0].as_ref().unwrap().next, 1);
+        assert_eq!(engine.jobs[1].as_ref().unwrap().next, 0, "Decode cannot join an in-flight DecodeFirst read");
+        // Another first-layer job may still enqueue behind the in-flight one.
+        engine.jobs[2] = Some(job(ReadPriority::DecodeFirst, 1));
+        engine.schedule()?;
+        assert_eq!(engine.jobs[2].as_ref().unwrap().next, 1);
+        assert_eq!(engine.jobs[1].as_ref().unwrap().next, 0);
+        drop(engine);
         Ok(())
     }
 

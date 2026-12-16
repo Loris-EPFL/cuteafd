@@ -49,8 +49,21 @@ impl EngramWave {
     pub async fn wait_gather(&mut self, layer: usize) -> Result<()> {
         ensure!(!self.finished, "engram wave is already finished");
         ensure!(layer < self.layers.len(), "invalid engram layer index");
+        let timeline = crate::formats::mapped_table::engram_timeline_enabled().then(std::time::Instant::now);
+        if timeline.is_some() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = crate::formats::mapped_table::engram_timeline_us(),
+                event = "wait_start", layer_index = layer, layer = ENGRAM_LAYERS[layer] as usize, decode = self.decode);
+        }
         self.waiting[layer].get_or_insert_with(std::time::Instant::now);
         let result = self.wait_layer(layer).await;
+        if let Some(started) = timeline {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = crate::formats::mapped_table::engram_timeline_us(),
+                event = "wait_ready", layer_index = layer, layer = ENGRAM_LAYERS[layer] as usize,
+                decode = self.decode, ok = result.is_ok(),
+                elapsed_us = started.elapsed().as_micros() as u64);
+        }
         if result.is_err() { self.cancel(); }
         result
     }
@@ -81,11 +94,27 @@ impl EngramWave {
         self.l14_gates.iter().all(|(gate, end)| gate.load(std::sync::atomic::Ordering::Acquire) >= *end)
     }
     fn admit(&mut self, layer: usize) -> Result<()> {
-        if layer == 1 && !self.l14_due() { return Ok(()); }
+        if layer == 1 {
+            if !self.l14_due() { return Ok(()); }
+            // Decode needs layer 1's rows at the next layer and layer 14's 13
+            // layers later. Let layer 14 start only after layer 1's gather
+            // completed so its reads never take the app/read queue or reactor
+            // buffers layer 1 needs.
+            if self.decode && !matches!(self.layers[0], LayerIo::Ready(_) | LayerIo::Consumed) {
+                return Ok(());
+            }
+        }
         if matches!(self.layers[layer], LayerIo::AwaitingAdmission) {
             if let Some(ticket) = self.gatherer.try_submit(Arc::clone(&self.tables[layer]),
                 &self.batches, layer)? {
                 self.layers[layer] = LayerIo::Queued(ticket);
+                if crate::formats::mapped_table::engram_timeline_enabled() {
+                    let rows: usize = self.batches.iter().map(|batch| batch.hashes().len()).sum();
+                    tracing::info!(target: "cuteafd::engram_timeline",
+                        t_us = crate::formats::mapped_table::engram_timeline_us(),
+                        event = "gather_submitted", layer_index = layer,
+                        layer = ENGRAM_LAYERS[layer] as usize, rows, decode = self.decode);
+                }
             }
         }
         Ok(())
@@ -302,6 +331,12 @@ impl EngramPipeline {
     }
     fn prepare_on(&self, requests: &[EngramRequestTokens<'_>], decode: bool) -> Result<EngramWave> {
         self.reclaim_copies()?;
+        if decode && crate::formats::mapped_table::engram_timeline_enabled() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = crate::formats::mapped_table::engram_timeline_us(),
+                event = "prepare_decode_start", requests = requests.len(),
+                tokens = requests.iter().map(|request| request.token_ids.len()).sum::<usize>());
+        }
         validate_wave(requests, if decode { self.shape.decode_rows() } else { self.capacity })?;
         let batches: Result<Vec<_>> = requests
             .iter()
@@ -318,6 +353,11 @@ impl EngramPipeline {
             })
             .collect();
         let batches = batches?;
+        if decode && crate::formats::mapped_table::engram_timeline_enabled() {
+            tracing::info!(target: "cuteafd::engram_timeline",
+                t_us = crate::formats::mapped_table::engram_timeline_us(),
+                event = "hashes_done", rows = batches.iter().map(|batch| batch.hashes().len()).sum::<usize>());
+        }
         let l14_gates = requests.iter().zip(&batches).filter_map(|(request, batch)| request.l14_gate.as_ref()
             .map(|gate| (Arc::clone(gate), request.history.position() + batch.hashes().len() as u64))).collect();
         let mut wave = EngramWave {
@@ -331,9 +371,9 @@ impl EngramPipeline {
             decode,
             l14_gates,
         };
-        // Both layers' host gathers start now (L14 right after L1, for prefill
-        // and decode alike); the gather worker runs every queued L1 before any
-        // L14, so an early L14 never delays a unit's L1 deadline. Each layer's
+        // Layer 1 starts now. Prefill admits L14 behind its look-ahead gate;
+        // decode admits L14 after the layer-1 gather completes (poll_gather),
+        // so L14 I/O never competes with layer 1's deadline. Each layer's
         // upload stays host-issued after its gate (never parked on a copy engine).
         wave.admit(0)?;
         wave.admit(1)?;
@@ -401,9 +441,19 @@ impl EngramWave {
             } else if matches!(result, EngramGatherPoll::Ready(_)) {
                 let elapsed = wave.waiting[layer].take().map_or(std::time::Duration::ZERO, |t| t.elapsed());
                 record_layer_wait(&wave.tables[layer], elapsed, wave.decode);
+                if crate::formats::mapped_table::engram_timeline_enabled() {
+                    tracing::info!(target: "cuteafd::engram_timeline",
+                        t_us = crate::formats::mapped_table::engram_timeline_us(),
+                        event = "poll_ready", layer_index = layer, layer = ENGRAM_LAYERS[layer] as usize,
+                        decode = wave.decode);
+                }
             }
             if !matches!(result, EngramGatherPoll::Pending) {
                 wave.layers[layer] = LayerIo::Consumed;
+            }
+            if layer == 0 && matches!(result, EngramGatherPoll::Ready(_)) {
+                // Layer 1 is consumed: admit layer 14's gather behind it.
+                wave.admit(1)?;
             }
             Ok(result)
         })();
@@ -537,10 +587,13 @@ mod wait_tests {
         }
     }
     fn table_fixture(selected: &[u64]) -> Result<Arc<EngramTable>> {
+        layer_table_fixture(0, selected)
+    }
+    fn layer_table_fixture(layer: usize, selected: &[u64]) -> Result<Arc<EngramTable>> {
         use std::os::unix::fs::FileExt;
         let weights = tempfile::NamedTempFile::new()?;
         let scales = tempfile::NamedTempFile::new()?;
-        let rows = cuteafd_core::ENGRAM_ROWS[0];
+        let rows = cuteafd_core::ENGRAM_ROWS[layer];
         weights.as_file().set_len(rows * 256)?;
         scales.as_file().set_len(rows * 8)?;
         for &row in selected {
@@ -593,6 +646,35 @@ mod wait_tests {
             let mut recycled = block_on(gatherer.submit(table.clone(), std::slice::from_ref(&batch), 0))?;
             assert!(matches!(block_on(recycled.wait())?, EngramGatherPoll::Ready(_)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_wave_issues_layer_1_at_prepare_and_layer_14_after_it() -> Result<()> {
+        let history = EngramHistory::new(2)?;
+        let batch = Arc::new(history.prepare(0, &[Some(11), Some(13)], 2)?);
+        let table1 = layer_table_fixture(0, &batch.prefetch_rows(0)?)?;
+        let table14 = layer_table_fixture(1, &batch.prefetch_rows(1)?)?;
+        let budget = crate::EngramBatchStaging::storage_bytes(2)?.checked_mul(2).unwrap();
+        let gatherer = Arc::new(EngramGatherer::new(2, 2, budget)?);
+        let mut wave = EngramWave {
+            pipeline: Arc::new(()), gatherer, tables: [table1, table14],
+            batches: vec![batch], layers: [LayerIo::AwaitingAdmission, LayerIo::AwaitingAdmission],
+            finished: false, waiting: [None; 2], decode: true, l14_gates: Vec::new(),
+        };
+        wave.admit(0)?;
+        wave.admit(1)?;
+        ensure!(matches!(wave.layers[0], LayerIo::Queued(_)), "layer-1 gather not issued at prepare");
+        ensure!(matches!(wave.layers[1], LayerIo::AwaitingAdmission),
+            "layer-14 gather must wait until layer-1 gather completes");
+        block_on(wave.wait_gather(0))?;
+        ensure!(matches!(wave.layers[0], LayerIo::Ready(_)), "layer-1 gather did not complete");
+        let identity = wave.pipeline.clone();
+        let poll = wave.poll_gather(&identity, &[&history], 0)?;
+        ensure!(matches!(poll, EngramGatherPoll::Ready(_)), "layer-1 lease not returned");
+        ensure!(matches!(wave.layers[1], LayerIo::Queued(_)),
+            "layer-14 gather not issued after layer-1 consumption");
+        block_on(wave.wait_gather(1))?;
         Ok(())
     }
 

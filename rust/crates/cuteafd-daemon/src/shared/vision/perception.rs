@@ -291,7 +291,7 @@ mod tests {
         use cuteafd_loader::media::{DecodedPixels, EncoderId, ImageFamily, ProcessorConfig, RgbImage};
         fn request(groups: Vec<cuteafd_loader::media::PreparedImageGroup>) -> cuteafd_api::openai::NativeRequest {
             let (events, _) = tokio::sync::mpsc::unbounded_channel();
-            cuteafd_api::openai::NativeRequest { prompt: String::new(), literal_spans: vec![], constraint: None,
+            cuteafd_api::openai::NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), prompt: String::new(), literal_spans: vec![], constraint: None,
                 images: vec![], media: groups.iter().flat_map(|g| g.images.iter().cloned()).collect(), image_groups: groups,
                 audio: vec![], max_tokens: 1, sampling: Default::default(), stop_token_ids: vec![], events,
                 probe: None, usage: None, prefix_cache_source: Default::default(), finish_detail: Default::default() }

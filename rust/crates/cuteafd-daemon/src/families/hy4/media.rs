@@ -201,6 +201,8 @@ mod tests {
 
     fn request(media: Vec<Arc<PreparedImage>>) -> NativeRequest {
         NativeRequest {
+            prediction: Vec::new(),
+            prediction_tokens: Default::default(),
             image_groups: Vec::new(),
             prefix_cache_source: Default::default(),
             finish_detail: Default::default(),

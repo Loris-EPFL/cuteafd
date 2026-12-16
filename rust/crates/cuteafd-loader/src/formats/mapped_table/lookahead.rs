@@ -170,8 +170,15 @@ impl Drop for LookaheadHandle {
 
 type Read = (Box<dyn RowLanding>, Vec<u32>);
 
-/// A decode round's pins and reads, one per table.
-struct DecodePiece { pins: Vec<Pins>, reads: Vec<Option<Read>> }
+/// One table's share of a decode round: its distinct rows until its read is
+/// started, its pins, and the read in flight. Later tables start only after
+/// every earlier table's read has landed: with page-cache misses, layer 14
+/// reads in parallel with layer 1 would share the device bandwidth and delay
+/// layer 1's decode deadline. Layer 14's deadline is many layers later.
+struct DecodeTable { rows: Vec<u64>, pins: Option<Pins>, read: Option<Read>, started: bool }
+
+/// A decode round's tables, in layer order.
+struct DecodePiece { tables: Vec<DecodeTable> }
 
 /// A lane can replace its pending round, but must drain an active one.
 #[derive(Default)]
@@ -183,6 +190,11 @@ impl DecodeSlot {
     fn start(&mut self, lane: usize, tables: &[Arc<dyn LookaheadTable>]) -> bool {
         if self.active.is_some() { return false; }
         let Some(rows) = self.pending.take() else { return false; };
+        if super::engram_timeline_enabled() {
+            let counts: Vec<usize> = rows.iter().map(Vec::len).collect();
+            tracing::info!(target: "cuteafd::engram_timeline", t_us = super::engram_timeline_us(),
+                event = "decode_start", lane, rows = ?counts);
+        }
         match start_decode(&rows, tables) {
             Ok(piece) => { self.active = piece; self.active.is_some() }
             Err(error) => {
@@ -196,21 +208,43 @@ impl DecodeSlot {
         let mut progressed = false;
         if let Some(piece) = &mut self.active {
             for (index, table) in tables.iter().enumerate() {
-                if let Some((read, _)) = piece.reads[index].as_mut() {
-                    match read.poll() {
-                        Ok(true) => {
-                            let read = piece.reads[index].take().expect("landed");
-                            if publish(&mut piece.pins[index], read, table.as_ref(), true).is_ok() { progressed = true; }
+                if piece.tables[index].read.is_none() { continue; }
+                let polled = piece.tables[index].read.as_mut().expect("checked read").0.poll();
+                match polled {
+                    Ok(true) => {
+                        let read = piece.tables[index].read.take().expect("landed");
+                        let pins = piece.tables[index].pins.as_mut().expect("pins of a read");
+                        match publish(pins, read, table.as_ref(), true) {
+                            Ok(rows) => {
+                                if super::engram_timeline_enabled() {
+                                    tracing::info!(target: "cuteafd::engram_timeline",
+                                        t_us = super::engram_timeline_us(), event = "decode_read_land",
+                                        table = index, rows);
+                                }
+                                progressed = true;
+                            }
+                            Err(error) => tracing::warn!(lane, %error, "token-table decode look-ahead publish failed"),
                         }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(lane, %error, "token-table decode look-ahead read failed; rows load on demand");
-                            piece.reads[index] = None;
-                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(lane, %error, "token-table decode look-ahead read failed; rows load on demand");
+                        piece.tables[index].read = None;
                     }
                 }
             }
-            if piece.reads.iter().all(Option::is_none) { self.active = None; }
+            if let Some(index) = piece.tables.iter().position(|table| !table.started) {
+                // Start the next table only once every earlier table's read landed.
+                if piece.tables[..index].iter().all(|table| table.read.is_none()) {
+                    if let Err(error) = start_decode_table(piece, index, tables[index].as_ref()) {
+                        tracing::warn!(lane, %error, "token-table decode look-ahead read failed; rows load on demand");
+                        piece.tables[index].started = true;
+                        piece.tables[index].read = None;
+                    }
+                    progressed = true;
+                }
+            }
+            if piece.tables.iter().all(|table| table.started && table.read.is_none()) { self.active = None; }
         }
         progressed || (self.active.is_none() && self.pending.is_some())
     }
@@ -307,6 +341,11 @@ impl Lookahead {
     /// A newer round's rows replace only its lane's unstarted round. Never blocks.
     pub fn decode(&self, lane: usize, rows: Vec<Vec<u64>>) {
         assert!(lane < self.decode_lanes, "invalid token-table decode lane {lane}");
+        if super::engram_timeline_enabled() {
+            let counts: Vec<usize> = rows.iter().map(Vec::len).collect();
+            tracing::info!(target: "cuteafd::engram_timeline", t_us = super::engram_timeline_us(),
+                event = "decode_command", lane, tables = rows.len(), rows = ?counts);
+        }
         let _ = self.send.send(Command::Decode { lane, rows });
     }
 
@@ -601,22 +640,44 @@ fn advance_gate(plan: &mut Plan) {
     if let Some(end) = through { plan.reserved.fetch_max(end, Ordering::Release); }
 }
 
-/// Reserve a decode round's rows in the decode shares and start reading the ones
-/// nobody holds; None when every row is already cached or in flight.
-fn start_decode(rows: &[Vec<u64>], tables: &[Arc<dyn LookaheadTable>]) -> Result<Option<DecodePiece>> {
-    let mut piece = DecodePiece { pins: Vec::with_capacity(tables.len()), reads: Vec::with_capacity(tables.len()) };
-    for (index, table) in tables.iter().enumerate() {
-        let rows = distinct(rows.get(index).cloned().unwrap_or_default());
-        let (held, lookups) = table.cache().acquire(&rows, RowClass::Decode);
-        let (mut ids, mut slots) = (Vec::new(), Vec::new());
-        for (lookup, &row) in lookups.iter().zip(&rows) {
-            if let Lookup::Fill(slot) = *lookup { ids.push(row); slots.push(slot); }
-        }
-        let priority = if index == 0 { ReadPriority::DecodeFirst } else { ReadPriority::Decode };
-        piece.reads.push(if ids.is_empty() { None } else { Some((table.start_read(&ids, priority)?, slots)) });
-        piece.pins.push(held);
+/// Reserve one decode table's rows in the decode share and start reading the
+/// ones nobody holds; None rows need no read (cached or filled elsewhere).
+fn start_decode_table(piece: &mut DecodePiece, index: usize, table: &dyn LookaheadTable) -> Result<()> {
+    let rows = std::mem::take(&mut piece.tables[index].rows);
+    let (held, lookups) = table.cache().acquire(&rows, RowClass::Decode);
+    let (mut ids, mut slots) = (Vec::new(), Vec::new());
+    for (lookup, &row) in lookups.iter().zip(&rows) {
+        if let Lookup::Fill(slot) = *lookup { ids.push(row); slots.push(slot); }
     }
-    Ok(piece.reads.iter().any(Option::is_some).then_some(piece))
+    let priority = if index == 0 { ReadPriority::DecodeFirst } else { ReadPriority::Decode };
+    piece.tables[index].pins = Some(held);
+    piece.tables[index].started = true;
+    if super::engram_timeline_enabled() {
+        tracing::info!(target: "cuteafd::engram_timeline", t_us = super::engram_timeline_us(),
+            event = "decode_read_issue", table = index, distinct = rows.len(), rows = ids.len(),
+            priority = ?priority);
+    }
+    piece.tables[index].read = if ids.is_empty() { None } else {
+        Some((table.start_read(&ids, priority)?, slots))
+    };
+    Ok(())
+}
+
+/// Reserve a decode round's rows in the decode shares and start reading the
+/// ones nobody holds, in table order; None when every row is already cached
+/// or being filled elsewhere.
+fn start_decode(rows: &[Vec<u64>], tables: &[Arc<dyn LookaheadTable>]) -> Result<Option<DecodePiece>> {
+    let mut piece = DecodePiece { tables: (0..tables.len()).map(|index| DecodeTable {
+        rows: distinct(rows.get(index).cloned().unwrap_or_default()),
+        pins: None, read: None, started: false,
+    }).collect() };
+    let mut next = 0;
+    while next < piece.tables.len() {
+        start_decode_table(&mut piece, next, tables[next].as_ref())?;
+        if piece.tables[next].read.is_some() { break; }
+        next += 1;
+    }
+    Ok(piece.tables.iter().any(|table| table.read.is_some()).then_some(piece))
 }
 
 /// Publish every read that has landed, without waiting.
@@ -722,13 +783,6 @@ mod tests {
             assert_eq!((actual, actual_priority), (row, priority));
             release
         };
-        let anchor = check_started(3, ReadPriority::DecodeFirst);
-        let later = check_started(13, ReadPriority::Decode);
-        let peer = if lanes == 2 {
-            Some((check_started(2, ReadPriority::DecodeFirst), check_started(12, ReadPriority::Decode)))
-        } else { None };
-        post(0, 4);
-        post(0, 5);
         let check_landed = |row: u64| {
             for (table, delta) in tables.iter().zip([0, 10]) {
                 let id = row + delta;
@@ -745,16 +799,35 @@ mod tests {
                 }
             }
         };
-        if let Some((peer_anchor, peer_later)) = peer {
+        // Every lane starts its layer-1 read first; layer-14 waits for that
+        // layer-1 read to land, so L14 reads never share the device with L1.
+        let anchor = check_started(3, ReadPriority::DecodeFirst);
+        let peer_anchor = if lanes == 2 {
+            Some(check_started(2, ReadPriority::DecodeFirst))
+        } else { None };
+        assert!(reads.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "layer-14 read started while layer-1 was held in flight");
+        // While the active round is in flight, newer commands replace only its
+        // lane's pending round.
+        post(0, 4);
+        post(0, 5);
+        assert!(reads.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        anchor.store(true, Ordering::Release);
+        let later = check_started(13, ReadPriority::Decode);
+        if let Some(peer_anchor) = peer_anchor {
             peer_anchor.store(true, Ordering::Release);
+            let peer_later = check_started(12, ReadPriority::Decode);
             peer_later.store(true, Ordering::Release);
             check_landed(2); // lane 1 lands while lane 0 is still held in flight
         }
-        anchor.store(true, Ordering::Release);
         later.store(true, Ordering::Release);
         check_landed(3); // a queued replacement must not cancel an active read
-        check_started(5, ReadPriority::DecodeFirst).store(true, Ordering::Release);
-        check_started(15, ReadPriority::Decode).store(true, Ordering::Release);
+        let next_anchor = check_started(5, ReadPriority::DecodeFirst);
+        assert!(reads.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "replacement's layer-14 read started while its layer-1 was held in flight");
+        next_anchor.store(true, Ordering::Release);
+        let next_later = check_started(15, ReadPriority::Decode);
+        next_later.store(true, Ordering::Release);
         check_landed(5);
         send.send(Command::Stop).unwrap();
         planner.join().unwrap();

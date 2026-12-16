@@ -194,10 +194,30 @@ fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
     Ok(lanes)
 }
 
+/// Drafts per verification row plan covered by grammar-forced jump-forward:
+/// with it enabled, a decode round can carry up to FORCED_RUN_MAX forced
+/// tokens after its anchor (capped by DECODE_ROWS-1), so the attention
+/// reduction plan and target row capacity must cover them (and at least the
+/// same rows as any dSpark drafter when one is bound).
+fn forced_attention_drafts(args: &crate::cli::NativeServeArgs) -> Option<usize> {
+    if args.jump_forward != "on" { return None; }
+    Some((args.forced_run_max as usize).min((args.resolved_decode_rows() as usize).saturating_sub(1)))
+}
+
+fn attention_drafts_covering(args: &crate::cli::NativeServeArgs, draft_drafts: Option<usize>) -> Option<usize> {
+    let forced = forced_attention_drafts(args);
+    match (draft_drafts, forced) {
+        (Some(draft), Some(forced)) => Some(draft.max(forced)),
+        (Some(draft), None) => Some(draft),
+        (None, forced) => forced,
+    }
+}
+
 fn attention_plan(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_core::coordinator_programs::AttentionReductionPlan> {
+    let provisional = args.dspark.then_some(args.draft_length.effective(cuteafd_core::MAX_DSPARK_PROPOSALS));
+    let active_drafts = attention_drafts_covering(args, provisional);
     let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
-        args.resolved_decode_rows() as usize, args.dspark.then_some(args.draft_length.effective(cuteafd_core::MAX_DSPARK_PROPOSALS)),
-        args.attention_plan_rows)?;
+        args.resolved_decode_rows() as usize, active_drafts, args.attention_plan_rows)?;
     cuteafd_bench::context::set_resolved("attention-plan-rows", &plan.rows().to_string());
     Ok(plan)
 }
@@ -716,7 +736,9 @@ fn worker(
     if let Some(draft) = &mut draft {
         draft.set_length(args.draft_length)?;
     }
-    attention_plan.validate_loaded(draft.as_ref().map(|draft| draft.attention_drafts()))?;
+    let loaded_drafts = attention_drafts_covering(&args,
+        draft.as_ref().map(|draft| draft.attention_drafts()));
+    attention_plan.validate_loaded(loaded_drafts)?;
     tracing::info!(plan_rows=attention_plan.rows(), capacity=attention_plan.capacity_rows(),
         "V4.1 fixed BF16 AOT compressed/native FP32 window attention plan");
     admission::startup_phase(&lib, "v41/drafter", device_total)?;

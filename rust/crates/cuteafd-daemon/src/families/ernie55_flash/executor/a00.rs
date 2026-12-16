@@ -423,6 +423,7 @@ fn scheduler_resident_a00() -> Result<()> {
         let probe = Probe::new(spec);
         let (events, mut receive) = mpsc::unbounded_channel();
         send.blocking_send(NativeRequest {
+            prediction: Vec::new(), prediction_tokens: Default::default(),
             prompt: String::new(), literal_spans: vec![], constraint: None, images: vec![],
             image_groups: vec![], media: vec![], audio: vec![], max_tokens, sampling,
             stop_token_ids: vec![], events, probe: Some(probe.clone()), usage: None,

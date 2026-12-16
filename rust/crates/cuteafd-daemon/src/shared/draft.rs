@@ -11,6 +11,8 @@ pub(crate) mod clock;
 pub(crate) mod copy;
 pub(crate) mod history;
 pub(crate) mod length;
+pub(crate) mod forced;
+pub(crate) mod prediction;
 pub(crate) mod remote;
 pub(crate) mod remote_dflash;
 pub(crate) mod report;

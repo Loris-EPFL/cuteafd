@@ -670,6 +670,28 @@ if [[ -n "$v41_expert_topp" && "$v41_expert_topp" != off && ! "$v41_expert_topp"
     release_die "EXPERT_TOPP must be off, 1, or 0 < p < 1 (e.g. 0.85)"
   fi
 fi
+# PREDICTION (V4.1; default on): OpenAI `prediction` copy-drafting into the
+# dSpark draft policy (PREDICTION=off disables it). PREDICTION_MAX caps the
+# tokenized prediction tokens per request (sentinels included; 0 disables).
+v41_prediction="$(get PREDICTION)"
+case "${v41_prediction:-on}" in
+  on|off) ;;
+  *) release_die "PREDICTION must be on or off" ;;
+esac
+v41_prediction_max="$(get PREDICTION_MAX)"
+[[ -z "$v41_prediction_max" || ( "$v41_prediction_max" =~ ^[0-9]+$ && "$v41_prediction_max" -le 262144 ) ]] ||
+  release_die "PREDICTION_MAX must be an integer in 0..262144"
+# JUMP_FORWARD (V4.1; default on): grammar-forced draft rows for constrained
+# decoding (JUMP_FORWARD=off disables it). FORCED_RUN_MAX caps forced tokens
+# placed in one verification round (1..64; default 16).
+v41_jump_forward="$(get JUMP_FORWARD)"
+case "${v41_jump_forward:-on}" in
+  on|off) ;;
+  *) release_die "JUMP_FORWARD must be on or off" ;;
+esac
+v41_forced_run_max="$(get FORCED_RUN_MAX)"
+[[ -z "$v41_forced_run_max" || ( "$v41_forced_run_max" =~ ^[0-9]+$ && "$v41_forced_run_max" -ge 1 && "$v41_forced_run_max" -le 64 ) ]] ||
+  release_die "FORCED_RUN_MAX must be an integer in 1..64"
 # HOT_EXPERTS (pack directory; unset: off): decode-only offline hot-expert
 # cache. Coordinator-only: the Sparks keep the identity expert map, so prefill
 # still reads every expert there. The pack is mounted read-only at the same
@@ -1254,6 +1276,10 @@ args+=("${draft_policy_args[@]}")
 [[ "$TP2_DSPARK_EXPERTS" != on ]] || args+=(--tp2-dspark-experts)
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ -z "$v41_expert_topp" ]] || args+=(--expert-topp "$v41_expert_topp")
+[[ -z "$v41_prediction" ]] || args+=(--prediction "$v41_prediction")
+[[ -z "$v41_prediction_max" ]] || args+=(--prediction-max "$v41_prediction_max")
+[[ -z "$v41_jump_forward" ]] || args+=(--jump-forward "$v41_jump_forward")
+[[ -z "$v41_forced_run_max" ]] || args+=(--forced-run-max "$v41_forced_run_max")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 release_serving_docker_args
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \

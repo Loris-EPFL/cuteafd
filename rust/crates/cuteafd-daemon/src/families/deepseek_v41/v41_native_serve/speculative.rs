@@ -28,6 +28,11 @@ pub(crate) struct LaneDraft {
     depths: Vec<usize>,
     /// Indices actually submitted to the native chain, in lane order.
     selected: Vec<usize>,
+    /// Every lane member has a priced external prediction: skip the dSpark pass.
+    prediction_only: bool,
+    /// Every lane member has a non-empty grammar-forced run: the proposal is
+    /// fully determined by the grammar and the dSpark pass is skipped.
+    forced_only: bool,
 }
 
 /// Layers whose experts run on the coordinator, for the console's layer classes.
@@ -277,8 +282,60 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
             input.extend(draft);
         }
     }
+    /// Install the request's external `prediction` tokens in the draft policy.
+    pub fn install_prediction(&mut self, id: u64, tokens: &[u32]) {
+        if let Some(policy) = &mut self.policy { policy.install_prediction(id, tokens); }
+    }
+
+    /// Install this round's grammar-forced runs for the lane's members before
+    /// the draft pass. Returns true when every member has a non-empty forced
+    /// run, so `propose`/`poll_propose` skips the dSpark pass: every proposal
+    /// is fully forced and dSpark rows could not be appended after it in v1.
+    pub fn prepare_forced(&mut self, lane: usize, forced: &[(u64, &[u32])]) -> bool {
+        if let Some(round) = self.lanes.get_mut(lane) { round.forced_only = false; }
+        let Some(policy) = self.policy.as_mut() else { return false; };
+        let mut all = !forced.is_empty();
+        for &(id, tokens) in forced {
+            if !policy.plan_forced(id, tokens) { all = false; }
+        }
+        if let Some(round) = self.lanes.get_mut(lane) { round.forced_only = all; }
+        all
+    }
+
+    /// Plan external predictions for every lane member before the draft pass.
+    /// Returns true when all members have a priced prediction proposal, so
+    /// `propose`/`poll_propose` may skip the dSpark pass (COPY_FIRST).
+    pub fn prepare_prediction(&mut self, lane: usize, members: &[(u64, &[u32], usize)]) -> bool {
+        if let Some(round) = self.lanes.get_mut(lane) { round.prediction_only = false; }
+        let max_drafts = self.max_verify_rows().saturating_sub(1)
+            .min(self.policy.as_ref().map_or(0, |policy| policy.max_positions()));
+        let Some(policy) = self.policy.as_mut() else { return false; };
+        let mut all = !members.is_empty();
+        for &(id, history, remaining) in members {
+            let room = remaining.saturating_sub(1);
+            if !policy.plan_prediction(id, history, room, max_drafts) { all = false; }
+        }
+        if let Some(round) = self.lanes.get_mut(lane) { round.prediction_only = all; }
+        all
+    }
+
+    /// Prediction usage for a completed round, read before `observe_round`
+    /// consumes the pending prediction state. `rows` and `accepted` include the
+    /// anchor, matching `LaneRequest`.
+    pub fn prediction_usage(&self, requests: &[LaneRequest]) -> Vec<(u64, u64, u64)> {
+        let Some(policy) = &self.policy else { return Vec::new() };
+        requests.iter().filter_map(|request| {
+            let proposed = request.rows.saturating_sub(1);
+            let accepted = (request.accepted as usize).saturating_sub(1).min(proposed);
+            let (accepted, rejected) = policy.prediction_usage(request.id, proposed, accepted)?;
+            Some((request.id, accepted, rejected))
+        }).collect()
+    }
+
     /// Feed one completed lane round to the policy; `requests` are in lane order.
-    pub fn observe_round(&mut self, requests: &[LaneRequest], timing: Option<history::RoundTiming>) {
+    /// Returns `(id, accepted, rejected)` prediction token counts for this round.
+    pub fn observe_round(&mut self, requests: &[LaneRequest], timing: Option<history::RoundTiming>)
+        -> Vec<(u64, u64, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         for request in requests {
             if let Some(&neural) = self.neural_lengths.get(&request.id) {
@@ -289,10 +346,11 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
                 TAIL_ACCEPTED.fetch_add(accepted as u64, Relaxed);
             }
         }
-        let Some(policy) = &mut self.policy else { return };
+        let Some(policy) = &mut self.policy else { return Vec::new() };
         let outcomes: Vec<_> = requests.iter().map(|request|
             history::outcome(request.id, request.rows, request.accepted as usize, request.censored)).collect();
         policy.observe_timed(&outcomes, timing);
+        policy.take_prediction_counts()
     }
     pub fn release(&mut self, id: u64) -> Result<()> {
         let _device = self.chains[0].execution_device().map(|device| device.enter()).transpose()?;
@@ -620,7 +678,15 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
             ensure!(anchor < 129280 && remaining > 0, "invalid draft request input");
         }
         let outputs = anchor_inputs(inputs);
-        // No planned draft: the round verifies its anchors without a draft pass.
+        // No planned draft: fully forced (or predicted) proposals verify without
+        // a dSpark draft pass.
+        if (self.lanes[lane].prediction_only || self.lanes[lane].forced_only)
+            && self.pending[lane].is_none() {
+            if self.lanes[lane].forced_only { crate::shared::draft::forced::record_skip(); }
+            self.lanes[lane].depths = vec![0; inputs.len()];
+            self.lanes[lane].selected.clear();
+            return Ok(Some((outputs, started.elapsed().as_micros() as u64)));
+        }
         let depths = self.plan(lane, inputs);
         let active: Vec<_> = self.lanes[lane].selected.iter().map(|&i| (i, &inputs[i])).collect();
         if active.is_empty() || depths.iter().all(|&depth| depth == 0) {
@@ -708,7 +774,14 @@ impl<'w, 'a, C: ProposeChain<'a>> DraftRuntime<'w, 'a, C> {
             ensure!(anchor < 129280 && remaining > 0, "invalid draft request input");
         }
         let mut outputs = anchor_inputs(inputs);
-        // No planned draft: the round verifies its anchors without a draft pass.
+        // No planned draft: fully forced (or predicted) proposals verify without
+        // a dSpark draft pass.
+        if self.lanes[lane].prediction_only || self.lanes[lane].forced_only {
+            if self.lanes[lane].forced_only { crate::shared::draft::forced::record_skip(); }
+            self.lanes[lane].depths = vec![0; inputs.len()];
+            self.lanes[lane].selected.clear();
+            return Ok(outputs);
+        }
         let depths = self.plan(lane, inputs);
         let active: Vec<_> = self.lanes[lane].selected.iter().map(|&i| (i, &inputs[i])).collect();
         if active.is_empty() || depths.iter().all(|&depth| depth == 0) { return Ok(outputs); }

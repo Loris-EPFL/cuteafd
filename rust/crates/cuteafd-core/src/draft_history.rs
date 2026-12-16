@@ -511,6 +511,10 @@ impl DraftHistory {
         self.cost.observe(context, rows, seconds);
     }
 
+    /// The fitted round-cost line `(intercept, seconds_per_row)` for a context
+    /// band once warm, or `None` before the online fit has enough evidence.
+    pub fn cost_line(&self, context: usize) -> Option<(f64, f64)> { self.cost.line(context) }
+
     /// Set the round's cut before planning it: `context` is its requests' mean
     /// committed context.
     pub fn begin_round(&mut self, context: usize, requests: usize) {
@@ -640,6 +644,15 @@ impl DraftHistory {
         pending.granted[NEURAL]
     }
 
+    /// Clear a request's plan before the shared budget fit: used when an
+    /// external prediction proposal replaces its dSpark drafts this round, so
+    /// the history tracks neither reserve rows nor learn from prediction rows.
+    pub fn suppress(&mut self, id: u64) {
+        if let Some(request) = self.requests.get_mut(&id) {
+            request.pending = Some(Pending::default());
+        }
+    }
+
     /// A history copy agrees with every neural position still planned for `id`
     /// and offers `available` more tokens. Returns how many of them to verify.
     pub fn extend_copy(&mut self, id: u64, available: usize) -> usize {
@@ -739,8 +752,8 @@ impl DraftHistory {
         }
         self.stats.budget_cut += (total - granted.iter().sum::<usize>()) as u64;
         for ((id, &granted), wanted) in ids.iter().zip(&granted).zip(&wanted) {
-            let pending = self.requests.get_mut(id).and_then(|request| request.pending.as_mut())
-                .expect("wanted positions have a plan");
+            let Some(pending) = self.requests.get_mut(id).and_then(|request| request.pending.as_mut())
+                else { continue; };
             pending.granted = [granted.min(wanted[NEURAL]), granted.saturating_sub(wanted[NEURAL])];
             pending.planned[NEURAL].truncate(pending.granted[NEURAL]);
             pending.planned[COPY].truncate(pending.granted[COPY]);

@@ -43,8 +43,8 @@ pub use formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan as TableUni
 pub use formats::mapped_table::{
     GatherFailure, GatherLease, GatherPool, GatherPoll, GatherReport, GatherTicket, GatherTiming,
     GatherWorker, MappedRows, PendingGather, MappedTable, MappedTableError, RowFormat, TablePart,
-    MappedTableStatsReader, TableStats, TableStatsSnapshot, WarmReport, mapped_table_stats,
-    mapped_table_stats_with_intervals,
+    MappedTableStatsReader, TableStats, TableStatsSnapshot, WarmReport, engram_timeline_enabled,
+    engram_timeline_us, mapped_table_stats, mapped_table_stats_with_intervals,
 };
 mod catalog;
 mod snapshot;

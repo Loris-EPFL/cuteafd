@@ -44,7 +44,7 @@ mod tests {
     use super::*;
 
     fn job(events: mpsc::UnboundedSender<Event>) -> NativeRequest {
-        NativeRequest { image_groups: Vec::new(),
+        NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), image_groups: Vec::new(),
             prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: "queued".into(), constraint: None, images: vec![], media: Vec::new(), audio: Vec::new(), max_tokens: 1,
             sampling: Default::default(), stop_token_ids: vec![], events, usage: None, probe: None,
         }

@@ -32,8 +32,9 @@ pub(crate) fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary
     let (_submit, receive) = mpsc::channel(1);
     let mut prefixes = PrefixCache::disabled();
     let image_keys = super::prefix::media_keys(tokens, &[])?;
-    let mut request = Active { constraint: None, ticket: console::Ticket::new(id, 0, None), lease,
-        job: NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
+    let mut request = Active { constraint: None, forced: crate::shared::draft::forced::Settings::default(),
+        ticket: console::Ticket::new(id, 0, None), lease,
+        job: NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 4, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
         decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?, anchor,
         generated: 0, buffered: 0, finished: false, cacheable: false, failed: false,
         tokens: tokens.to_vec(), image_keys, next_after_commit: None,
@@ -70,6 +71,9 @@ pub(crate) fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary
 
 pub(super) struct Active<'a> {
     constraint: Option<crate::shared::constraints::State<'a>>,
+    /// Grammar-forced jump-forward settings (`JUMP_FORWARD`, `FORCED_RUN_MAX`,
+    /// resolved decode rows), captured at admission.
+    forced: crate::shared::draft::forced::Settings,
     /// The request's id and decode lane, and its console/usage lifecycle.
     ticket: console::Ticket,
     lease: CacheLease,
@@ -252,6 +256,7 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
     // `host_cache_config` (packet HC-9), not just `store_pace_ns`: fleet
     // operators tune several of these knobs, and one key keeps the export
     // forward-compatible as new knobs land.
+    let forced_counters = crate::shared::draft::forced::counters();
     let stats = serde_json::json!({
         "host_cache": prefixes.host_metrics(),
         "host_cache_config": prefixes.host_config(),
@@ -260,6 +265,12 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
         "prefix": prefixes.serving_stats(),
         "target_sampling": sampling_stats::snapshot(),
         "draft_policy": super::speculative::policy_snapshot(),
+        // Grammar-forced jump-forward counters: verify rows and runs placed,
+        // and lane rounds whose dSpark draft pass was skipped because every
+        // member's proposal was fully forced.
+        "forced_rows": forced_counters.0,
+        "forced_runs": forced_counters.1,
+        "rounds_skipping_draft": forced_counters.2,
         "admission": kv_waiter.stats(),
         "kv_reserve": {"stats": reserve.stats(), "stalled": stalled, "config": reserve.config()},
         "media": media.stats(),
@@ -600,12 +611,12 @@ pub(crate) fn exercise_packed_prefill<'w, 'a: 'w>(
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
         let (events, receive) = mpsc::unbounded_channel();
         receivers.push(receive);
-        let job = NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
+        let job = NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(), image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
             prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(),
             max_tokens: 1, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None };
         let images = super::prefix::media_keys(tokens, &[])?;
         let now = Instant::now();
-        admitted.push((admission::Prepared { job, prompt: tokens.to_vec(), images: Vec::new() },
+        admitted.push((admission::Prepared { job, prompt: tokens.to_vec(), images: Vec::new(), prediction: Vec::new() },
             id, lease, slot, images, (now, now)));
     }
     let members: Vec<PackMember<'_>> = admitted.iter().map(|(prepared, _, lease, ..)| (prepared, *lease, false)).collect();
@@ -770,7 +781,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
             Err(error) => {
                 let reset = round_failure::needs_reset(&error);
                 queue::Host::<_, super::prefill_target::V41Prefill<P::Suffix>>::fail(self,
-                    Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new() }, id, lease, image_keys,
+                    Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new(), prediction: Vec::new() }, id, lease, image_keys,
                         cached, hit_scores: None, images, ticket, constraint, decoder, packed: None, reserve }, error)?;
                 return if reset { self.reset_links() } else { Ok(()) };
             }
@@ -778,7 +789,8 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         // The lane it was announced on at admission (queued prompts count in `loads`).
         let lane = ticket.lane();
         let loop_abort = self.args.loop_abort.config().guard(job.finish_detail.clone(), id);
-        let mut request = Active { constraint, ticket, lease, job, decoder, anchor, generated: 0, buffered: 0,
+        let mut request = Active { constraint, forced: crate::shared::draft::forced::Settings::from_args(self.args),
+            ticket, lease, job, decoder, anchor, generated: 0, buffered: 0,
             finished: false, cacheable: false, failed: false, tokens: prompt, image_keys, next_after_commit,
             reserve, stalled: false, loop_abort };
         request.ticket.first(request.anchor);
@@ -921,7 +933,12 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let limits = args.prefix.reserve.limits(args.max_context_tokens as usize)?;
     // KV reservation by decode chunks (issue #951): admission, top-ups and stalls.
     let mut reserve = KvReserve::new(args.prefix.reserve.config(args.max_context_tokens as usize)?, UNIT_TOKENS);
-    let verify_rows = draft.as_ref().map_or(1, |d| d.max_verify_rows());
+    let forced_settings = crate::shared::draft::forced::Settings::from_args(args);
+    let verify_rows = draft.as_ref().map_or_else(
+        || if forced_settings.enabled {
+            forced_settings.max.min(forced_settings.lane_rows.saturating_sub(1)) + 1
+        } else { 1 },
+        |d| d.max_verify_rows());
     let limit = (args.max_context_tokens as usize).min(prefixes.engine().pool().capacity() * UNIT_TOKENS);
     crate::shared::prefill_packing::log_mode(args.prefill_packing,
         if args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact { 0 }
@@ -1057,7 +1074,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 if job.events.is_closed() { continue; }
                 let events = job.events.clone();
                 let Some(prepared) = crate::shared::api::admission_result(&events,
-                    admission::Prepared::new(job, &args.snapshot, limits)) else { continue; };
+                    admission::Prepared::new(job, &args.snapshot, limits,
+                        crate::shared::draft::prediction::Settings::from_args(args))) else { continue; };
                 prepared
                 }
             };
@@ -1128,8 +1146,11 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             };
             let events = prepared.job.events.clone();
             let admitted = (|| -> Result<_> {
-                let admission::Prepared { job, prompt, images } = &mut prepared;
-                if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
+                let admission::Prepared { job, prompt, images, prediction } = &mut prepared;
+                if let Some(draft) = draft.as_deref_mut() {
+                    draft.admit(id)?;
+                    draft.install_prediction(id, prediction.as_slice());
+                }
                 let image_keys = super::prefix::media_keys(prompt, images)?;
                 if !images.is_empty() {
                     requests.attach_images(lease, crate::families::deepseek_v41::v41_requests::RequestImages::new(images)?)?;
@@ -1213,7 +1234,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         while let Some((prepared, id, lease, slot, image_keys, hit, restore)) = admitted.pop_front() {
             let lane = cuteafd_loader::plan::decode_lanes::assign(loads, lanes);
             let events = prepared.job.events.clone();
-            let admission::Prepared { job, prompt, images } = prepared;
+            let admission::Prepared { job, prompt, images, prediction } = prepared;
             let mut ticket = console::Ticket::new(id, lane as u8, job.usage.clone());
             let (cached, hit_scores) = hit.map_or((0, None), |(end, scores)| (end, scores));
             let image_count = images.len();
@@ -1240,7 +1261,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 Ok((constraint, decoder, reserve)) => { loads[lane] += 1; prefills.push(queue::Queued { slot,
                     cursor: super::prefill_target::V41Prefill::new(),
                     queued_at: Instant::now(), started: false,
-                    request: Some(Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new() }, id, lease,
+                    request: Some(Waiting { prepared: admission::Prepared { job, prompt, images: Vec::new(), prediction }, id, lease,
                         image_keys, cached, hit_scores, images: image_count > 0, ticket, constraint, decoder,
                         packed: None, reserve }) }) }
                 Err(error) => {
@@ -2199,6 +2220,67 @@ fn shape_inputs<'a, C: DraftChain<'a>>(draft: &mut DraftRuntime<'_, 'a, C>, acti
     draft.shape(&lane, inputs);
 }
 
+/// Target verify rows reserved per round for one request: the drafter's cap
+/// when dSpark is bound, otherwise the largest grammar-forced input (anchor +
+/// up to FORCED_RUN_MAX tokens capped by the decode/verify row budget).
+fn request_verify_rows(request: &Active<'_>, draft_max: Option<usize>) -> usize {
+    if let Some(max) = draft_max { return max; }
+    let settings = request.forced;
+    if settings.enabled {
+        settings.max.min(settings.lane_rows.saturating_sub(1)).saturating_add(1)
+    } else { 1 }
+}
+
+/// Collect grammar-forced draft runs for this round's lane members. A request
+/// with constraints and jump-forward enabled yields its next contiguous forced
+/// token run, capped by `FORCED_RUN_MAX`, the lane/per-request verify row budget
+/// and the remaining output budget. Errors degrade to an empty run (the grammar
+/// still masks every row; only the speculation opportunity is lost).
+fn plan_forced_runs(active: &[Option<Active<'_>>], members: &[usize],
+    max_per_request: usize,
+) -> Vec<Vec<u32>> {
+    members.iter().map(|&slot| {
+        let request = active[slot].as_ref().unwrap();
+        let settings = request.forced;
+        if !settings.enabled || crate::shared::probe::no_speculation(&request.job.probe) {
+            return Vec::new();
+        }
+        let Some(constraint) = request.constraint.as_ref() else { return Vec::new(); };
+        let remaining = request.job.max_tokens.saturating_sub(request.generated);
+        let ceiling = settings.max
+            .min(max_per_request)
+            .min(settings.lane_rows.saturating_sub(1))
+            .min(remaining.saturating_sub(1));
+        if ceiling == 0 { return Vec::new(); }
+        match constraint.forced_run(ceiling) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                tracing::warn!(request_id=request.id(), %error,
+                    "grammar forced-run detection failed; decoding this round normally");
+                Vec::new()
+            }
+        }
+    }).collect()
+}
+
+/// Fit forced runs into the lane row budget when no DraftRuntime/Policy owns
+/// the shape path. Forced rows are placed after each anchor in member order;
+/// they consume the decode-row budget but are never rejected by pricing.
+fn apply_forced_inputs(active: &[Option<Active<'_>>], members: &[usize], inputs: &mut [Vec<u32>],
+    forced_runs: &[Vec<u32>]) {
+    if forced_runs.iter().all(Vec::is_empty) { return; }
+    let lane_rows = members.first().and_then(|&slot| active[slot].as_ref())
+        .map_or(0, |request| request.forced.lane_rows);
+    let budget = lane_rows.saturating_sub(inputs.len());
+    let wanted: Vec<usize> = forced_runs.iter().map(|run| run.len().min(budget)).collect();
+    let granted = crate::shared::draft::forced::allocate(&wanted, budget);
+    for ((input, run), &grant) in inputs.iter_mut().zip(forced_runs).zip(&granted) {
+        let take = grant.min(run.len());
+        input.extend_from_slice(&run[..take]);
+        if take > 0 { crate::shared::draft::forced::record(take, 1); }
+    }
+}
+
 fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     lane: usize, pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
     transport: &mut NativeTp4Wave<'a>, active: &mut [Option<Active<'a>>],
@@ -2218,6 +2300,18 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let draft_start = Instant::now();
     // The anchors' rows are known since the last commit: fetch them across the draft phase.
     prefetch_drafts(lane, requests, active, members, &seeds.iter().map(|seed| vec![seed.1]).collect::<Vec<_>>());
+    let forced_runs = plan_forced_runs(active, members,
+        draft.as_ref().map_or(usize::MAX, |d| d.max_verify_rows().saturating_sub(1)));
+    if let Some(draft) = draft.as_deref_mut() {
+        let forced: Vec<(u64, &[u32])> = members.iter().zip(&forced_runs).map(|(&slot, tokens)|
+            (active[slot].as_ref().unwrap().id(), tokens.as_slice())).collect();
+        draft.prepare_forced(lane, &forced);
+        let contexts: Vec<_> = members.iter().map(|&slot| {
+            let request = active[slot].as_ref().unwrap();
+            (request.id(), request.tokens.as_slice(), request.job.max_tokens.saturating_sub(request.generated))
+        }).collect();
+        draft.prepare_prediction(lane, &contexts);
+    }
     let mut inputs = if let Some(draft) = draft.as_deref_mut() {
         match draft.propose(lane, &seeds) {
             Ok(inputs) => inputs,
@@ -2227,6 +2321,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         }
     } else { seeds.iter().map(|r| vec![r.1]).collect() };
     validate_proposals(active, members, &inputs)?;
+    if draft.is_none() { apply_forced_inputs(active, members, &mut inputs, &forced_runs); }
     if let Some(draft) = draft.as_deref_mut() { shape_inputs(draft, active, members, &mut inputs); }
     prefetch_drafts(lane, requests, active, members, &inputs);
     let proposal = console::Proposal::capture(&inputs, console::live());
@@ -2258,7 +2353,9 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let sampling_round = (!compact && round_has_device_rows(active, members)).then(||
         build_sampling_round(active, members, &inputs,
             tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG))).transpose()?;
-    let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative)?);
+    // Forced rows in a no-drafter round still submit multi-row verify work.
+    let speculative_rows = speculative || inputs.iter().any(|input| input.len() > 1);
+    let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative_rows)?);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
     let batch_id = batch.as_ref().unwrap().cache()?.identity();
@@ -2279,6 +2376,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         let (accepted, emitted, emissions, accepted_inputs) = commit_lane(lib, lane, pass, requests,
             active, members, &inputs, &mut batch, &next, draft.as_deref_mut(), 0,
             Some(&round), retain_enabled)?;
+        record_prediction_usage(draft.as_deref(), active, members, &inputs, &accepted_inputs);
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
         // actually emitted, not the accepted-but-unemitted tail.
@@ -2329,6 +2427,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         let (accepted, emitted, emissions, accepted_inputs) = commit_lane(lib, lane, pass, requests,
             active, members, &inputs, &mut batch, &next, draft.as_deref_mut(),
             executed_us-prepared_us, None, retain_enabled)?;
+        record_prediction_usage(draft.as_deref(), active, members, &inputs, &accepted_inputs);
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
         // actually emitted, not the accepted-but-unemitted tail.
@@ -2853,6 +2952,26 @@ fn observe_lane_round<'a, C: DraftChain<'a>>(draft: Option<&mut DraftRuntime<'_,
     }
     draft.observe_round(&requests, Some(timing()));
 }
+
+/// Publish this round's prediction usage before `emit` can send the terminal
+/// chunk: the HTTP renderer may otherwise read counts before `observe_round`.
+fn record_prediction_usage<'a, C: DraftChain<'a>>(draft: Option<&DraftRuntime<'_, 'a, C>>,
+    active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>], accepted: &[u32],
+) {
+    let Some(draft) = draft else { return; };
+    let requests: Vec<_> = members.iter().zip(inputs).zip(accepted)
+        .filter_map(|((&slot, input), &count)| active[slot].as_ref()
+            .map(|r| super::speculative::LaneRequest { id: r.id(), rows: input.len(),
+                accepted: count, censored: false })).collect();
+    if requests.len() != members.len() { return; }
+    for (id, accepted, rejected) in draft.prediction_usage(&requests) {
+        let Some(slot) = members.iter().copied().find(|&slot|
+            active[slot].as_ref().is_some_and(|request| request.id() == id)) else { continue; };
+        if let Some(request) = active[slot].as_ref() {
+            request.job.prediction_tokens.add(accepted, rejected);
+        }
+    }
+}
 /// Resolve one finishing row's retained frontier from its downloaded bytes.
 ///
 /// This is the single place that decides between the two retention shapes, so
@@ -3121,12 +3240,14 @@ mod sampling_tests {
     fn prepared(prompt: &[u32]) -> admission::Prepared {
         let (events, _output) = mpsc::unbounded_channel();
         admission::Prepared {
-            job: NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(),
+            job: NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(),
+                image_groups: Vec::new(), prefix_cache_source: Default::default(),
                 finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(),
                 constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 1,
                 sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None },
             prompt: prompt.to_vec(),
             images: Vec::new(),
+            prediction: Vec::new(),
         }
     }
 
@@ -3619,6 +3740,9 @@ mod sampling_tests {
         for key in COUNTERS {
             assert!(snapshot["target_sampling"][key].is_u64(), "missing {key} in {snapshot}");
         }
+        for key in ["forced_rows", "forced_runs", "rounds_skipping_draft"] {
+            assert!(snapshot[key].is_u64(), "missing jump-forward counter {key} in {snapshot}");
+        }
         // A configured bank keeps the **full** key set (the host keys stay null
         // here, because this fixture has no host cache attached either).
         let configured = serving_stats(&PrefixCache::configured(8), &waiter, &media, 0, &reserve, 0, 0);
@@ -3910,6 +4034,85 @@ mod sampling_tests {
         // The device never calls logf, so this must be the host f32::ln bits.
         assert_eq!(row.ln_min_p.to_bits(), 0.05f32.ln().to_bits());
     }
+
+    /// Grammar-forced leading verify rows must emit exactly the same token
+    /// stream as one-token serial decode under greedy and seeded sampling.
+    /// The simulated target logits depend only on the absolute token position
+    /// (the production invariant), so any row layout difference would surface
+    /// as a token difference.
+    #[test]
+    fn forced_jump_forward_matches_serial_decode_for_greedy_and_seeded_sampling() -> Result<()> {
+        let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") else { return Ok(()); };
+        // SAFETY: the library outlives every compiler and matcher in this test.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load(path)? };
+        let tokenizer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
+        let mut compiler = crate::shared::constraints::Compiler::with_vocab(
+            &library, tokenizer, 8, vec![6]);
+        // Tiny tokenizer ids: 1 `{`, 2 `"x"`, 3 `:`, 4 `"a"`, 5 `}`, 6 eos, 7 space.
+        // Three forced `{` -> free choice (`"x"`/` :`) -> two forced `}` ->
+        // free choice (`"a"`/space) -> two forced `"x"` -> final `{`.
+        let spec = cuteafd_api::openai::NativeConstraint(serde_json::json!({
+            "type":"structural_tag", "format":{"type":"sequence", "elements":[
+                {"type":"token","token":1}, {"type":"token","token":1}, {"type":"token","token":1},
+                {"type":"or","elements":[{"type":"token","token":2},{"type":"token","token":3}]},
+                {"type":"token","token":5}, {"type":"token","token":5},
+                {"type":"or","elements":[{"type":"token","token":4},{"type":"token","token":7}]},
+                {"type":"token","token":2}, {"type":"token","token":2},
+                {"type":"token","token":1}
+            ]}
+        }).to_string());
+        let logits = |position: u64| -> Vec<f32> {
+            (0..8u32).map(|token| {
+                (((position as usize * 7 + token as usize * 3) % 13) as f32) * 0.25 - 1.5
+            }).collect()
+        };
+        let mut run = |jump_forward: bool, params: cuteafd_core::TargetSamplingParams| -> Result<(Vec<u32>, usize)> {
+            let mut state = compiler.matcher(&spec)?;
+            let mut emitted = Vec::new();
+            let first_mask = state.mask()?.map(<[u32]>::to_vec);
+            let first = params.select_token(&logits(0), first_mask.as_deref(), 0)? as u32;
+            state.accept(first)?;
+            emitted.push(first);
+            let mut anchor = first;
+            let mut forced_total = 0usize;
+            while emitted.len() < 64 && anchor != 6 {
+                let generated = emitted.len();
+                let remaining = 64 - generated;
+                let mut input = vec![anchor];
+                if jump_forward && remaining > 1 {
+                    let forced = state.forced_run(4usize.min(remaining - 1))?;
+                    forced_total += forced.len();
+                    input.extend(forced);
+                }
+                let masks = state.prepare_verification_masks(&input)?;
+                let selected: Vec<u32> = masks.iter().enumerate().map(|(index, mask)| {
+                    let position = generated as u64 + index as u64;
+                    params.select_token(&logits(position), mask.as_deref(), position)
+                        .map(|token| token as u32).map_err(anyhow::Error::from)
+                }).collect::<Result<_>>()?;
+                let decision = cuteafd_core::verify_dspark_greedy(&input, &selected, 6, remaining)
+                    .map_err(anyhow::Error::msg)?;
+                for token in decision.emitted {
+                    state.accept(token)?;
+                    emitted.push(token);
+                    if emitted.len() >= 64 { break; }
+                }
+                anchor = *emitted.last().unwrap();
+            }
+            Ok((emitted, forced_total))
+        };
+        for params in [
+            cuteafd_core::TargetSamplingParams::greedy(),
+            cuteafd_core::TargetSamplingParams::new(0.9, 0.9, None, 0.05, 4242)?,
+        ] {
+            let (off, _) = run(false, params)?;
+            let (on, forced) = run(true, params)?;
+            assert!(forced > 0, "the jump-forward arm must exercise forced rows");
+            assert_eq!(on, off, "forced rows changed the emitted tokens (params={params:?})");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3943,13 +4146,15 @@ mod loop_abort_tests {
     fn active(dir: &tempfile::TempDir, max_tokens: usize, config: crate::shared::loop_abort::LoopAbortConfig)
         -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, cuteafd_api::openai::NativeFailure>>) {
         let (events, receive) = mpsc::unbounded_channel();
-        let job = NativeRequest { image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        let job = NativeRequest { prediction: Vec::new(), prediction_tokens: Default::default(),
+            image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(),
             literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(),
             media: Vec::new(), audio: Vec::new(), max_tokens, sampling: Default::default(),
             stop_token_ids: Vec::new(), events, usage: None, probe: None };
         let loop_abort = config.guard(job.finish_detail.clone(), 1);
         let request = Active {
             constraint: None,
+            forced: crate::shared::draft::forced::Settings::default(),
             ticket: console::Ticket::new(1, 0, None),
             lease: CacheLease::unbound_for_test(0),
             job,

@@ -60,6 +60,26 @@ pub const TABLE_REACTOR_WORKSPACE_BYTES: usize = 18 << 20;
 /// Setup retries retain the process-wide reservation after initialization.
 pub fn table_reactor_started() -> bool { reactor::started() }
 
+/// Opt-in Engram decode timeline (`CUTEAFD_DIAG_ENGRAM_TIMELINE=1`): one INFO
+/// line per scheduling, read, wait and upload event on target
+/// `cuteafd::engram_timeline`, with monotonic microsecond timestamps.
+pub fn engram_timeline_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("CUTEAFD_DIAG_ENGRAM_TIMELINE").is_some_and(|value| {
+            let value = value.to_string_lossy();
+            let value = value.as_ref();
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        })
+    });
+    *ENABLED
+}
+
+/// Microseconds since the first timeline timestamp (monotonic, process-wide).
+pub fn engram_timeline_us() -> u64 {
+    static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    EPOCH.elapsed().as_micros() as u64
+}
+
 /// One process-wide reservation regardless of table groups or device owners.
 pub fn table_reactor_workspace_bytes(tables: usize) -> usize {
     if tables > 0 { TABLE_REACTOR_WORKSPACE_BYTES } else { 0 }
