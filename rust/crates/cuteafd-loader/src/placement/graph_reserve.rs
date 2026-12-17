@@ -24,19 +24,23 @@ pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> Worki
 /// An unknown layout returns `None` so it never borrows another layout's inventory.
 /// For 128 verify rows, the Nov 25 no-churn StridedPLE census (#2460,
 /// `v41-r128-nochurn-traces`) measured one-lane charged high-water of
-/// 3286 / 1348 / 1356 MiB (TP1 / TP2 GPU0 / GPU1). Use that retained
-/// working set, not the C1-only boundary, to prevent churn at C8/C16.
-/// Remove the existing shared allowance before scaling per-lane storage;
-/// scale the step estimate by the same measured ratio. Interpolate between
-/// the two measured row bands, extrapolate above 128 (not a measured band).
-/// Single-capture high-water is still 4 MiB on all three devices.
+/// 3286 / 1348 / 1356 MiB (TP1 / TP2 GPU0 / GPU1) with the old sparse trace
+/// prewarm. Startup now captures every decode row 1..=64 and all sites
+/// (including `backbone.shared` for each row; the old C1 measurement charged
+/// only its ~8 observed row shapes): estimated per-lane growth is +727 MiB on
+/// 1x and +238 MiB on each 2x rank, carried into both the 64 and 128 bands so
+/// the measured per-row slope is unchanged. Replace with a live census after
+/// qualification. Remove the existing shared allowance before scaling per-lane
+/// storage; scale the step estimate by the same ratio. Interpolate between the
+/// two bands, extrapolate above 128 (not a measured band). Single-capture
+/// high-water is still 4 MiB on all three devices.
 pub fn v41_working_set(ranks: usize, rank: usize, lanes: u8, decode_rows: u32) -> Option<WorkingSet> {
     const MIB: u64 = 1 << 20;
     let lanes = u64::from(lanes.max(1));
     let (lane64, shared, step64, total128) = match (ranks, rank) {
-        (1, 0) => (984u64, 80, 27, 3286),
-        (2, 0) => (592, 12, 11, 1348),
-        (2, 1) => (594, 14, 11, 1356),
+        (1, 0) => (1711u64, 80, 27, 4013),
+        (2, 0) => (830, 12, 11, 1586),
+        (2, 1) => (832, 14, 11, 1594),
         _ => return None,
     };
     let additional = (total128 - shared - lane64) * u64::from(decode_rows.saturating_sub(64));
@@ -632,12 +636,12 @@ mod tests {
     fn v41_working_set_uses_shared_resolver_across_layouts_and_lanes() {
         const MIB: u64 = 1 << 20;
         for (ranks, rank, lanes, w1_mib, soft_mib, hard_mib) in [
-            (1, 0, 1, 1_064, 1_278, 1_286),
-            (1, 0, 2, 2_048, 2_458, 2_466),
-            (2, 0, 1, 604, 726, 734),
-            (2, 0, 2, 1_196, 1_436, 1_444),
-            (2, 1, 1, 608, 730, 738),
-            (2, 1, 2, 1_202, 1_444, 1_452),
+            (1, 0, 1, 1_791, 2_150, 2_158),
+            (1, 0, 2, 3_502, 4_204, 4_212),
+            (2, 0, 1, 842, 1_012, 1_020),
+            (2, 0, 2, 1_672, 2_008, 2_016),
+            (2, 1, 1, 846, 1_016, 1_024),
+            (2, 1, 2, 1_678, 2_014, 2_022),
         ] {
             let measured = v41_working_set(ranks, rank, lanes, 64).unwrap();
             assert_eq!(measured.w1, w1_mib * MIB, "ranks={ranks} rank={rank} lanes={lanes}");
@@ -651,7 +655,7 @@ mod tests {
     #[test]
     fn v41_wide_rows_cover_no_churn_census_and_scale_only_lane_bytes() {
         const MIB: u64 = 1 << 20;
-        for (ranks, rank, shared, w128) in [(1, 0, 80, 3286), (2, 0, 12, 1348), (2, 1, 14, 1356)] {
+        for (ranks, rank, shared, w128) in [(1, 0, 80, 4013), (2, 0, 12, 1586), (2, 1, 14, 1594)] {
             let base = v41_working_set(ranks, rank, 1, 64).unwrap();
             let wide = v41_working_set(ranks, rank, 1, 128).unwrap();
             let two = v41_working_set(ranks, rank, 2, 128).unwrap();

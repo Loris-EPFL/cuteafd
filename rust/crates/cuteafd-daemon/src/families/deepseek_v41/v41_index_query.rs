@@ -385,7 +385,9 @@ impl IndexQueryWave<'_, '_> {
         self.storage.stream.require_complete()?;
         // SAFETY: capture records only owned addresses and the rebound weight
         // owner, without executing or publishing a query/proposal snapshot.
-        unsafe { self.capture_ready(rows) }
+        let captured = unsafe { self.capture_ready(rows) };
+        let drained = self.storage.stream.synchronize();
+        captured.and(drained)
     }
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.hidden.buffer.device_id, rows), None) else {

@@ -67,6 +67,7 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
                     // against stable terminal storage without publishing state.
                     unsafe { self.capture_stage(entry.requests, sampling)?; }
                     let device = self.terminal.device;
+                    device.run(|| self.terminal.get().synchronize())?;
                     crate::shared::decode_graph::device::observe_device(device.library, device.id)?;
                 }
             }

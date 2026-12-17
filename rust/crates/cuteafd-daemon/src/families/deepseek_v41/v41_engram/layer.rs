@@ -373,15 +373,19 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
     pub(crate) fn capture_startup(&mut self, rows: &[usize]) -> Result<()> {
         ensure!(self.ready_rows.is_none() && !self.window.is_windowed(), "Engram startup requires an idle owner");
         self.storage.stream.require_complete()?;
-        for &row in rows {
-            ensure!(row <= self.capacity, "Engram startup row exceeds capacity");
-            // SAFETY: recording owned gate buffers does not execute kernels,
-            // gather table rows, or publish residuals or request state.
-            unsafe { self.capture_ready(row)?; }
-            crate::shared::decode_graph::device::observe_device(self.storage.stream.library,
-                self.storage.output.buffer.device_id)?;
-        }
-        Ok(())
+        let result = (|| -> Result<()> {
+            for &row in rows {
+                ensure!(row <= self.capacity, "Engram startup row exceeds capacity");
+                // SAFETY: recording owned gate buffers does not execute kernels,
+                // gather table rows, or publish residuals or request state.
+                unsafe { self.capture_ready(row)?; }
+                crate::shared::decode_graph::device::observe_device(self.storage.stream.library,
+                    self.storage.output.buffer.device_id)?;
+            }
+            Ok(())
+        })();
+        let drained = self.storage.stream.synchronize();
+        result.and(drained)
     }
     unsafe fn capture_ready(&mut self, rows: usize) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&rows, crate::families::deepseek_v41::graph_policy::pinned_shape(self.storage.output.buffer.device_id, rows as u32), None) else {

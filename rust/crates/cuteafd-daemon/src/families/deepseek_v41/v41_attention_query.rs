@@ -481,7 +481,9 @@ impl AttentionQueryWave<'_, '_> {
         self.storage.stream.require_complete()?;
         // SAFETY: capture records only this owner's stable buffers and bound
         // weights. It does not execute kernels or publish a query binding.
-        unsafe { self.capture_ready_kind(rows, self.weights.split_query_b) }
+        let captured = unsafe { self.capture_ready_kind(rows, self.weights.split_query_b) };
+        let drained = self.storage.stream.synchronize();
+        captured.and(drained)
     }
     /// Capture only after the input producer and warmup have completed.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {

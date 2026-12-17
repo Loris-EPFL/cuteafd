@@ -948,7 +948,9 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         // opposite bank would pin an executable that live traffic never uses.
         // SAFETY: capture records stable owned buffers and borrowed weights;
         // no kernel executes and no routes are published during startup.
-        unsafe { self.capture_ready(rows) }
+        let captured = unsafe { self.capture_ready(rows) };
+        let drained = self.stream().synchronize();
+        captured.and(drained)
     }
     // Warmup has completed. Capture never yields with the stream in capture mode.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {

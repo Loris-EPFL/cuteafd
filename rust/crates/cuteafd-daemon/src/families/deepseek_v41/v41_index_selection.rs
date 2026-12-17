@@ -393,14 +393,13 @@ impl<'a> IndexSelectionWave<'a> {
         unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?; }
         let recorded = unsafe { self.enqueue(query, &[source], &groups, shared, rows, 1, DECODE_WIDTH_BUCKET, false) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (recorded, captured) {
+        let result = match (recorded, captured) {
             (Ok(()), Ok((graph, nodes, width, spans, _))) => {
                 if let Err(error) = self.insert_graph(graph, key, ticket, nodes as u64, width, spans) {
                     // SAFETY: insertion failed before taking executable ownership.
                     unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
+                    Err(error)
+                } else { Ok(()) }
             }
             (Err(error), Ok((graph, ..))) => {
                 // SAFETY: graph was recorded but never launched or published.
@@ -409,7 +408,9 @@ impl<'a> IndexSelectionWave<'a> {
             }
             (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
-        }
+        };
+        let drained = self.storage.stream.synchronize();
+        result.and(drained)
     }
     pub(crate) fn visit_graph_banks(&mut self,
         f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>,

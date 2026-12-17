@@ -1121,6 +1121,10 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     self.router.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     if !decode { continue; }
+                    if let Some(shared) = &mut self.shared {
+                        shared.capture_startup(rows as u32)?;
+                        crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    }
                     // SAFETY: only host phase is armed; sparse capture records
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }

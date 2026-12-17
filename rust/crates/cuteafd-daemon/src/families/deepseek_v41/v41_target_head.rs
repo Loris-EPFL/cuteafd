@@ -246,14 +246,18 @@ impl<'a> TargetHeadWave<'a, '_> {
     }
     pub(crate) fn capture_startup(&mut self, rows: &[usize]) -> Result<()> {
         self.synchronize()?;
-        for &row in rows {
-            if self.graph(row).is_none() {
-                // SAFETY: recording owns all buffers and never executes its inputs.
-                unsafe { self.capture_ready(row)?; }
-                crate::shared::decode_graph::device::observe_device(self.stream.library, self.b(0).device_id)?;
+        let result = (|| -> Result<()> {
+            for &row in rows {
+                if self.graph(row).is_none() {
+                    // SAFETY: recording owns all buffers and never executes its inputs.
+                    unsafe { self.capture_ready(row)?; }
+                    crate::shared::decode_graph::device::observe_device(self.stream.library, self.b(0).device_id)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        let drained = self.stream.synchronize();
+        result.and(drained)
     }
     unsafe fn capture_ready(&mut self, rows: usize) -> Result<()> {
         self.invalidate();

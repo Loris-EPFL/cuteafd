@@ -1,11 +1,15 @@
 // cuteafd_peer_push_planes against cuteafd_peer_push_signal: the same link
 // (flag, send state) alternates between the two kernels and every wait sees
 // the bytes it was signalled for; strided local and peer planes land exactly
-// and leave row padding alone; invalid planes are refused.
+// and leave row padding alone; invalid planes are refused. Decode-sized
+// cuteafd_pull_frames waves (rows 1..8, two ranks) are compared byte-for-byte
+// against a host reference, including vector and 4-byte-multiple tail frames.
 #include "cuteafd_peer_exchange.h"
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -151,6 +155,122 @@ int main() {
     check(cuteafd_peer_push_planes(&bad, 0, nullptr, nullptr, 0, A.stream) == cudaErrorInvalidValue);
     check(cuteafd_peer_push_planes(&bad, 1, A.control, nullptr, 0, A.stream) == cudaErrorInvalidValue);
   }
+
+  // 4. cuteafd_pull_frames: decode-sized waves (rows 1..8) pulling two ranks
+  //    from mapped pinned frames into device planes. Rank 0 uses a 16-byte
+  //    vector frame plus two 4-byte-multiple scalar tail frames; rank 1 uses a
+  //    non-16-aligned source/offset/size frame. Compare every byte of every
+  //    plane, including sentinels beyond the wave, against a host reference;
+  //    then verify count 0 and misaligned/past-capacity frames copy nothing.
+  {
+    constexpr size_t kRowBytes = 10240;
+    constexpr size_t kMaxRows = 8;
+    constexpr size_t kPullMaxPayload = kMaxRows * kRowBytes;
+    constexpr uint8_t kSentinel = 0xA5;
+    uint8_t* source_host[2] = {nullptr, nullptr};
+    uint8_t* source_dev[2] = {nullptr, nullptr};
+    cuteafd_pull_frames_t* desc_host[2] = {nullptr, nullptr};
+    cuteafd_pull_frames_t* desc_dev[2] = {nullptr, nullptr};
+    for (int rank = 0; rank < 2; ++rank) {
+      void* host = nullptr;
+      check(cudaHostAlloc(&host, kPullMaxPayload + 64,
+            cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
+      source_host[rank] = static_cast<uint8_t*>(host);
+      void* alias = nullptr;
+      check(cudaHostGetDevicePointer(&alias, source_host[rank], 0) == cudaSuccess);
+      source_dev[rank] = static_cast<uint8_t*>(alias);
+      for (size_t i = 0; i < kPullMaxPayload + 64; ++i)
+        source_host[rank][i] = uint8_t((i * 73 + size_t(rank) * 19 + 5) % 251);
+      host = nullptr;
+      check(cudaHostAlloc(&host, sizeof(cuteafd_pull_frames_t),
+            cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess);
+      desc_host[rank] = static_cast<cuteafd_pull_frames_t*>(host);
+      alias = nullptr;
+      check(cudaHostGetDevicePointer(&alias, desc_host[rank], 0) == cudaSuccess);
+      desc_dev[rank] = static_cast<cuteafd_pull_frames_t*>(alias);
+    }
+    check(cudaSetDevice(0) == cudaSuccess);
+    for (size_t rows = 1; rows <= kMaxRows; ++rows) {
+      const size_t payload = rows * kRowBytes;
+      const size_t plane_bytes = payload + 64;
+      uint8_t* planes[2] = {nullptr, nullptr};
+      for (int rank = 0; rank < 2; ++rank) {
+        check(cudaMalloc(reinterpret_cast<void**>(&planes[rank]), plane_bytes) == cudaSuccess);
+        check(cudaMemset(planes[rank], kSentinel, plane_bytes) == cudaSuccess);
+      }
+      struct Frame { uint64_t from, offset, bytes; };
+      std::vector<Frame> frames[2];
+      frames[0] = {{0, 0, 4096}, {4096, 4096, 4100}, {8196, 8196, payload - 8196}};
+      frames[1] = {{4, 4, payload - 8}};
+      for (int rank = 0; rank < 2; ++rank) {
+        std::memset(desc_host[rank], 0, sizeof(cuteafd_pull_frames_t));
+        desc_host[rank]->count = static_cast<uint32_t>(frames[rank].size());
+        for (size_t f = 0; f < frames[rank].size(); ++f) {
+          const Frame& frame = frames[rank][f];
+          desc_host[rank]->frame[f] = cuteafd_pull_entry_t{
+              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(source_dev[rank] + frame.from)),
+              frame.offset, frame.bytes};
+        }
+      }
+      const cuteafd_pull_frames_t* replies[2] = {desc_dev[0], desc_dev[1]};
+      void* plane_ptrs[2] = {planes[0], planes[1]};
+      const uint64_t capacities[2] = {payload, payload};
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      check(cuteafd_pull_frames(replies, plane_ptrs, capacities, 2, side[0].stream) == cudaSuccess);
+      check(cudaStreamSynchronize(side[0].stream) == cudaSuccess);
+      for (int rank = 0; rank < 2; ++rank) {
+        std::vector<uint8_t> expected(plane_bytes, kSentinel);
+        for (const Frame& frame : frames[rank]) {
+          for (uint64_t i = 0; i < frame.bytes; ++i)
+            expected[frame.offset + i] = source_host[rank][frame.from + i];
+        }
+        const auto got = read(0, planes[rank], plane_bytes);
+        for (size_t i = 0; i < plane_bytes; ++i) check(got[i] == expected[i]);
+        check(cudaFree(planes[rank]) == cudaSuccess);
+      }
+    }
+    // Zero-count and rejected frames must leave the destination untouched.
+    {
+      const size_t payload = kRowBytes;
+      const size_t plane_bytes = payload + 64;
+      uint8_t* planes[2] = {nullptr, nullptr};
+      for (int rank = 0; rank < 2; ++rank) {
+        check(cudaMalloc(reinterpret_cast<void**>(&planes[rank]), plane_bytes) == cudaSuccess);
+        check(cudaMemset(planes[rank], kSentinel, plane_bytes) == cudaSuccess);
+        std::memset(desc_host[rank], 0, sizeof(cuteafd_pull_frames_t));
+      }
+      desc_host[0]->count = 1;
+      desc_host[0]->frame[0] = cuteafd_pull_entry_t{
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(source_dev[0] + 1)), 0, 16};
+      desc_host[1]->count = 1;
+      desc_host[1]->frame[0] = cuteafd_pull_entry_t{
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(source_dev[1])), 0, payload + 1};
+      const cuteafd_pull_frames_t* replies[2] = {desc_dev[0], desc_dev[1]};
+      void* plane_ptrs[2] = {planes[0], planes[1]};
+      const uint64_t capacities[2] = {payload, payload};
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      check(cuteafd_pull_frames(replies, plane_ptrs, capacities, 2, side[0].stream) == cudaSuccess);
+      check(cudaStreamSynchronize(side[0].stream) == cudaSuccess);
+      for (int rank = 0; rank < 2; ++rank) {
+        const auto got = read(0, planes[rank], plane_bytes);
+        for (size_t i = 0; i < plane_bytes; ++i) check(got[i] == kSentinel);
+      }
+      desc_host[0]->count = 0;
+      desc_host[1]->count = 0;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      check(cuteafd_pull_frames(replies, plane_ptrs, capacities, 2, side[0].stream) == cudaSuccess);
+      check(cudaStreamSynchronize(side[0].stream) == cudaSuccess);
+      for (int rank = 0; rank < 2; ++rank) {
+        const auto got = read(0, planes[rank], plane_bytes);
+        for (size_t i = 0; i < plane_bytes; ++i) check(got[i] == kSentinel);
+        check(cudaFree(planes[rank]) == cudaSuccess);
+      }
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+      check(cudaFreeHost(desc_host[rank]) == cudaSuccess);
+      check(cudaFreeHost(source_host[rank]) == cudaSuccess);
+    }
+  }
   for (auto& s : side) {
     check(cudaSetDevice(s.device) == cudaSuccess);
     check(cudaStreamSynchronize(s.stream) == cudaSuccess);
@@ -159,6 +279,7 @@ int main() {
          static_cast<void*>(s.control)}) check(cudaFree(p) == cudaSuccess);
   }
   std::cout << "multi-plane push shares a link with push_signal, lands strided local and peer planes exactly, "
-               "keeps padding and refuses invalid planes\n";
+               "keeps padding and refuses invalid planes; pull_frames matches the host reference for rows 1..8 "
+               "with vector and unaligned tail frames\n";
   return 0;
 }

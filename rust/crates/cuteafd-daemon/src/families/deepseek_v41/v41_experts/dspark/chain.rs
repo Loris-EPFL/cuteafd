@@ -233,6 +233,7 @@ impl DsparkChain<'_, '_> {
                 // SAFETY: real ring/weight owners stay pinned; capture only
                 // records commands and never reads uninitialized metadata.
                 unsafe { self.capture_geometry(&geometry, entry.requests)?; }
+                self.synchronize()?;
                 crate::shared::decode_graph::device::observe_device(self.stream.library, self.tokens.buffer.device_id)?;
             }
             Ok(())
@@ -370,9 +371,9 @@ impl DsparkChain<'_, '_> {
         Ok(())
     }
     unsafe fn enqueue(&mut self, reads: &[WindowRead; 3], requests: usize) -> Result<()> {
-        unsafe { self.enqueue_geometry(&reads.each_ref().map(WindowRead::geometry), requests) }
+        unsafe { self.enqueue_geometry(&reads.each_ref().map(WindowRead::geometry), requests, false) }
     }
-    unsafe fn enqueue_geometry(&mut self, reads: &[WindowGeometry; 3], requests: usize) -> Result<()> {
+    unsafe fn enqueue_geometry(&mut self, reads: &[WindowGeometry; 3], requests: usize, capture: bool) -> Result<()> {
         let forward = self.timing.begin_retained("forward", "forward", None, requests * self.width, self.stream.raw)?;
         if let Some(embedding) = self.embedding {
             let output = self.inputs();
@@ -431,7 +432,8 @@ impl DsparkChain<'_, '_> {
                     requests * 4,
                     self.stream.raw,
                 )?;
-                terminal.enqueue_on(requests, self.stream.raw)?;
+                if capture { terminal.enqueue_capture_on(requests, self.stream.raw)?; }
+                else { terminal.enqueue_on(requests, self.stream.raw)?; }
             }
         }
         Ok(())
@@ -486,7 +488,7 @@ impl DsparkChain<'_, '_> {
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
         }
-        let launched = unsafe { self.enqueue_geometry(reads, count) };
+        let launched = unsafe { self.enqueue_geometry(reads, count, true) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream.library, self.stream.raw, &mut ticket); ticket.capture_result(captured) };
         self.invalidate();
         match (launched, captured) {

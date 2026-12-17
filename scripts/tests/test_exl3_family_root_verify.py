@@ -339,10 +339,12 @@ def test_verification_checks_every_packaged_dso_including_routes(tmp_path):
     ("glmf", "tp4-width512", [3, 4]),
     ("qwen4", "tp4-compact-width256", [4, 5]),
     ("kimik3", "tp6-width512", [2, 3]),
+    ("v41", "tp2-width1152", [2, 3]),
+    ("v41", "tp2-width1152", [25, 3]),
 ])
 def test_only_measured_spark_decode_profiles_default_to_pure_hint(geometry, profile, bits):
     tool = load_tool()
-    measured = [1, 16, 80] if geometry in ("glm", "qwen4") else [1, 80]
+    measured = [1, 16, 80] if geometry in ("glm", "qwen4", "v41") else [1, 80]
     for capacity in measured:
         assert tool.default_decode_schedule(geometry, "spark", profile, capacity, bits) == tool.PURE_EVICT_FIRST
     for capacity in set([1, 16, 80, 256, 1024, 4096]) - set(measured):

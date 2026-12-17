@@ -135,11 +135,16 @@ coordinator while the Spark per-chunk busy time stays flat. Pick 2752 only if fo
 The quick generated-row fidelity differed by chunk size only in the third digit
 (1024: KL 0.0372, top-1 0.9563; 768: KL 0.0349, top-1 0.9575).
 
-Decode kernel recipe (build-time, Spark role only, bit-identical): export
-`CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first CUTEAFD_EXL3_DECODE_OCCUPANCY=1+80=2`
-when building the WIP slot (`./wip.sh`, with the native cache cleared: its key
-does not include these values). On a GB10 replay the exports return identical
-digests at 0.85x (1 row) to 0.91-0.94x (8-80 rows) kernel time. Measured on the
+Decode kernel recipe (packaged default for the V4.1 Spark TP2 K2/K3 and K2.5/K3
+`tp2-width1152` cells, bit-identical): the package bakes
+`decode_schedule=l2=2,pf1=0,pf2=0,pdl=1` on the default m1/m16/m80 exports and
+`blocks_per_sm=2` on m1/m80 (`python/tools/aot/package_exl3_aot.py`,
+`SPARK_DECODE_CELLS`/`default_decode_schedule`; `verify()` enforces it), so a
+plain `./wip.sh` build reproduces the measured recipe; no build-time env flags
+are needed. `CUTEAFD_EXL3_DECODE_SCHEDULE` / `CUTEAFD_EXL3_DECODE_OCCUPANCY`
+remain optional operator overrides (clear the native cache if changed). On a
+GB10 replay the exports return identical digests at 0.85x (1 row) to 0.91-0.94x
+(8-80 rows) kernel time. Measured on the
 RTX 5090 + 2 Sparks (Mia `tools/bench.py`, random prompts, 512 tokens, two
 candidate runs against three earlier controls of the same code): aggregate decode
 174-181 / 229-242 / 324-331 tok/s at 8 / 16 / 32 streams against 159-163 /

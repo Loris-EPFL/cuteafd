@@ -888,14 +888,21 @@ extern "C" int32_t cuteafd_pull_frames(const cuteafd_pull_frames_t* const* repli
     pull.plane[r] = static_cast<uint8_t*>(planes[r]);
     pull.capacity[r] = capacity[r];
   }
-  // Sized by the planes' capacity (an upper bound on the bytes): about eight
-  // 16-byte units per thread, up to 64 blocks of 256 threads per rank, which
-  // reach the mapped-memory read rate (~53 GB/s, PCIe gen5); a decode-sized
-  // wave takes a block or two.
+  // Spread small decode waves across enough SMs to reach the mapped-memory
+  // read rate: target about one 16-byte unit per thread, with at most 64
+  // blocks of 256 threads per rank for large/prefill pulls. Never launch more
+  // blocks than needed to cover the advertised capacity units (a zero-width
+  // pull keeps one block so the launch stays valid). The grid is a pure
+  // function of capacity/count, so a captured graph replays the grid recorded
+  // for its shape while still reading the descriptors published before the
+  // replay.
+  constexpr uint64_t kThreads = 256;
+  constexpr uint64_t kMaxBlocksPerRank = 64;
   uint64_t capacity_units = 0;
   for (uint32_t r = 0; r < count; ++r) capacity_units += capacity[r] / 16;
-  const uint64_t blocks = std::min<uint64_t>(std::max<uint64_t>((capacity_units + 2047) / 2048, 1), 64ull * count);
-  pull_frames<<<unsigned(blocks), 256, 0, static_cast<cudaStream_t>(stream)>>>(pull);
+  const uint64_t needed = std::max<uint64_t>((capacity_units + kThreads - 1) / kThreads, 1);
+  const uint64_t blocks = std::min<uint64_t>(needed, kMaxBlocksPerRank * count);
+  pull_frames<<<unsigned(blocks), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(pull);
   return cudaGetLastError();
 }
 

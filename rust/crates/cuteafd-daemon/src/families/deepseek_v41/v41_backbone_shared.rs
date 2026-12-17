@@ -292,6 +292,17 @@ impl<'a> BackboneSharedWave<'_, 'a> {
         self.ready = Some(rows);
         self.output()
     }
+    pub(crate) fn capture_startup(&mut self, rows: u32) -> Result<()> {
+        ensure!(self.ready.is_none() && self.origin.is_none() && !self.window.is_windowed(),
+            "shared startup requires an idle full owner");
+        self.stream().require_complete()?;
+        if self.graphs.get_shape(self.layer, self.weights, rows).is_some() { return Ok(()); }
+        // SAFETY: capture records only stable owned buffers and bound weights;
+        // it executes nothing and publishes no output.
+        let captured = unsafe { self.capture_ready(rows) };
+        let drained = self.stream().synchronize();
+        captured.and(drained)
+    }
     /// # Safety
     /// Same contract as execute. Warmup is drained before capture.
     pub unsafe fn capture(&mut self, rows: u32) -> Result<()> {

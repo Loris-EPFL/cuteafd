@@ -338,6 +338,13 @@ impl LoadStream<'_> {
         // SAFETY: this LoadStream owns `self.raw` on the current device.
         unsafe { self.library.copy_d2h(dst, src, self.raw) }
     }
+    /// Drain this stream after startup capture. Captures upload their executable
+    /// asynchronously on the capture stream; the next startup owner rebinds only
+    /// after this settles, never by hiding a wait inside `require_complete`.
+    pub(crate) fn synchronize(&self) -> Result<()> {
+        // SAFETY: this LoadStream owns `self.raw` on the current device.
+        unsafe { self.library.cuda_stream_synchronize(self.raw) }
+    }
     /// Rebinding requires a completed owner, not a hidden host-thread wait.
     #[track_caller]
     pub(crate) fn require_complete(&self) -> Result<()> {
