@@ -121,7 +121,7 @@ pub(crate) fn layout(args: &crate::cli::NativeServeArgs) -> Layout {
     layout.speculator = args.dspark.then(|| Speculator {
         name: "dSpark".into(),
         positions: cuteafd_core::MAX_DSPARK_PROPOSALS,
-        policy: args.draft_length.label(7),
+        policy: args.draft_length.label(7, cuteafd_core::HeadScore::Logit),
     });
     layout.steps = vec![
         StepGroup::new("Lane round", "host clock", &[

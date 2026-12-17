@@ -48,7 +48,7 @@ def main():
     launch,_=bind('cuteafd_v41_fp8_launch',[P,P,P,P,P,C.c_uint64,P,P,I,P])
     create,_=bind('cuteafd_v41_compressor_create',[P,C.c_uint64,P]);destroy,_=bind('cuteafd_v41_compressor_destroy',[P])
     heads,_=bind('cuteafd_v41_index_weights_project',[P,P,P,P,I,P])
-    prepare,prepare_raw=bind('cuteafd_v41_index_query_prepare',[P,P,P,P,P,P,I,P])
+    prepare,prepare_raw=bind('cuteafd_v41_index_query_prepare',[P,P,P,P,P,P,P,I,P])
     freq,_=bind('cuteafd_v41_backbone_frequencies',[P,P,I,I,P])
     index=json.loads((args.snapshot/'model.safetensors.index.json').read_text())['weight_map'];headers={};payloads={}
     def weight(name,dtype):
@@ -82,11 +82,12 @@ def main():
                 positions=torch.empty(rows,dtype=torch.int64);f=torch.empty(rows,32,2,dtype=torch.float32)
                 projected=torch.empty(rows,4096,dtype=torch.bfloat16);head=torch.empty(rows,32,dtype=torch.bfloat16)
                 q=torch.empty(rows,32,64,dtype=torch.uint8);s=torch.empty(rows,32,4,dtype=torch.uint8);hw=torch.empty_like(head)
+                q_bf16=torch.empty(rows,32,128,dtype=torch.bfloat16)
                 def run():
                     freq(positions.data_ptr(),f.data_ptr(),rows,layer,stream.cuda_stream)
                     launch(handle,qr.data_ptr(),w.data_ptr(),packed_ws.data_ptr(),scratch.data_ptr(),scratch.numel(),alpha.data_ptr(),projected.data_ptr(),rows,stream.cuda_stream)
                     heads(dense,hidden.data_ptr(),wh.data_ptr(),head.data_ptr(),rows,stream.cuda_stream)
-                    prepare(projected.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr(),rows,stream.cuda_stream)
+                    prepare(projected.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr(),q_bf16.data_ptr(),rows,stream.cuda_stream)
                 def inputs():
                     qr.copy_(torch.randn(qr.shape,dtype=torch.float32)*.4);hidden.copy_(torch.randn(hidden.shape,dtype=torch.float32)*.3)
                     positions.copy_((torch.arange(rows,dtype=torch.int64)*7919+65535)%1048576)
@@ -104,12 +105,18 @@ def main():
                     ns['apply_rotary_emb'](rotated[None,...,-64:],table[positions])
                     pq,ps=reference.fp4_act_quant(rotated)
                     assert torch.equal(q,pq.view(torch.uint8)) and torch.equal(s,ps.view(torch.uint8))
+                    levels=torch.tensor([0,.5,1,1.5,2,3,4,6],device='cuda')
+                    codes=torch.stack((q&15,q>>4),-1).flatten(-2).long()
+                    decoded=(levels[codes&7]*torch.where(codes&8!=0,-1.,1.)*
+                             torch.exp2(s.float()-127).repeat_interleave(32,-1)).bfloat16()
+                    assert torch.equal(q_bf16,decoded), ('q_bf16 mismatch',layer,capacity)
                     assert torch.equal(hw,head*(128**-.5*32**-.5))
                     assert torch.equal(scratch[shape.values:shape.values+qr.numel()],aq.view(torch.uint8).flatten())
                     assert torch.equal(scratch[shape.row_scales:shape.row_scales+ascale.numel()],ascale.view(torch.uint8).flatten())
                     return {'query_max_abs':(projected.float()-expect.float()).abs().max().item(),
                             'head_max_abs':(head.float()-expect_head.float()).abs().max().item(),
-                            'fused_rope_fp4_bytes_exact':True,'head_scaling_exact':True,'activation_bytes_exact':True}
+                            'fused_rope_fp4_bytes_exact':True,'q_bf16_exact':True,
+                            'head_scaling_exact':True,'activation_bytes_exact':True}
                 inputs();run();initial=check()
                 for name,value in [('qr',qr),('hidden',hidden),('positions',positions),('q',q),('s',s),('head',hw)]:save(f'l{layer}-m{capacity}-c0-{name}.bin',value)
                 graph=torch.cuda.CUDAGraph()
@@ -118,13 +125,28 @@ def main():
                 for name,value in [('qr',qr),('hidden',hidden),('positions',positions),('q',q),('s',s),('head',hw)]:save(f'l{layer}-m{capacity}-c1-{name}.bin',value)
                 qr.zero_();hidden.zero_();graph.replay();check()
                 assert ((q & 0x77)==0).all().item() and (s==1).all().item() and (hw==0).all().item()
-                ptrs=[projected.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr()]
+                assert (q_bf16==0).all().item()
+                ptrs=[projected.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr(),q_bf16.data_ptr()]
                 assert prepare_raw(*ptrs,0,stream.cuda_stream)!=0
                 for i in range(6):
                     bad=ptrs.copy();bad[i]=0;assert prepare_raw(*bad,rows,stream.cuda_stream)!=0
                     if i>=3:
                         for j in range(i):
                             bad=ptrs.copy();bad[i]=ptrs[j];assert prepare_raw(*bad,rows,stream.cuda_stream)!=0
+                # q_bf16 is optional (null skips the decoded plane), may alias input
+                # exactly, and is otherwise disjoint from all inputs/outputs.
+                assert prepare_raw(ptrs[0],ptrs[1],ptrs[2],ptrs[3],ptrs[4],ptrs[5],0,rows,stream.cuda_stream)==0
+                assert prepare_raw(ptrs[0],ptrs[1],ptrs[2],ptrs[3],ptrs[4],ptrs[5],ptrs[0],rows,stream.cuda_stream)==0
+                for alias in (1,2,3,4,5):
+                    bad=ptrs.copy();bad[6]=ptrs[alias]
+                    assert prepare_raw(*bad,rows,stream.cuda_stream)!=0
+                # In-place decoded output aliases the projection input exactly.
+                original=projected.clone();reference_q=torch.empty_like(q_bf16)
+                assert prepare_raw(original.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr(),reference_q.data_ptr(),rows,stream.cuda_stream)==0
+                projected.copy_(original)
+                assert prepare_raw(projected.data_ptr(),f.data_ptr(),head.data_ptr(),q.data_ptr(),s.data_ptr(),hw.data_ptr(),projected.data_ptr(),rows,stream.cuda_stream)==0
+                stream.synchronize()
+                assert torch.equal(projected.view(rows,32,128),reference_q)
                 results.append({'layer':layer,'capacity':capacity,'rows':rows,'initial':initial,'changed_graph':changed,'zero_exact':True,'guards':True,'scratch_bytes':shape.scratch})
                 print(f'PASS layer={layer} capacity={capacity}',flush=True)
                 stream.synchronize();del graph

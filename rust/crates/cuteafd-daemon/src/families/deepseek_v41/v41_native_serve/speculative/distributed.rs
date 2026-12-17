@@ -37,7 +37,7 @@ impl<'w, 'a> DraftRuntime<'w, 'a, DistributedDsparkChain<'w, 'a>> {
                 requests: Default::default(), pending: vec![None; lane_count],
                 request_limit: requests as usize, verify_rows: decode_rows as usize, draft_limit: weights.draft_width(), draft_width: weights.draft_width(),
                 confidence_trace: Default::default(), neural_lengths: Default::default(), length: Default::default(), policy: None,
-                lanes: vec![LaneDraft::default(); lane_count],
+                lanes: vec![LaneDraft::default(); lane_count], copy: CopyRuntime::default(),
             })
         })
     }

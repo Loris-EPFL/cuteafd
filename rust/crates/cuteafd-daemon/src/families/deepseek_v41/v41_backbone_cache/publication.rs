@@ -19,7 +19,7 @@ impl BackboneCache<'_> {
     /// chunks per request. Failed planning changes no participant. Releasing a
     /// request cancels every reservation; completion must follow reservation order.
     pub fn reserve_encoder(&mut self, work: &[CacheWork]) -> Result<CacheBatch> {
-        let batch = self.plan_stage(work, false, true)?;
+        let batch = self.plan_stage(work, false, true, None)?;
         for r in &batch.requests {
             self.requests[r.work.lease.slot].as_mut().expect("validated request")
                 .publication.push_back(EncoderPublication {

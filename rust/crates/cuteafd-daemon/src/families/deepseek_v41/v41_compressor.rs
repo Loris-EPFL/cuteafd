@@ -992,33 +992,34 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
             && !self.window.is_windowed() && state.layer == self.weights.layer,
             "compressor startup requires an idle matching owner");
         self.stream().require_complete()?;
-        let keys: Vec<_> = rows.iter().map(|&row| (row, state.owner)).collect();
-        let _ = keys;
-        for &row in rows {
-            ensure!(row > 0 && row <= self.capacity, "compressor startup row exceeds capacity");
-            let library = self.stream().library;
-            let stream = self.stream().raw;
-            // SAFETY: the real admitted state pins ratio-two pending buffers.
-            // Capture records proposal kernels only, without execution/commit.
-            let Some(mut ticket) = self.retained_graphs.cache_ticket(&(row, state.owner),
-                super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, row as u32), None) else { continue };
-            unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
-            let queued = unsafe { self.enqueue(state, row) };
-            let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
-            match (queued, captured) {
-                (Ok(()), Ok((graph, nodes, width, spans, _))) => self.insert_graph(graph, row, state.owner, ticket, nodes as u64, width, spans)?,
-                (Err(error), Ok((graph, ..))) => {
-                    unsafe { library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
+        let result = (|| -> Result<()> {
+            for &row in rows {
+                ensure!(row > 0 && row <= self.capacity, "compressor startup row exceeds capacity");
+                let library = self.stream().library;
+                let stream = self.stream().raw;
+                // SAFETY: the real admitted state pins ratio-two pending buffers.
+                // Capture records proposal kernels only, without execution/commit.
+                let Some(mut ticket) = self.retained_graphs.cache_ticket(&(row, state.owner),
+                    super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, row as u32), None) else { continue };
+                unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
+                let queued = unsafe { self.enqueue(state, row) };
+                let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
+                match (queued, captured) {
+                    (Ok(()), Ok((graph, nodes, width, spans, _))) => self.insert_graph(graph, row, state.owner, ticket, nodes as u64, width, spans)?,
+                    (Err(error), Ok((graph, ..))) => {
+                        unsafe { library.cuda_graph_exec_destroy(graph)?; }
+                        return Err(error);
+                    }
+                    (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
+                    (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
                 }
-                (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+                crate::shared::decode_graph::device::observe_device(library, self.storage.input.buffer.device_id)?;
             }
-            crate::shared::decode_graph::device::observe_device(library, self.storage.input.buffer.device_id)?;
-        }
-
-        self.graph = None;
-        Ok(())
+            self.graph = None;
+            Ok(())
+        })();
+        let drained = self.synchronize();
+        result.and(drained)
     }
     /// # Safety
     /// Query and admitted state slots stay alive and immutable until poll_query
@@ -1117,10 +1118,13 @@ impl<'w, 'a> CompressorWave<'w, 'a> {
         // Windowed units run eagerly: graphs bake row-0 plane pointers.
         let uncaptured = !super::graph_policy::captures_shape(prepared.rows as u32) || self.window.is_windowed();
         if crate::shared::memory::chain::active() && self.pending_query.is_none()
-            && (uncaptured || self.selected_graph().is_some_and(|(_, n, o)| n == prepared.rows && o == state.owner)) {
+            && (uncaptured
+                || self.retained_graphs.get(&(prepared.rows, state.owner)).is_some()) {
             // Order the producer on the chain (forked from the query's
             // normalized input) instead of draining it on the host: a captured
             // shape replays, an uncaptured prefill width launches eagerly.
+            // The retained bank holds every prewarmed row shape, so alternating
+            // verify row counts must not fall back to the host-synchronous path.
             let graph = if uncaptured { None } else {
                 // The guard only checks liveness; count this actual chain replay once.
                 self.retained_graphs.cached_launch(&(prepared.rows, state.owner)).map(|graph| graph.raw)
@@ -1447,6 +1451,38 @@ mod cold_capture_tests {
             Ok(bytes)
         })
         .collect()
+    }
+
+    /// F1: the chain fast-path predicate consults the retained graph bank
+    /// without consuming a launch count, and only the actual replay lookup
+    /// counts once before census dispatch. The synchronous fallback keeps
+    /// select_graph/selected_graph for non-chain replay.
+    #[test]
+    fn compressor_chain_predicate_probes_retained_bank_without_selected_graph() {
+        let source = include_str!("v41_compressor.rs");
+        let start = source
+            .find("if crate::shared::memory::chain::active() && self.pending_query.is_none()")
+            .unwrap();
+        let end = start
+            + source[start..]
+                .find("crate::shared::memory::chain::settle")
+                .unwrap();
+        let chain = &source[start..end];
+        assert_eq!(
+            chain.matches("self.retained_graphs.get(&(prepared.rows, state.owner)).is_some()").count(),
+            1
+        );
+        assert_eq!(chain.matches("self.selected_graph()").count(), 0);
+        assert_eq!(
+            chain.matches("self.retained_graphs.cached_launch(&(prepared.rows, state.owner))").count(),
+            1
+        );
+        assert!(chain.find("cached_launch").unwrap() < chain.find("census::dispatch").unwrap());
+        assert_eq!(chain.matches("crate::shared::memory::chain::join_fork").count(), 1);
+        assert_eq!(chain.matches("crate::shared::memory::chain::finish").count(), 1);
+        let fallback = &source[end..];
+        assert!(fallback.contains("crate::shared::memory::chain::settle"));
+        assert!(fallback.contains("self.select_graph(prepared.rows, state.owner, true)?"));
     }
 
     /// Regression test for #2914: when `CompressorWave::capture` hits the

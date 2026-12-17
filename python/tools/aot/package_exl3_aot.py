@@ -198,6 +198,22 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 or directory.rsplit('/', 1)[-1] != f"m{meta['capacity']}"
                 + ('-segments' if segments else '' if schedule is None else f'-{schedule}')):
             raise ValueError(f'EXL3 variant decode schedule mismatch: {directory}')
+        # DeepSeek V4.1 Spark TP2 decode defaults are packaged recipes: keep the
+        # measured streaming hint and m1/m80 two-CTA occupancy enforced here so a
+        # build without the historical env flags cannot silently ship the control.
+        if (manifest.get('geometry') == 'v41' and manifest.get('role') == 'spark'
+                and directory.startswith('tp2-rank')
+                and tuple(variant.get('bits', ())) in ((2, 3), (25, 3))
+                and directory.rsplit('/', 1)[-1] == f"m{meta['capacity']}"
+                and meta['capacity'] in (1, 16, 80)):
+            if meta.get('decode_schedule') != PURE_EVICT_FIRST:
+                raise ValueError(
+                    f'V4.1 Spark default decode export {directory} lacks measured '
+                    f'decode_schedule {PURE_EVICT_FIRST!r}')
+            if (meta['capacity'] in (1, 80)
+                    and (meta.get('blocks_per_sm') != 2 or variant.get('blocks_per_sm') != 2)):
+                raise ValueError(
+                    f'V4.1 Spark default decode export {directory} must use blocks_per_sm=2')
         if variant.get('token_major_rotation', False) != meta.get('token_major_rotation', False):
             raise ValueError(f'EXL3 variant input rotation mismatch: {directory}')
         if meta['sparkinfer_revision'] != manifest['sparkinfer_revision']:
@@ -881,6 +897,16 @@ SPARK_DECODE_CELLS = {
                                                   tile=(64, 128, 64, 128), blocks_per_sm=2),
     ('step5', 'tp6-width256', (4, 6)): dict(decode_schedule=PURE_EVICT_FIRST,
                                            tile=(64, 128, 64, 128), blocks_per_sm=2),
+    # DeepSeek V4.1 Spark TP2 (K2/K3 and K2.5/K3) decode. The measured GB10
+    # recipe (0.85x at 1 row to 0.91-0.94x at 8-80 rows kernel time) is the pure
+    # evict-first weight schedule plus two CTAs/SM at m1/m80. Bake it into the
+    # default exports so a build without the historical CUTEAFD_EXL3_DECODE_*
+    # environment variables reproduces the old package instead of shipping the
+    # cooperative control.
+    ('v41', 'tp2-width1152', (2, 3)): dict(decode_schedule=PURE_EVICT_FIRST,
+                                           blocks_per_sm=2),
+    ('v41', 'tp2-width1152', (25, 3)): dict(decode_schedule=PURE_EVICT_FIRST,
+                                            blocks_per_sm=2),
 }
 
 
@@ -916,6 +942,12 @@ def default_decode_schedule(geometry: str, role: str, profile: str,
     identity = (geometry, profile, tuple(bits))
     measured_m16 = {('glm', 'tp6-compact-width384', (4, 5)),
                     ('qwen4', 'tp4-compact-width256', (4, 5))}
+    # V4.1 Spark TP2 K2/K3 and K2.5/K3 decode (m1, m16, m80): the old package
+    # baked this recipe via build-time env flags; keep it as the default.
+    v41_spark = {('v41', 'tp2-width1152', (2, 3)),
+                 ('v41', 'tp2-width1152', (25, 3))}
+    measured |= v41_spark
+    measured_m16 |= v41_spark
     if role == 'spark' and ((capacity in (1, 80) and identity in measured)
                             or (capacity == 16 and identity in measured_m16)):
         return PURE_EVICT_FIRST

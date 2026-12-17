@@ -1509,7 +1509,7 @@ int cuteafd_v41_compressed_kv_pack(const uint16_t *x, const float *f, uint8_t *v
 int cuteafd_v41_index_store(const uint8_t *p, const uint8_t *sc, const uint64_t *d, uint8_t *c, uint8_t *cs, int r, uint64_t cap, void *s) { (void)p; (void)sc; (void)d; (void)c; (void)cs; (void)r; (void)cap; (void)s; return 0; }
 int cuteafd_v41_compressed_kv_store(const uint8_t *v, const uint8_t *sc, const uint64_t *d, uint8_t *c, uint8_t *cs, int r, uint64_t cap, void *s) { (void)v; (void)sc; (void)d; (void)c; (void)cs; (void)r; (void)cap; (void)s; return 0; }
 int cuteafd_v41_index_weights_project(void *h, const uint16_t *x, const uint16_t *w, uint16_t *o, int r, void *s) { (void)h; (void)x; (void)w; (void)o; (void)r; (void)s; return 1; }
-int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uint16_t *w, uint8_t *p, uint8_t *sc, uint16_t *sw, int r, void *s) { (void)x; (void)f; (void)w; (void)p; (void)sc; (void)sw; (void)r; (void)s; return 1; }
+int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uint16_t *w, uint8_t *p, uint8_t *sc, uint16_t *sw, uint16_t *qbf, int r, void *s) { (void)x; (void)f; (void)w; (void)p; (void)sc; (void)sw; (void)qbf; (void)r; (void)s; return 1; }
 int cuteafd_v41_dspark_terminal_layout(const uint16_t *r, const float *p, uint16_t *o, float *op, int req, void *s) { (void)r; (void)p; (void)o; (void)op; (void)req; (void)s; return 1; }
 int cuteafd_v41_dspark_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
 int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
@@ -1517,6 +1517,97 @@ int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 1; }
 int cuteafd_v41_attention_kv(const uint16_t *i, const uint16_t *w, const float *f, uint16_t *o, int r, void *s) { (void)i; (void)w; (void)f; (void)o; (void)r; (void)s; return 1; }
 int cuteafd_v41_attention_rope(const uint16_t *i, const float *f, uint16_t *o, int r, int h, int d, void *s) { (void)i; (void)f; (void)o; (void)r; (void)h; (void)d; (void)s; return 1; }
+/* Symbol-presence stubs for the V4.1 index selection ABI (never called by CPU tests). */
+int cuteafd_v41_candidate_block_max(const float *scores, const uint64_t *first,
+    const uint64_t *lengths, float *maxima, uint64_t *ids, int32_t queries, int32_t width, void *stream) {
+    (void)scores; (void)first; (void)lengths; (void)maxima; (void)ids; (void)queries; (void)width; (void)stream; return 1;
+}
+int cuteafd_v41_candidate_block_max_ex(const float *scores, const uint64_t *first,
+    const uint64_t *lengths, float *maxima, uint64_t *ids, int32_t queries, int32_t width,
+    uint64_t begin, uint32_t flags, void *stream) {
+    (void)scores; (void)first; (void)lengths; (void)maxima; (void)ids; (void)queries; (void)width;
+    (void)begin; (void)flags; (void)stream; return 1;
+}
+int cuteafd_v41_candidate_expand(const int32_t *blocks, const uint64_t *lengths,
+    uint64_t *positions, int32_t queries, void *stream) {
+    (void)blocks; (void)lengths; (void)positions; (void)queries; (void)stream; return 1;
+}
+int cuteafd_v41_candidate_tile(uint64_t *positions, uint64_t *first,
+    int32_t queries, int32_t width, uint64_t begin, void *stream) {
+    (void)positions; (void)first; (void)queries; (void)width; (void)begin; (void)stream; return 1;
+}
+int cuteafd_v41_index_scores_initialize(void) { return 0; }
+int cuteafd_v41_index_scores(const uint8_t *q, const uint8_t *qs, const uint16_t *weights,
+    const uint8_t *keys, const uint8_t *ks, const uint32_t *pages, const uint64_t *lengths,
+    const uint64_t *metadata, const uint64_t *positions, float *output,
+    int32_t queries, int32_t candidates, int32_t slots, int32_t stride, uint64_t capacity, void *stream) {
+    (void)q; (void)qs; (void)weights; (void)keys; (void)ks; (void)pages; (void)lengths;
+    (void)metadata; (void)positions; (void)output; (void)queries; (void)candidates; (void)slots;
+    (void)stride; (void)capacity; (void)stream; return 1;
+}
+int cuteafd_v41_index_scores_overlay(const uint8_t *q, const uint8_t *qs, const uint16_t *weights,
+    const uint8_t *keys, const uint8_t *ks, const uint32_t *pages, const uint64_t *lengths,
+    const uint64_t *metadata, const uint64_t *positions, float *output,
+    const uint8_t *proposals, const uint8_t *proposal_scales,
+    int32_t queries, int32_t candidates, int32_t slots, int32_t stride, uint64_t capacity,
+    uint64_t proposal_capacity, void *stream) {
+    (void)q; (void)qs; (void)weights; (void)keys; (void)ks; (void)pages; (void)lengths;
+    (void)metadata; (void)positions; (void)output; (void)proposals; (void)proposal_scales;
+    (void)queries; (void)candidates; (void)slots; (void)stride; (void)capacity; (void)proposal_capacity;
+    (void)stream; return 1;
+}
+int cuteafd_v41_index_scores_overlay_v2(const uint8_t *q, const uint8_t *qs,
+    const uint16_t *q_bf16, const uint16_t *weights, const uint8_t *keys, const uint8_t *ks,
+    const uint32_t *pages, const uint64_t *lengths, const uint64_t *metadata,
+    const uint64_t *positions, const uint64_t *selection_lengths, const uint64_t *max_length,
+    float *output, const uint8_t *proposals, const uint8_t *proposal_scales,
+    int32_t rows, int32_t width, int32_t count, int32_t slots, int32_t stride,
+    uint64_t capacity, uint64_t proposal_capacity, int32_t row_group, int32_t flags,
+    uint64_t begin, void *stream) {
+    (void)q; (void)qs; (void)q_bf16; (void)weights; (void)keys; (void)ks; (void)pages; (void)lengths;
+    (void)metadata; (void)positions; (void)selection_lengths; (void)max_length; (void)output;
+    (void)proposals; (void)proposal_scales; (void)rows; (void)width; (void)count; (void)slots;
+    (void)stride; (void)capacity; (void)proposal_capacity; (void)row_group; (void)flags; (void)begin;
+    (void)stream; return 1;
+}
+int cuteafd_v41_index_top512(const float *scores, const uint64_t *positions,
+    uint64_t *carry, void *scratch, uint64_t scratch_bytes, int32_t *output,
+    int32_t queries, int32_t candidates, int32_t reset, void *stream) {
+    (void)scores; (void)positions; (void)carry; (void)scratch; (void)scratch_bytes; (void)output;
+    (void)queries; (void)candidates; (void)reset; (void)stream; return 1;
+}
+int cuteafd_v41_index_top2048_blocks(const float *scores, const uint64_t *positions,
+    uint64_t *carry, void *scratch, uint64_t scratch_bytes, int32_t *output,
+    int32_t queries, int32_t candidates, int32_t reset, void *stream) {
+    (void)scores; (void)positions; (void)carry; (void)scratch; (void)scratch_bytes; (void)output;
+    (void)queries; (void)candidates; (void)reset; (void)stream; return 1;
+}
+int cuteafd_v41_index_top512_ext(const float *scores, const uint64_t *positions,
+    uint64_t *carry, void *scratch, uint64_t scratch_bytes, int32_t *output,
+    const uint64_t *lengths, int32_t queries, int32_t width, uint64_t begin,
+    int32_t reset, uint32_t flags, void *stream) {
+    (void)scores; (void)positions; (void)carry; (void)scratch; (void)scratch_bytes; (void)output;
+    (void)lengths; (void)queries; (void)width; (void)begin; (void)reset; (void)flags; (void)stream; return 1;
+}
+int cuteafd_v41_index_top2048_blocks_ext(const float *scores, const uint64_t *positions,
+    uint64_t *carry, void *scratch, uint64_t scratch_bytes, int32_t *output,
+    const uint64_t *lengths, int32_t queries, int32_t blocks, uint64_t begin,
+    int32_t reset, uint32_t flags, void *stream) {
+    (void)scores; (void)positions; (void)carry; (void)scratch; (void)scratch_bytes; (void)output;
+    (void)lengths; (void)queries; (void)blocks; (void)begin; (void)reset; (void)flags; (void)stream; return 1;
+}
+int cuteafd_v41_index_top512_radix(const float *scores, const uint64_t *positions,
+    uint64_t *carry, int32_t *output, const uint64_t *lengths,
+    int32_t queries, int32_t width, uint64_t begin, int32_t reset, uint32_t flags, void *stream) {
+    (void)scores; (void)positions; (void)carry; (void)output; (void)lengths;
+    (void)queries; (void)width; (void)begin; (void)reset; (void)flags; (void)stream; return 1;
+}
+int cuteafd_v41_index_top2048_blocks_fused(const float *scores, const uint64_t *lengths,
+    uint64_t *carry, int32_t *output, int32_t queries, int32_t width, uint64_t begin,
+    int32_t reset, uint32_t flags, void *stream) {
+    (void)scores; (void)lengths; (void)carry; (void)output; (void)queries; (void)width;
+    (void)begin; (void)reset; (void)flags; (void)stream; return 1;
+}
 /* Deterministic dependency markers, not BF16/CUDA numerical emulation. */
 int cuteafd_v41_hc_project_initialize(void) { hc_fixture = 1; return 0; }
 int cuteafd_v41_hc_begin(void *residual, void *projection, void *scale, void *base,

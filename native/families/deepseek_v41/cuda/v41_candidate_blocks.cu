@@ -16,10 +16,20 @@ __global__ void tile_positions(uint64_t* positions,uint64_t* first,int width,uin
   if(col<uint64_t(width))positions[row*width+col]=begin+col<1048576?begin+col:UINT64_MAX;
 }
 __global__ void block_max(const float* scores,const uint64_t* first,const uint64_t* lengths,
-    float* maxima,uint64_t* ids,int width,int blocks) {
+    float* maxima,uint64_t* ids,int width,int queries,int blocks_stride,
+    uint64_t begin_scalar,uint32_t flags) {
   const uint64_t row=blockIdx.y,block=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
-  if(block>=uint64_t(blocks))return;
-  const uint64_t begin=first[row],end=lengths[row],out=row*blocks+block;
+  if(block>=uint64_t(blocks_stride))return;
+  const uint64_t begin=(flags&1u)?begin_scalar:first[row];
+  const uint64_t end=lengths[row],out=row*blocks_stride+block;
+  if(flags&2u) {
+    const uint64_t max_length=lengths[queries];
+    uint64_t c=max_length>begin_scalar?max_length-begin_scalar:0;
+    if(c>uint64_t(width))c=width;
+    uint64_t limit=(c+7)/8;
+    if(limit>uint64_t(blocks_stride))limit=blocks_stride;
+    if(block>=limit) { maxima[out]=-CUDART_INF_F; ids[out]=UINT64_MAX; return; }
+  }
   float maximum=-CUDART_INF_F;uint64_t id=UINT64_MAX;
   if(begin<1048576 && begin%8==0 && end<=1048576) {
     const uint64_t pos=begin+block*8;
@@ -55,7 +65,33 @@ extern "C" int32_t cuteafd_v41_candidate_block_max(const float* scores,const uin
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(ptrs[i],sizes[i],ptrs[j],sizes[j]))return cudaErrorInvalidValue;
   }
   block_max<<<dim3((blocks+255)/256,queries),256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
-      scores,first,lengths,maxima,ids,width,blocks);
+      scores,first,lengths,maxima,ids,width,queries,blocks,0,0);
+  return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_v41_candidate_block_max_ex(const float* scores,const uint64_t* first,
+    const uint64_t* lengths,float* maxima,uint64_t* ids,int32_t queries,int32_t width,
+    uint64_t begin,uint32_t flags,void* stream) {
+  if(queries<1 || queries>4096 || width<1 || width>16384)return cudaErrorInvalidValue;
+  if(flags & ~3u)return cudaErrorInvalidValue;
+  if((flags&2u) && !(flags&1u))return cudaErrorInvalidValue;
+  const int full=(width+7)/8;const uint64_t q=queries;
+  const int blocks=full;
+  const void* ptrs[]={scores,first,lengths,maxima,ids};
+  const uint64_t sizes[]={q*width*4,q*8,q*8+((flags&2u)?8:0),q*full*4,q*full*8};
+  const int align[]={4,8,8,4,8};
+  for(int i=0;i<5;++i) {
+    if(i==1 && (flags&1u))continue;
+    if(!valid(ptrs[i],sizes[i],align[i]))return cudaErrorInvalidValue;
+    if(i>=3)for(int j=0;j<i;++j) {
+      if(j==1 && (flags&1u))continue;
+      if(!disjoint(ptrs[i],sizes[i],ptrs[j],sizes[j]))return cudaErrorInvalidValue;
+    }
+  }
+  // Full grid: the partial bound (flags bit1) is resolved on device from
+  // lengths[queries] so graph capture never reads device memory on the host;
+  // blocks at/after the bound publish the same empty entries as the full scan.
+  block_max<<<dim3((blocks+255)/256,queries),256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      scores,first,lengths,maxima,ids,width,queries,full,begin,flags);
   return cudaGetLastError();
 }
 extern "C" int32_t cuteafd_v41_candidate_expand(const int32_t* blocks,const uint64_t* lengths,

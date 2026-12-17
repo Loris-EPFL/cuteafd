@@ -16,6 +16,71 @@ thread_local! {
     pub(super) static SKIP_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+const INDEX_Q_BF16_ENV: &str = "V41_INDEX_Q_BF16";
+const INDEX_Q_BF16_FALLBACK: &str = "CUTEAFD_V41_INDEX_Q_BF16";
+const INDEX_SCORE_ROWS_ENV: &str = "V41_INDEX_SCORE_ROWS";
+const INDEX_SCORE_ROWS_FALLBACK: &str = "CUTEAFD_V41_INDEX_SCORE_ROWS";
+
+fn index_env(primary: &str, fallback: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .or_else(|| std::env::var(fallback).ok())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexScoreRows {
+    Fixed(u32),
+    Auto,
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_index_q_bf16(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("on" | "1" | "true" | "ON" | "TRUE")
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_index_score_rows(raw: Option<&str>) -> IndexScoreRows {
+    match raw.map(str::trim) {
+        Some("auto" | "AUTO" | "Auto") => IndexScoreRows::Auto,
+        Some("2") => IndexScoreRows::Fixed(2),
+        Some("4") => IndexScoreRows::Fixed(4),
+        Some("8") => IndexScoreRows::Fixed(8),
+        _ => IndexScoreRows::Fixed(1),
+    }
+}
+
+/// `V41_INDEX_Q_BF16` (default off): `index_query_prepare` also emits the
+/// decoded BF16 query plane in the dead projection buffer.
+pub(crate) fn index_q_bf16_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        parse_index_q_bf16(index_env(INDEX_Q_BF16_ENV, INDEX_Q_BF16_FALLBACK).as_deref())
+    });
+    *ENABLED
+}
+
+/// `V41_INDEX_SCORE_ROWS` (default off/1): row group `Y` for the shared-key
+/// score kernel. Only dense full-range producer layers (2/8/14/20) with at
+/// least two rows in a score group may share a key decode; reindex layers are
+/// always row-local because their candidate positions differ by row.
+pub(crate) fn index_score_rows(layer: usize, group_rows: usize) -> u32 {
+    static POLICY: std::sync::LazyLock<IndexScoreRows> = std::sync::LazyLock::new(|| {
+        parse_index_score_rows(
+            index_env(INDEX_SCORE_ROWS_ENV, INDEX_SCORE_ROWS_FALLBACK).as_deref(),
+        )
+    });
+    let policy = *POLICY;
+    if !matches!(layer, 2 | 8 | 14 | 20) || group_rows < 2 {
+        return 1;
+    }
+    match policy {
+        IndexScoreRows::Fixed(rows) => rows,
+        IndexScoreRows::Auto => 4,
+    }
+}
+
 pub(crate) struct IndexQueryWeights<'a> {
     library: &'a NativeLibrary,
     layer: usize,
@@ -181,6 +246,9 @@ pub(crate) struct IndexQueryGeometry {
     pub packed: CuteafdDeviceBuffer,
     pub scales: CuteafdDeviceBuffer,
     pub head_weights: CuteafdDeviceBuffer,
+    /// Decoded BF16 query [rows,32,128] in the dead projection buffer; valid
+    /// only when `V41_INDEX_Q_BF16` wrote it during `index_query_prepare`.
+    pub q_bf16: CuteafdDeviceBuffer,
 }
 pub(crate) struct IndexQueryOutput<'a> {
     origin: Option<QueryBinding>,
@@ -189,12 +257,13 @@ pub(crate) struct IndexQueryOutput<'a> {
     pub packed: CuteafdDeviceBuffer,
     pub scales: CuteafdDeviceBuffer,
     pub head_weights: CuteafdDeviceBuffer,
+    pub q_bf16: CuteafdDeviceBuffer,
     _owner: PhantomData<&'a ()>,
 }
 impl IndexQueryOutput<'_> {
     pub(crate) fn geometry(&self) -> IndexQueryGeometry {
         IndexQueryGeometry { layer: self.layer, packed: self.packed, scales: self.scales,
-            head_weights: self.head_weights }
+            head_weights: self.head_weights, q_bf16: self.q_bf16 }
     }
     pub fn origin(&self) -> Option<QueryBinding> {
         self.origin
@@ -247,7 +316,8 @@ impl IndexQueryWave<'_, '_> {
         Ok(IndexQueryGeometry { layer: self.weights.layer,
             packed: sized(self.storage.packed.buffer, 2048),
             scales: sized(self.storage.scales.buffer, 128),
-            head_weights: sized(self.storage.head_weights.buffer, 64) })
+            head_weights: sized(self.storage.head_weights.buffer, 64),
+            q_bf16: sized(self.storage.projected.buffer, 8192) })
     }
     #[cfg(test)]
     pub(super) fn scratch_stream(&self) -> *mut std::ffi::c_void { self.storage.stream.raw }
@@ -330,6 +400,11 @@ impl IndexQueryWave<'_, '_> {
                 rows as usize,
                 self.storage.stream.raw,
             )?;
+            let q_bf16 = if index_q_bf16_enabled() {
+                Some(self.storage.projected.buffer)
+            } else {
+                None
+            };
             self.storage.dense.query_prepare(
                 self.storage.projected.buffer,
                 self.storage.frequencies.buffer,
@@ -337,6 +412,7 @@ impl IndexQueryWave<'_, '_> {
                 self.storage.packed.buffer,
                 self.storage.scales.buffer,
                 self.storage.head_weights.buffer,
+                q_bf16,
                 rows as usize,
                 self.storage.stream.raw,
             )?;
@@ -385,7 +461,9 @@ impl IndexQueryWave<'_, '_> {
         self.storage.stream.require_complete()?;
         // SAFETY: capture records only owned addresses and the rebound weight
         // owner, without executing or publishing a query/proposal snapshot.
-        unsafe { self.capture_ready(rows) }
+        let captured = unsafe { self.capture_ready(rows) };
+        let drained = self.storage.stream.synchronize();
+        captured.and(drained)
     }
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
         let Some(mut ticket) = self.graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.hidden.buffer.device_id, rows), None) else {
@@ -507,7 +585,11 @@ impl IndexQueryWave<'_, '_> {
         self.pending = Some((rows, binding, !self.window.is_windowed() && graph.is_none() && super::graph_policy::captures_shape(rows)
             && !crate::shared::decode_graph::census::eager("layer_row")));
         let result = (|| -> Result<()> { unsafe {
-            crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
+            if super::graph_policy::index_fork_enabled() {
+                crate::shared::memory::chain::join_fork(self.storage.stream.library, self.storage.stream.raw)?;
+            } else {
+                crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
+            }
             self.acquire_scratch()?;
             for (dst, src) in [(self.storage.qr.buffer, query.normalized_rank),
                 (self.storage.hidden.buffer, query.hidden), (self.storage.positions.buffer, query.positions)] {
@@ -559,6 +641,7 @@ impl IndexQueryWave<'_, '_> {
             packed: sized(self.storage.packed.buffer, 2048),
             scales: sized(self.storage.scales.buffer, 128),
             head_weights: sized(self.storage.head_weights.buffer, 64),
+            q_bf16: sized(self.storage.projected.buffer, 8192),
             _owner: PhantomData,
         })
     }

@@ -1121,6 +1121,10 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     self.router.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     if !decode { continue; }
+                    if let Some(shared) = &mut self.shared {
+                        shared.capture_startup(rows as u32)?;
+                        crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    }
                     // SAFETY: only host phase is armed; sparse capture records
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }
@@ -1508,6 +1512,11 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         );
         self.query.output()
     }
+    /// Merge a split index-producer query head into the chain head; no-op
+    /// otherwise. Boundary producers with no attention call this directly.
+    pub(crate) unsafe fn finalize_query_head(&self) -> Result<()> {
+        unsafe { self.query.finalize_fork_head() }
+    }
     /// # Safety
     /// Request windows, sources, selected rows and sink obey the sparse attention
     /// owner's matching-layer and completed-producer contract. The returned FFN
@@ -1520,6 +1529,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     ) -> Result<LaneFfn<'_, 'w, 'a>> {
         ensure!(self.tp2_output.is_none(),"TP2 output requires cooperative attention completion");
         self.enter(Phase::Query)?;
+        unsafe { self.query.finalize_fork_head()?; }
         let query = self.query.output()?;
         let timing = std::time::Instant::now();
         let binding = query.binding()?;
@@ -1579,6 +1589,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                 None=>unsafe { self.enqueue_attention_cached_ffn(sink,cache,None) } };
         }
         self.enter(Phase::Query)?;
+        unsafe { self.query.finalize_fork_head()?; }
         // The first two layers use only SWA and never produce an index selection.
         let selection=if self.layer>=2 {
             Some(index.context("attention index lane missing")?.output(self.layer,cache)?)
@@ -1593,6 +1604,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         cache:&crate::families::deepseek_v41::v41_backbone_cache::CacheAttention<'_>,selection:Option<&IndexSelectionOutput<'_>>)
         ->Result<PendingLaneFfn<'_,'w,'a>> {
         ensure!(selection.is_some() == (self.layer >= 2), "attention index selection presence differs");
+        unsafe { self.query.finalize_fork_head()?; }
         let requests = cache.attention_requests();
         let query = self.query.output()?;
         let binding = query.binding()?;

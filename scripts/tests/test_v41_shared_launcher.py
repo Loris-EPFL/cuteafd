@@ -417,6 +417,306 @@ def test_v41_fp8_head_key_reaches_planner_and_coordinator(tmp_root, monkeypatch,
         assert "CUTEAFD_V41_FP8_HEAD" not in parse_run(worker["argv"])["env"]
 
 
+@pytest.mark.parametrize("value", [None, "off", "on", "yes"])
+def test_v41_index_fork_key_reaches_only_the_coordinator(tmp_root, monkeypatch, value) -> None:
+    """V41_INDEX_FORK=on|off sets the coordinator engine env; unset passes nothing
+    (the engine default, off); other spellings fail before any container."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        if value is not None:
+            config.write_text(config.read_text() + f"V41_INDEX_FORK={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    if value == "yes":
+        with pytest.raises(RuntimeError, match=r"V41_INDEX_FORK must be on or off"):
+            capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        return
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    coordinator = parse_run(result["containers"][0]["argv"])["env"]
+    if value is None:
+        assert "V41_INDEX_FORK" not in coordinator
+    else:
+        assert coordinator["V41_INDEX_FORK"] == value
+        assert result["containers"][0]["argv"].count(f"V41_INDEX_FORK={value}") == 1
+    assert not any("V41_INDEX_FORK" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert "V41_INDEX_FORK" not in parse_run(worker["argv"])["env"]
+
+
+@pytest.mark.parametrize("suffix,max_value", [
+    (None, None), ("off", None), ("on", "12"), ("on", "64"),
+])
+def test_draft_copy_keys_reach_only_the_coordinator(tmp_root, monkeypatch, suffix, max_value) -> None:
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_keys(name, directory):
+        config = original(name, directory)
+        text = config.read_text()
+        if suffix is not None:
+            text += f"DRAFT_COPY_SUFFIX={suffix}\n"
+        if max_value is not None:
+            text += f"DRAFT_COPY_MAX={max_value}\n"
+        config.write_text(text)
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_keys)
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    command = parse_run(result["containers"][0]["argv"])["command"]
+    assert command.count("--draft-copy-suffix") == (suffix is not None)
+    if suffix is not None:
+        assert command[command.index("--draft-copy-suffix") + 1] == suffix
+    assert command.count("--draft-copy-max") == (max_value is not None)
+    if max_value is not None:
+        assert command[command.index("--draft-copy-max") + 1] == max_value
+    assert not any("--draft-copy-" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert not any("--draft-copy-" in arg for arg in parse_run(worker["argv"])["command"])
+
+
+@pytest.mark.parametrize("line,message", [
+    ("DRAFT_COPY_SUFFIX=yes", "DRAFT_COPY_SUFFIX must be off or on"),
+    ("DRAFT_COPY_MAX=0", "DRAFT_COPY_MAX must be an integer in 1..64"),
+    ("DRAFT_COPY_MAX=65", "DRAFT_COPY_MAX must be an integer in 1..64"),
+])
+def test_draft_copy_keys_reject_bad_values(tmp_root, monkeypatch, line, message) -> None:
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        config.write_text(config.read_text() + f"{line}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    with pytest.raises(RuntimeError, match=message):
+        capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+
+
+@pytest.mark.parametrize("union,fixed", [
+    (None, None), ("off", None), ("on", "0.75"),
+])
+def test_draft_union_keys_reach_only_the_coordinator(tmp_root, monkeypatch, union, fixed) -> None:
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_keys(name, directory):
+        config = original(name, directory)
+        text = config.read_text()
+        if union is not None:
+            text += f"DRAFT_VERIFY_PRICING=on\nDRAFT_UNION_PRICING={union}\n"
+        if fixed is not None:
+            text += f"DRAFT_ROW_FIXED_MS={fixed}\n"
+        config.write_text(text)
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_keys)
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    command = parse_run(result["containers"][0]["argv"])["command"]
+    assert command.count("--draft-union-pricing") == (union == "on")
+    if union == "on":
+        assert command[command.index("--draft-union-pricing") + 1] == "on"
+    assert command.count("--draft-row-fixed-ms") == (fixed is not None)
+    if fixed is not None:
+        assert command[command.index("--draft-row-fixed-ms") + 1] == fixed
+    assert not any("--draft-union-pricing" in arg or "--draft-row-fixed-ms" in arg
+                   for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert not any("--draft-union-pricing" in arg or "--draft-row-fixed-ms" in arg
+                       for arg in parse_run(worker["argv"])["command"])
+
+
+@pytest.mark.parametrize("lines,message", [
+    (["DRAFT_UNION_PRICING=yes"], "DRAFT_UNION_PRICING must be off or on"),
+    (["DRAFT_UNION_PRICING=on"], "DRAFT_UNION_PRICING=on requires DRAFT_VERIFY_PRICING=on"),
+    (["DRAFT_VERIFY_PRICING=on", "DRAFT_UNION_PRICING=on", "DRAFT_ROW_FIXED_MS=2.0"],
+     "DRAFT_ROW_FIXED_MS must be below DRAFT_ROW_MS when DRAFT_UNION_PRICING=on"),
+    (["DRAFT_ROW_FIXED_MS=-0.1"], "DRAFT_ROW_FIXED_MS must be a number in \\[0, 10\\]"),
+    (["DRAFT_ROW_FIXED_MS=10.1"], "DRAFT_ROW_FIXED_MS must be a number in \\[0, 10\\]"),
+])
+def test_draft_union_keys_reject_bad_values(tmp_root, monkeypatch, lines, message) -> None:
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_keys(name, directory):
+        config = original(name, directory)
+        config.write_text(config.read_text() + "".join(f"{line}\n" for line in lines))
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_keys)
+    with pytest.raises(RuntimeError, match=message):
+        capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+
+
+@pytest.mark.parametrize("value", [None, "off", "on", "yes"])
+def test_v41_pad_rows_key_reaches_only_the_coordinator(tmp_root, monkeypatch, value) -> None:
+    """V41_PAD_ROWS=on|off sets the coordinator engine env; unset passes nothing
+    (the engine default, off); other spellings fail before any container."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        if value is not None:
+            config.write_text(config.read_text() + f"V41_PAD_ROWS={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    if value == "yes":
+        with pytest.raises(RuntimeError, match=r"V41_PAD_ROWS must be on or off"):
+            capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        return
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    coordinator = parse_run(result["containers"][0]["argv"])["env"]
+    if value is None:
+        assert "V41_PAD_ROWS" not in coordinator
+    else:
+        assert coordinator["V41_PAD_ROWS"] == value
+        assert result["containers"][0]["argv"].count(f"V41_PAD_ROWS={value}") == 1
+    assert not any("V41_PAD_ROWS" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert "V41_PAD_ROWS" not in parse_run(worker["argv"])["env"]
+
+
+@pytest.mark.parametrize("value", [None, "off", "on", "force", "yes"])
+def test_v41_lane_stagger_key_reaches_only_the_coordinator(tmp_root, monkeypatch, value) -> None:
+    """V41_LANE_STAGGER=on|off|force sets the coordinator engine env; unset
+    passes nothing (the engine default, off); other spellings fail before any container."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        if value is not None:
+            config.write_text(config.read_text() + f"V41_LANE_STAGGER={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    if value == "yes":
+        with pytest.raises(RuntimeError, match=r"V41_LANE_STAGGER must be on, off or force"):
+            capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        return
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    coordinator = parse_run(result["containers"][0]["argv"])["env"]
+    if value is None:
+        assert "V41_LANE_STAGGER" not in coordinator
+    else:
+        assert coordinator["V41_LANE_STAGGER"] == value
+        assert result["containers"][0]["argv"].count(f"V41_LANE_STAGGER={value}") == 1
+    assert not any("V41_LANE_STAGGER" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert "V41_LANE_STAGGER" not in parse_run(worker["argv"])["env"]
+
+
+@pytest.mark.parametrize("value", [None, "2", "4", "4096", "0", "4097", "two"])
+def test_v41_lane_stagger_min_active_validates_and_reaches_only_the_coordinator(
+    tmp_root, monkeypatch, value
+) -> None:
+    """V41_LANE_STAGGER_MIN_ACTIVE accepts 1..4096 coordinator-only and fails
+    before any container on other spellings or out-of-range values."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        if value is not None:
+            config.write_text(config.read_text() + f"V41_LANE_STAGGER_MIN_ACTIVE={value}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    if value in ("0", "4097", "two"):
+        with pytest.raises(RuntimeError, match=r"V41_LANE_STAGGER_MIN_ACTIVE must be an integer in 1\.\.4096"):
+            capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        return
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    coordinator = parse_run(result["containers"][0]["argv"])["env"]
+    if value is None:
+        assert "V41_LANE_STAGGER_MIN_ACTIVE" not in coordinator
+    else:
+        assert coordinator["V41_LANE_STAGGER_MIN_ACTIVE"] == value
+        assert result["containers"][0]["argv"].count(f"V41_LANE_STAGGER_MIN_ACTIVE={value}") == 1
+    assert not any("V41_LANE_STAGGER_MIN_ACTIVE" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert "V41_LANE_STAGGER_MIN_ACTIVE" not in parse_run(worker["argv"])["env"]
+
+
+def test_v41_lane_stagger_changes_the_release_fingerprint(tmp_root, monkeypatch) -> None:
+    """The V4.1 release fingerprint includes the lane-stagger launch settings."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+    baseline = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    before = parse_run(baseline["containers"][0]["argv"])["env"]["CUTEAFD_RELEASE_CONFIG_SHA256"]
+
+    def with_key(name, directory):
+        config = original(name, directory)
+        config.write_text(config.read_text() + "V41_LANE_STAGGER=on\nV41_LANE_STAGGER_MIN_ACTIVE=2\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_key)
+    armed = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    after = parse_run(armed["containers"][0]["argv"])["env"]["CUTEAFD_RELEASE_CONFIG_SHA256"]
+    assert after != before
+
+
+@pytest.mark.parametrize("key,values,bad", [
+    ("V41_INDEX_Q_BF16", ("off", "on"), "yes"),
+    ("V41_INDEX_SCORE_ROWS", ("off", "1", "2", "4", "8", "auto"), "3"),
+    ("V41_INDEX_TOPK", ("cub", "radix"), "fused"),
+    ("V41_INDEX_BLOCKS", ("cub", "fused"), "radix"),
+    ("V41_INDEX_IMPLICIT_POS", ("off", "on"), "yes"),
+    ("V41_INDEX_PARTIAL_TILE", ("off", "on"), "yes"),
+    ("V41_INDEX_ROW_BOUND", ("off", "on"), "yes"),
+])
+def test_v41_index_select_key_reaches_only_the_coordinator(
+    tmp_root, monkeypatch, key, values, bad
+) -> None:
+    """IdxSelect keys forward valid values to the coordinator engine env only;
+    unset passes nothing (engine default); bad spellings fail before launch."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+    for value in (None, *values):
+        def with_key(name, directory, value=value):
+            config = original(name, directory)
+            if value is not None:
+                config.write_text(config.read_text() + f"{key}={value}\n")
+            return config
+
+        monkeypatch.setattr(capture_module, "example_config", with_key)
+        result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        coordinator = parse_run(result["containers"][0]["argv"])["env"]
+        if value is None:
+            assert key not in coordinator
+        else:
+            assert coordinator[key] == value
+            assert result["containers"][0]["argv"].count(f"{key}={value}") == 1
+        assert not any(key in arg for plan in result["plans"] for arg in plan)
+        for worker in result["containers"][1:]:
+            assert key not in parse_run(worker["argv"])["env"]
+
+    def with_bad(name, directory):
+        config = original(name, directory)
+        config.write_text(config.read_text() + f"{key}={bad}\n")
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_bad)
+    with pytest.raises(RuntimeError, match=rf"{key} must be "):
+        capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+
+
 @pytest.mark.parametrize("value", [None, "LAZY", "EAGER", "eager"])
 def test_v41_module_loading_key_reaches_only_the_coordinator(tmp_root, monkeypatch, value) -> None:
     """CUDA_MODULE_LOADING=LAZY|EAGER sets the coordinator's CUDA_MODULE_LOADING; unset

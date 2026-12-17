@@ -212,6 +212,7 @@ mod tests {
             request_id,
             position,
             kind: cuteafd_transport::ExpertV2SourceKind::MtpVerify,
+            padded: false,
         }
     }
     #[test]

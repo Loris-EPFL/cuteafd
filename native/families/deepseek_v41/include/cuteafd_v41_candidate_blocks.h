@@ -11,6 +11,13 @@ extern "C" {
 // Scores are finite or -inf. NaNs are ignored. Outputs are disjoint from inputs.
 int32_t cuteafd_v41_candidate_block_max(const float* scores,const uint64_t* first,
     const uint64_t* lengths,float* maxima,uint64_t* ids,int32_t queries,int32_t width,void* stream);
+// Extended block max. flags bit0: use scalar begin instead of first[row]
+// (first may be null); bit1: partial tile count from device max_length at
+// lengths[queries] (requires bit0), grid covers ceil(clamp(max_length-begin,
+// 0,width)/8) blocks but maxima/ids keep the full row stride ceil(width/8).
+int32_t cuteafd_v41_candidate_block_max_ex(const float* scores,const uint64_t* first,
+    const uint64_t* lengths,float* maxima,uint64_t* ids,int32_t queries,int32_t width,
+    uint64_t begin,uint32_t flags,void* stream);
 // Sorted I32 selected blocks [queries,2048], U64 causal lengths [queries] ->
 // U64 logical row candidates [queries,16384]. Unreachable/invalid rows use MAX.
 int32_t cuteafd_v41_candidate_expand(const int32_t* blocks,const uint64_t* lengths,

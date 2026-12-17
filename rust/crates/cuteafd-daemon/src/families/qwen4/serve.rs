@@ -152,7 +152,7 @@ fn console_layout(args: &ServeArgs, model: &str, drafts: Drafts, eos: &[u32]) ->
     layout.speculator = match drafts {
         Drafts::None => None,
         Drafts::Neural { depth } => Some(console::Speculator { name: "MTP".into(), positions: depth,
-            policy: args.draft_length.label(depth) }),
+            policy: args.draft_length.label(depth, cuteafd_core::HeadScore::None) }),
     };
     layout.steps = vec![
         StepGroup::new("Decode step", "host clock", &[("round.cycle", "step", Target),

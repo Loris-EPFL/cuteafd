@@ -61,6 +61,42 @@ thread_local! {
     static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
+/// Test-only dependency trace for the fork ordering unit test.
+#[cfg(test)]
+pub(crate) mod fork_trace {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Op {
+        Wait { stream: usize, event: usize },
+        Record { event: usize, stream: usize },
+        Work { stream: usize, name: &'static str },
+    }
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+    }
+    pub(crate) fn start() {
+        LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+    }
+    pub(crate) fn take() -> Vec<Op> {
+        LOG.with(|log| log.borrow_mut().take().unwrap_or_default())
+    }
+    fn push(op: Op) {
+        LOG.with(|log| if let Some(log) = log.borrow_mut().as_mut() { log.push(op); });
+    }
+    pub(crate) fn wait(stream: *mut c_void, event: *mut c_void) {
+        push(Op::Wait { stream: stream as usize, event: event as usize });
+    }
+    pub(crate) fn record(event: *mut c_void, stream: *mut c_void) {
+        push(Op::Record { event: event as usize, stream: stream as usize });
+    }
+    pub(crate) fn work(stream: *mut c_void, name: &'static str) {
+        push(Op::Work { stream: stream as usize, name });
+    }
+}
+
 /// Ordering events for one pass owner, one per participating device.
 pub(crate) struct StageChain<'a> {
     library: &'a NativeLibrary,
@@ -382,6 +418,8 @@ pub(crate) unsafe fn join(library: &NativeLibrary, stream: *mut c_void) -> Resul
     // A full join ends any fork window: later stages see the whole chain.
     current.fork.set(None);
     let Some(head) = current.head.get() else { return Ok(()) };
+    #[cfg(test)]
+    fork_trace::wait(stream, current.events[head].1);
     // Cross-device event waits are permitted; the event lives on its own device.
     unsafe { library.cuda_stream_wait_event(stream, current.events[head].1) }
 }
@@ -395,6 +433,8 @@ pub(crate) unsafe fn mark_fork(library: &NativeLibrary, stream: *mut c_void) -> 
     let Some(current) = current() else { return Ok(()) };
     let device = library.cuda_get_device()?;
     let Some(index) = current.forks.iter().position(|&(d, _)| d == device) else { return Ok(()) };
+    #[cfg(test)]
+    fork_trace::record(current.forks[index].1, stream);
     unsafe { library.cuda_event_record(current.forks[index].1, stream)?; }
     current.fork.set(Some(index));
     Ok(())
@@ -408,7 +448,11 @@ pub(crate) unsafe fn mark_fork(library: &NativeLibrary, stream: *mut c_void) -> 
 pub(crate) unsafe fn join_fork(library: &NativeLibrary, stream: *mut c_void) -> Result<()> {
     let Some(current) = current() else { return Ok(()) };
     match current.fork.get() {
-        Some(fork) => unsafe { library.cuda_stream_wait_event(stream, current.forks[fork].1) },
+        Some(fork) => {
+            #[cfg(test)]
+            fork_trace::wait(stream, current.forks[fork].1);
+            unsafe { library.cuda_stream_wait_event(stream, current.forks[fork].1) }
+        }
         None => unsafe { join(library, stream) },
     }
 }
@@ -427,8 +471,12 @@ pub(crate) unsafe fn finish(library: &NativeLibrary, stream: *mut c_void) -> Res
     // Merge: the stream first waits for the previous head, so parallel branches
     // (window, compressor, index projection) all precede the new head.
     if let Some(head) = current.head.get() {
+        #[cfg(test)]
+        fork_trace::wait(stream, current.events[head].1);
         unsafe { library.cuda_stream_wait_event(stream, current.events[head].1)?; }
     }
+    #[cfg(test)]
+    fork_trace::record(current.events[index].1, stream);
     unsafe { library.cuda_event_record(current.events[index].1, stream)?; }
     current.head.set(Some(index));
     Ok(())
@@ -874,6 +922,96 @@ mod tests {
         assert!(!body.contains("cuda_stream_query"), "fence_wait must not poll cuda_stream_query");
         assert!(!body.contains("yield_now"), "fence_wait must not spin with yield_now");
         assert!(body.contains("BlockingEventWaiter"));
+        Ok(())
+    }
+
+    /// F6: a two-stage query (rank fork + deferred head) places index query on
+    /// the rank event only, selection on the index/window/compressor chain, and
+    /// merges both the head piece and selection before attention joins.
+    #[test]
+    fn index_fork_dependency_edges_merge_query_head_before_attention() -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let query = Stream::new(device)?;
+        let window = Stream::new(device)?;
+        let compressor = Stream::new(device)?;
+        let index = Stream::new(device)?;
+        let selection = Stream::new(device)?;
+        let attention = Stream::new(device)?;
+        let chain = StageChain::new(&library)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        fork_trace::start();
+        let queued = runtime.block_on(chain.handle().scope(async {
+            // SAFETY: streams and library live through the scope and drain.
+            unsafe {
+                join(&library, query.raw)?;
+                // Rank piece (q_a + norm1280), then the fork and early head.
+                fork_trace::work(query.raw, "query_rank");
+                mark_fork(&library, query.raw)?;
+                finish(&library, query.raw)?;
+                // Head piece (q_b + rope) is queued after the early chain head.
+                fork_trace::work(query.raw, "query_head");
+                join_fork(&library, window.raw)?;
+                fork_trace::work(window.raw, "window");
+                finish(&library, window.raw)?;
+                join_fork(&library, compressor.raw)?;
+                fork_trace::work(compressor.raw, "compressor");
+                finish(&library, compressor.raw)?;
+                join_fork(&library, index.raw)?;
+                fork_trace::work(index.raw, "index_query");
+                finish(&library, index.raw)?;
+                // Selection joins the chain head (index/window/compressor), not
+                // the still-deferred query head piece.
+                join(&library, selection.raw)?;
+                fork_trace::work(selection.raw, "selection");
+                finish(&library, selection.raw)?;
+                // Attention stage merges the deferred head piece after selection.
+                finish(&library, query.raw)?;
+                join(&library, attention.raw)?;
+                fork_trace::work(attention.raw, "attention");
+                finish(&library, attention.raw)
+            }
+        }));
+        let log = fork_trace::take();
+        queued?;
+        chain.drain()?;
+        let mut streams: BTreeMap<usize, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut events: BTreeMap<usize, BTreeSet<&'static str>> = BTreeMap::new();
+        let mut works: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
+        for op in log {
+            match op {
+                fork_trace::Op::Wait { stream, event } => {
+                    let deps = events.get(&event).cloned()
+                        .ok_or_else(|| anyhow::anyhow!("deadlock: stream waits an unrecorded event"))?;
+                    streams.entry(stream).or_default().extend(deps);
+                }
+                fork_trace::Op::Record { event, stream } => {
+                    let snapshot = streams.entry(stream).or_default().clone();
+                    events.insert(event, snapshot);
+                }
+                fork_trace::Op::Work { stream, name } => {
+                    let deps = streams.entry(stream).or_default().clone();
+                    assert!(!deps.contains(name), "work {name} depends on itself");
+                    works.insert(name, deps);
+                    streams.get_mut(&stream).unwrap().insert(name);
+                }
+            }
+        }
+        let deps = |name: &str| works.get(name).unwrap_or_else(|| panic!("missing work {name}")).clone();
+        assert_eq!(deps("index_query"), BTreeSet::from(["query_rank"]),
+            "index query must depend only on the rank event");
+        assert_eq!(deps("window"), BTreeSet::from(["query_rank"]));
+        assert_eq!(deps("compressor"), BTreeSet::from(["query_rank"]));
+        assert!(deps("selection").contains("index_query"));
+        assert!(deps("selection").contains("compressor"));
+        assert!(!deps("selection").contains("query_head"),
+            "selection must overlap the query head piece");
+        let attention = deps("attention");
+        assert!(attention.contains("query_head"), "attention must wait for rotated query");
+        assert!(attention.contains("selection"), "attention must wait for selection");
+        assert!(attention.contains("index_query"));
         Ok(())
     }
 

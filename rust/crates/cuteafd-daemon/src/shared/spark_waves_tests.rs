@@ -539,7 +539,7 @@ fn worker_census_marks_busy_and_missing_backend_unclassified() -> Result<()> {
 }
 
 fn job(sequence: u32, slot: usize, consumed: u32) -> Job {
-    Job { sequence, slot, rows: 1, payload_bytes: 64, consumed: vec![(slot, consumed)], slice: (slot * 64, 64),
+    Job { sequence, slot, rows: 1, payload_bytes: 64, gated: false, consumed: vec![(slot, consumed)], slice: (slot * 64, 64),
         release: consumed + 1, sent: Instant::now(), reuse_seen: None, staged_seen: None,
         source: Source::Staged { layout: RouteStaging::new(1, 8, 16).unwrap(), combined_reply: false,
             build: Box::new(|_, _| anyhow::bail!("the fake posts without building")) } }
@@ -1010,7 +1010,7 @@ fn gpu_exchange_queues_a_step_ahead_and_lands_byte_exact() -> Result<()> {
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(slots, max_rows)?;
         let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0 };
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
-        let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone())?;
+        let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone(), None)?;
         let _ = words.set(exchange.words());
         let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
         let ids = DeviceAllocation::new(&library, max_rows * topk * 4, crate::shared::memory::TEST)?;
@@ -1132,7 +1132,7 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
         geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0 };
     let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
     let layout = RouteStaging::new(rows, 6, row_bytes)?;
-    let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage)?;
+    let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage, None)?;
     let binding = exchange.reduction(0)?;
     assert!(binding.fused.is_some(), "decode format is bound before any host-observed wave");
     let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
@@ -1212,7 +1212,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let reducer = storage.reply_reduce.as_ref().map(std::rc::Rc::as_ptr);
     assert_eq!(reducer.is_some(), compressed);
     assert!(owner.exchange_storage(&intake).is_err(), "live exchange storage must not be reset");
-    let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage)?;
+    let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage, None)?;
     let _ = words.set(exchange.words());
     let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
     let ids = DeviceAllocation::new(&library, rows * topk * 4, crate::shared::memory::TEST)?;
@@ -1417,8 +1417,8 @@ fn built_job(sequence: u32, slot: usize, rows: usize, uses: &[u32], fences: Vec<
         Vec::new(), Vec::new(), bytes::Bytes::new()).unwrap();
     // The fake ring sizes each reply by the request's rows.
     request.header.row_count = rows as u32;
-    Job { sequence, slot, rows, payload_bytes: rows * 16, source: Source::Built(request), consumed: fences, slice: (0, rows * 16),
-        release: uses[slot] + 1, sent: Instant::now(), reuse_seen: None, staged_seen: None }
+    Job { sequence, slot, rows, payload_bytes: rows * 16, source: Source::Built(request), gated: false, consumed: fences,
+        slice: (0, rows * 16), release: uses[slot] + 1, sent: Instant::now(), reuse_seen: None, staged_seen: None }
 }
 
 #[test]
@@ -1687,7 +1687,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
         let stagger = Arc::new(AtomicUsize::new(0));
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, StaggerSwitch { echo, stagger: stagger.clone() }, Vec::new(),
-            arenas, false, storage.clone())?;
+            arenas, false, storage.clone(), None)?;
         let _ = words.set(exchange.words());
         let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
         let ids = DeviceAllocation::new(&library, rows * topk * 4, crate::shared::memory::TEST)?;
@@ -2239,5 +2239,449 @@ fn fp32_rank_plane_order_and_final_destination_cover_every_spark_world() -> Resu
         })?;
         assert_eq!(sequence.borrow()[SUM], (0..ranks).collect::<Vec<_>>());
     }
+    Ok(())
+}
+struct PhaseShared {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    order: Mutex<Vec<(u8, u32)>>,
+}
+impl PhaseShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { active: AtomicUsize::new(0), max_active: AtomicUsize::new(0), order: Mutex::new(Vec::new()) })
+    }
+    fn active(&self) -> usize { self.active.load(Ordering::Acquire) }
+    fn max_active(&self) -> usize { self.max_active.load(Ordering::Acquire) }
+    fn order(&self) -> Vec<(u8, u32)> { self.order.lock().unwrap().clone() }
+}
+
+struct PhaseWorld {
+    words: Vec<AtomicU32>,
+    slots: usize,
+    posted: Mutex<Vec<(u32, usize)>>,
+    occupied: Mutex<Vec<Option<u32>>>,
+    release_poll: AtomicBool,
+    fail_post: AtomicBool,
+    fail_poll: AtomicBool,
+    staged_reads: AtomicU32,
+    polls: AtomicUsize,
+    stats: exchange_stats::ExchangeStats,
+    shared: Arc<PhaseShared>,
+}
+impl PhaseWorld {
+    fn new(slots: usize, shared: Arc<PhaseShared>) -> Arc<Self> {
+        Arc::new(Self {
+            words: (0..Counter::words(slots)).map(|_| AtomicU32::new(0)).collect(), slots,
+            posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]),
+            release_poll: AtomicBool::new(false), fail_post: AtomicBool::new(false), fail_poll: AtomicBool::new(false),
+            staged_reads: AtomicU32::new(0), polls: AtomicUsize::new(0), stats: exchange_stats::ExchangeStats::new(),
+            shared,
+        })
+    }
+    fn load(&self, counter: Counter) -> u32 { self.words[counter.index(self.slots)].load(Ordering::Acquire) }
+    fn store(&self, counter: Counter, value: u32) { self.words[counter.index(self.slots)].store(value, Ordering::Release) }
+    fn posted_count(&self) -> usize { self.posted.lock().unwrap().len() }
+    fn release(&self) { self.release_poll.store(true, Ordering::Release); }
+    fn fail_poll(&self) { self.fail_poll.store(true, Ordering::Release); }
+    fn staged_reads(&self) -> u32 { self.staged_reads.load(Ordering::Acquire) }
+}
+
+struct PhaseFake { lane: u8, world: Arc<PhaseWorld> }
+struct PhaseWave { slot: usize, active: bool, shared: Arc<PhaseShared> }
+impl Drop for PhaseWave {
+    fn drop(&mut self) {
+        if self.active {
+            let previous = self.shared.active.fetch_sub(1, Ordering::AcqRel);
+            assert!(previous > 0, "phase active count underflow on drop");
+        }
+    }
+}
+impl Backend for PhaseFake {
+    type Wave = PhaseWave;
+    fn counter(&self, counter: Counter) -> u32 {
+        let value = self.world.load(counter);
+        if matches!(counter, Counter::Staged(_)) { self.world.staged_reads.store(value, Ordering::Release); }
+        value
+    }
+    fn post(&mut self, job: Job) -> Result<(PhaseWave, PostPhases)> {
+        if self.world.fail_post.load(Ordering::Acquire) { anyhow::bail!("injected phase post failure"); }
+        if matches!(&job.source, Source::Staged { .. }) {
+            ensure!(reached(self.world.load(Counter::Staged(job.slot)), job.sequence), "phase job posted before staged");
+        }
+        ensure!(job.consumed.iter().all(|&(slot, uses)| reached(self.world.load(Counter::Consumed(slot)), uses)),
+            "phase job posted before its consumed fence");
+        let mut occupied = self.world.occupied.lock().unwrap();
+        ensure!(occupied[job.slot].is_none(), "slot {} reposted before its wave landed", job.slot);
+        let active = self.world.shared.active.fetch_add(1, Ordering::AcqRel) + 1;
+        self.world.shared.max_active.fetch_max(active, Ordering::AcqRel);
+        self.world.shared.order.lock().unwrap().push((self.lane, job.sequence));
+        self.world.posted.lock().unwrap().push((job.sequence, job.slot));
+        occupied[job.slot] = Some(job.sequence);
+        Ok((PhaseWave { slot: job.slot, active: true,
+            shared: self.world.shared.clone() }, PostPhases::default()))
+    }
+    fn poll(&mut self, wave: &mut PhaseWave, _info: &WaveInfo, first_reply: &mut Option<Instant>) -> Result<bool> {
+        self.world.polls.fetch_add(1, Ordering::Relaxed);
+        if self.world.fail_poll.load(Ordering::Acquire) { anyhow::bail!("injected phase poll failure"); }
+        first_reply.get_or_insert_with(Instant::now);
+        if !self.world.release_poll.load(Ordering::Acquire) { return Ok(false); }
+        self.world.occupied.lock().unwrap()[wave.slot] = None;
+        if wave.active {
+            wave.active = false;
+            let previous = wave.shared.active.fetch_sub(1, Ordering::AcqRel);
+            assert!(previous > 0, "phase active count underflow");
+        }
+        Ok(true)
+    }
+    fn stats(&self) -> &exchange_stats::ExchangeStats { &self.world.stats }
+    fn publish(&mut self, sequence: u32) {
+        if !reached(self.world.load(Counter::Landed), sequence) { self.world.store(Counter::Landed, sequence); }
+    }
+}
+
+fn phase_job(sequence: u32, slot: usize, consumed: u32) -> Job {
+    Job { gated: true, ..job(sequence, slot, consumed) }
+}
+
+fn spawn_phase_worker(world: Arc<PhaseWorld>, lane: u8, inbox: mpsc::Receiver<Command>,
+    phase: Option<PhaseHandle>, timeout: Duration) -> std::thread::JoinHandle<(Result<Stop>, Option<u32>)> {
+    let mut fake = PhaseFake { lane, world };
+    std::thread::spawn(move || super::run_worker_with_phase(&mut fake, &inbox, timeout, false, phase.as_ref(), lane))
+}
+
+fn send_phase(tx: &mpsc::Sender<Command>, command: Command) -> Result<()> {
+    tx.send(command).map_err(|_| anyhow::anyhow!("worker command channel closed"))
+}
+
+fn wait_phase(label: &str, condition: impl Fn() -> bool) -> Result<()> {
+    let started = Instant::now();
+    while !condition() {
+        ensure!(started.elapsed() < Duration::from_secs(5), "timed out waiting for {label}");
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
+#[test]
+fn phase_gate_interleaves_two_links_and_releases_permit_before_reduce() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 first post", || w0.posted_count() == 1)?;
+    ensure!(shared.active() == 1, "only lane 0 should own the first wave");
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 staging observation", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration", || gate.waiting(1))?;
+    ensure!(w1.posted_count() == 0, "lane 1 posted while lane 0 held the gate");
+    ensure!(gate.owner() == Some(0), "lane 0 should own the phase while held");
+    std::thread::sleep(Duration::from_millis(2));
+    ensure!(shared.active() == 1, "two waves posted under an enabled gate");
+    ensure!(w0.load(Counter::Consumed(0)) == 0, "reduce was already consumed in fixture");
+    w0.release();
+    wait_phase("lane 1 first post after lane 0 landed", || w1.posted_count() == 1)?;
+    ensure!(gate.owner() == Some(1) && !gate.waiting(1), "lane 1 should own the phase after acquiring");
+    ensure!(w0.load(Counter::Consumed(0)) == 0, "lane 1 posted only after lane 0's reduce was consumed");
+    ensure!(shared.max_active() == 1, "enabled phase gate allowed overlapping posts");
+    // Lane 0 queues its second wave while lane 1 holds the permit; it must wait
+    // for lane 1 to land before posting even though its reduce is free.
+    w0.store(Counter::Staged(0), 2);
+    w0.store(Counter::Consumed(0), 1);
+    send_phase(&tx0, Command::Wave(phase_job(2, 0, 1)))?;
+    wait_phase("lane 0 second staging observation", || w0.staged_reads() == 2)?;
+    wait_phase("lane 0 waiting registration", || gate.waiting(0))?;
+    std::thread::sleep(Duration::from_millis(2));
+    ensure!(w0.posted_count() == 1, "lane 0 posted its second wave while lane 1 held the gate");
+    ensure!(gate.owner() == Some(1), "lane 1 should still own the phase");
+    w1.release();
+    wait_phase("lane 0 second post", || w0.posted_count() == 2)?;
+    wait_phase("lane 1 first land", || w1.load(Counter::Landed) == 1)?;
+    wait_phase("lane 0 second land", || w0.load(Counter::Landed) == 2)?;
+    ensure!(shared.order() == vec![(0, 1), (1, 1), (0, 2)], "unexpected post order: {:?}", shared.order());
+    ensure!(shared.max_active() == 1, "enabled gate overlapped waves: max {}", shared.max_active());
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed && r1.0? == Stop::Closed, "workers did not close cleanly");
+    let s0 = w0.stats.snapshot();
+    let s1 = w1.stats.snapshot();
+    ensure!(s0["phase_acq"] == 2 && s1["phase_acq"] == 1, "phase acquire counts {:?} / {:?}", s0, s1);
+    ensure!(s0["phase_bypass"] == 0 && s1["phase_bypass"] == 0, "unexpected bypass stats");
+    ensure!(s0.get("phase_wait_ns").is_some() && s1.get("phase_wait_ns").is_some(), "phase wait stats missing");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_lets_staging_complete_while_peer_wave_is_in_flight() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 post", || w0.posted_count() == 1)?;
+    w1.store(Counter::Staged(0), 1);
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 sees staged while lane 0 is in flight", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration", || gate.waiting(1))?;
+    ensure!(w1.posted_count() == 0 && shared.active() == 1, "lane 1 posted or lane 0 was not in flight");
+    ensure!(gate.owner() == Some(0), "lane 0 should own the phase");
+    std::thread::sleep(Duration::from_millis(2));
+    ensure!(w1.staged_reads() == 1 && w1.posted_count() == 0, "lane 1 did not observe staged while gated");
+    w0.release();
+    wait_phase("lane 1 post after lane 0", || w1.posted_count() == 1)?;
+    ensure!(gate.owner() == Some(1) && !gate.waiting(1), "lane 1 should own the phase after acquiring");
+    w1.release();
+    wait_phase("lane 1 land", || w1.load(Counter::Landed) == 1)?;
+    wait_phase("lane 0 land", || w0.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed && r1.0? == Stop::Closed, "workers did not close cleanly");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_releases_permit_after_holder_poll_fails() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 post before failure", || w0.posted_count() == 1)?;
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 waiting on lane 0", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration", || gate.waiting(1))?;
+    std::thread::sleep(Duration::from_millis(2));
+    ensure!(w1.posted_count() == 0, "lane 1 posted before holder failure");
+    w0.fail_poll();
+    wait_phase("lane 1 post after lane 0 poll failure", || w1.posted_count() == 1)?;
+    ensure!(gate.owner() == Some(1) && !gate.waiting(1), "failed holder did not release the phase or clear waiting");
+    w1.release();
+    wait_phase("lane 1 land after failure release", || w1.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0.is_err(), "lane 0 should report its poll failure");
+    ensure!(r1.0? == Stop::Closed, "lane 1 should finish normally");
+    ensure!(shared.max_active() == 1, "failure both stranded and overlapped permits");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_releases_held_permit_when_holder_cancels() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 post before cancel", || w0.posted_count() == 1)?;
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 waiting on lane 0 before cancel", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration", || gate.waiting(1))?;
+    std::thread::sleep(Duration::from_millis(2));
+    send_phase(&tx0, Command::Cancel)?;
+    wait_phase("lane 1 post after lane 0 cancel", || w1.posted_count() == 1)?;
+    ensure!(shared.max_active() == 1, "cancel overlapped or stranded the permit");
+    ensure!(gate.owner() == Some(1) && !gate.waiting(1), "cancelled holder did not release the phase");
+    w1.release();
+    wait_phase("lane 1 land after cancel", || w1.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Cancelled, "lane 0 should report cancellation");
+    ensure!(r1.0? == Stop::Closed, "lane 1 should finish normally");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_cancel_while_waiting_clears_registration() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 post before waiting cancel", || w0.posted_count() == 1)?;
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 waiting before cancel", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration before cancel", || gate.waiting(1))?;
+    send_phase(&tx1, Command::Cancel)?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r1.0? == Stop::Cancelled, "waiting lane should report cancellation");
+    ensure!(w1.posted_count() == 0 && !gate.waiting(1) && gate.owner() == Some(0),
+        "waiting cancel left registration behind or disturbed holder");
+    w0.release();
+    wait_phase("lane 0 land after waiting cancel", || w0.load(Counter::Landed) == 1)?;
+    wait_phase("lane 0 phase release after waiting cancel", || gate.owner().is_none())?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed, "holder should finish normally");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_timeout_clears_waiting_without_stranding_permit() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_millis(40));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 post before timeout", || w0.posted_count() == 1)?;
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 1 waiting before timeout", || w1.staged_reads() == 1)?;
+    wait_phase("lane 1 waiting registration", || gate.waiting(1))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r1.0.is_err() && format!("{:#}", r1.0.unwrap_err()).contains("no progress"),
+        "waiting lane should time out");
+    ensure!(w1.posted_count() == 0, "timed-out lane posted while holder was live");
+    ensure!(!gate.waiting(1) && gate.owner() == Some(0), "timeout left waiting registered or released the holder");
+    w0.release();
+    wait_phase("lane 0 land after peer timeout", || w0.load(Counter::Landed) == 1)?;
+    wait_phase("lane 0 phase release after timeout", || gate.owner().is_none())?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed, "lane 0 should finish after peer timeout");
+    Ok(())
+}
+
+#[test]
+fn phase_absent_keeps_default_worker_path_and_stats_unchanged() -> Result<()> {
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, None, Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, None, Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(job(1, 0, 0)))?;
+    send_phase(&tx1, Command::Wave(job(1, 0, 0)))?;
+    wait_phase("both ungated posts", || w0.posted_count() == 1 && w1.posted_count() == 1)?;
+    ensure!(shared.max_active() == 2, "default-off path serialized independent links");
+    for world in [&w0, &w1] {
+        let snapshot = world.stats.snapshot();
+        ensure!(snapshot.get("phase_acq").is_none() && snapshot.get("phase_wait_ns").is_none()
+            && snapshot.get("phase_bypass").is_none(), "default-off stats gained phase keys");
+    }
+    w0.release();
+    w1.release();
+    wait_phase("both land", || w0.load(Counter::Landed) == 1 && w1.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed && r1.0? == Stop::Closed, "workers did not close cleanly");
+    Ok(())
+}
+
+#[test]
+fn phase_gate_disabled_bypasses_posts_and_counts_bypass() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(false);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    w1.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    send_phase(&tx1, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("both disabled-gate posts", || w0.posted_count() == 1 && w1.posted_count() == 1)?;
+    ensure!(shared.max_active() == 2, "disabled gate serialized independent links");
+    w0.release();
+    w1.release();
+    wait_phase("both disabled-gate land", || w0.load(Counter::Landed) == 1 && w1.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed && r1.0? == Stop::Closed, "workers did not close cleanly");
+    for world in [&w0, &w1] {
+        let snapshot = world.stats.snapshot();
+        ensure!(snapshot["phase_bypass"] == 1 && snapshot["phase_acq"] == 0,
+            "disabled gate bypass stats wrong: {snapshot}");
+    }
+    Ok(())
+}
+
+#[test]
+fn phase_gate_built_job_bypasses_enabled_gate_release() -> Result<()> {
+    let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+    gate.set_enabled(true);
+    let shared = PhaseShared::new();
+    let w0 = PhaseWorld::new(1, shared.clone());
+    let w1 = PhaseWorld::new(1, shared.clone());
+    w0.store(Counter::Staged(0), 1);
+    let (tx0, rx0) = mpsc::channel();
+    let (tx1, rx1) = mpsc::channel();
+    let t0 = spawn_phase_worker(w0.clone(), 0, rx0, Some(gate.clone()), Duration::from_secs(5));
+    let t1 = spawn_phase_worker(w1.clone(), 1, rx1, Some(gate.clone()), Duration::from_secs(5));
+    send_phase(&tx0, Command::Wave(phase_job(1, 0, 0)))?;
+    wait_phase("lane 0 gated post", || w0.posted_count() == 1)?;
+    send_phase(&tx1, Command::Wave(built_job(1, 0, 1, &[0], Vec::new())))?;
+    wait_phase("lane 1 built bypass post", || w1.posted_count() == 1)?;
+    ensure!(shared.max_active() == 2, "built job should bypass the enabled gate");
+    let built_snapshot = w1.stats.snapshot();
+    ensure!(built_snapshot["phase_acq"] == 0 && built_snapshot["phase_bypass"] == 0,
+        "built job should not touch phase acquire/bypass stats");
+    w0.release();
+    w1.release();
+    wait_phase("both built-gate land", || w0.load(Counter::Landed) == 1 && w1.load(Counter::Landed) == 1)?;
+    drop(tx0);
+    drop(tx1);
+    let r0 = t0.join().map_err(|_| anyhow::anyhow!("lane 0 worker panicked"))?;
+    let r1 = t1.join().map_err(|_| anyhow::anyhow!("lane 1 worker panicked"))?;
+    ensure!(r0.0? == Stop::Closed && r1.0? == Stop::Closed, "workers did not close cleanly");
     Ok(())
 }

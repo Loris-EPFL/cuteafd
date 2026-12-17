@@ -32,7 +32,7 @@
 //! under `CUTEAFD_PROFILE_DIR`.
 
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
-use crate::families::deepseek_v41::v41_backbone_router::{next_request_id, request_hidden_format, ExpertRow, RouterOutput};
+use crate::families::deepseek_v41::v41_backbone_router::{mask_padded_routes, next_request_id, request_hidden_format, ExpertRow, RouterOutput};
 use crate::shared::experts::staging::RouteStaging;
 use crate::shared::memory::{DeviceAllocation, Tag};
 use anyhow::{ensure, Context, Result};
@@ -685,7 +685,11 @@ impl<'a> LaneMerge<'a> {
             let count = union_rows;
             let layer = layer as u32;
             ensure!(id != 0 && count > 0, "merged wave request identity differs");
-            let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
+            let padded: Vec<usize> = rows.iter().chain(peer.descriptor.iter()).enumerate()
+                .filter_map(|(index, row)| row.padded.then_some(index))
+                .collect();
+            let build: crate::shared::spark_waves::BuildRequest = Box::new(move |mut routes, wire| {
+                mask_padded_routes(&mut routes, &padded)?;
                 let mut request = cuteafd_transport::ExpertProtocolV2Request::new_bytes(id, placement,
                     layer, 5120, dtype, descriptors, routes, wire)?;
                 request.header.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
@@ -1016,7 +1020,7 @@ mod tests {
             layout: RouteStaging::new(rows as usize, 6, 10240).unwrap(),
             sources: [buffer(rows); 3],
             descriptor: Rc::new((0..rows).map(|row| ExpertRow { request_id: 7 + row as u64,
-                position: row as u64, kind: ExpertV2SourceKind::Decode }).collect()),
+                position: row as u64, kind: ExpertV2SourceKind::Decode, padded: false }).collect()),
             nvfp4: false,
             placement: 1,
             router_event: std::ptr::null_mut(),

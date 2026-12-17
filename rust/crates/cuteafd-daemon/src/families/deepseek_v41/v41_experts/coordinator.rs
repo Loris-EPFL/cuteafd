@@ -190,6 +190,16 @@ impl<'a> NativeTp4Wave<'a> {
         transport: SparkExperts,
         available_bytes: usize,
     ) -> Result<Self> {
+        Self::with_phase(library, transport, available_bytes, None)
+    }
+    /// Decode link with an optional shared two-lane phase gate. `new` is the
+    /// ungated constructor; prefill links never carry a phase gate.
+    pub fn with_phase(
+        library: &'a NativeLibrary,
+        transport: SparkExperts,
+        available_bytes: usize,
+        phase: Option<(crate::shared::serve::lane_phase::PhaseHandle, u8)>,
+    ) -> Result<Self> {
         let capacity = transport.capacity();
         let world_size = transport.world_size();
         ensure!(
@@ -207,7 +217,7 @@ impl<'a> NativeTp4Wave<'a> {
         reducer.require_rank_count(world_size as u32)?;
         let timing = crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing();
         let link = V41Link::new(crate::shared::spark_intake::SparkLink::from_transport(library, transport,
-            V41_PARTIAL_ROW_BYTES as usize, crate::shared::spark_intake::IntakePreference::Probed, timing)?);
+            V41_PARTIAL_ROW_BYTES as usize, crate::shared::spark_intake::IntakePreference::Probed, timing, phase)?);
         let mut wave = Self::unlinked(library, capacity)?;
         wave.link = Some(link);
         Ok(wave)

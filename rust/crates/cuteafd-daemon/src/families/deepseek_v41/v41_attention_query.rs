@@ -191,8 +191,10 @@ impl<'a> AttentionQueryWeights<'a> {
             weights: self,
             capacity: storage.unit,
             graphs: LayerGraphs::new(self.library, super::graph_policy::max_decode_rows(), "deepseek_v41"),
+            fork_graphs: LayerGraphs::new(self.library, super::graph_policy::max_decode_rows(), "deepseek_v41"),
             window: crate::shared::memory::row_window::RowWindow::NONE,
             tp2_prefix_graphs: LayerGraphs::new(self.library, super::graph_policy::max_decode_rows(), "deepseek_v41"),
+            pending_fork_head: std::cell::Cell::new(false),
             ready: None,
             binding: None,
             tokens: Vec::new(),
@@ -287,7 +289,12 @@ pub(crate) struct AttentionQueryWave<'w, 'a> {
     capacity: u32,
     window: crate::shared::memory::row_window::RowWindow,
     graphs: LayerGraphs<'w, 'a, AttentionQueryWeights<'a>>,
+    /// Head piece (`q_b` + rope) of the split index-producer query.
+    fork_graphs: LayerGraphs<'w, 'a, AttentionQueryWeights<'a>>,
     tp2_prefix_graphs: LayerGraphs<'w, 'a, AttentionQueryWeights<'a>>,
+    /// The head piece is queued on the query stream after the early chain head;
+    /// the attention stage must merge it into the chain before joining.
+    pending_fork_head: std::cell::Cell<bool>,
     ready: Option<u32>,
     binding: Option<QueryBinding>,
     tokens: Vec<u64>,
@@ -296,12 +303,17 @@ impl<'w, 'a> AttentionQueryWave<'w, 'a> {
     pub(crate) fn visit_graph_banks(&mut self, f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn CacheAttached) -> Result<()>) -> Result<()> {
         let device = self.input().device_id;
         f(device, "v41.attention.query", false, &mut self.graphs)?;
+        // Off keeps the baseline bank ids and capture sites untouched.
+        if super::graph_policy::index_fork_enabled() {
+            f(device, "v41.attention.query.fork", false, &mut self.fork_graphs)?;
+        }
         f(device, "v41.attention.query.tp2_prefix", false, &mut self.tp2_prefix_graphs)
     }
 
     /// Reuse this lane's storage with another layer's weights. Existing output
     /// borrows must end first. Cached graphs retain their original weight owners.
     pub fn rebind(&mut self, weights: &'w AttentionQueryWeights<'a>) -> Result<()> {
+        unsafe { self.finalize_fork_head()?; }
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
@@ -353,7 +365,10 @@ impl AttentionQueryWave<'_, '_> {
     /// Releases the outputs for the next unit's writer, in any slot: call
     /// after the attention hook's last reader joined the unit's stage chain
     /// (`shared::memory::row_window::ScratchGuard`). No-op outside a chain.
-    pub(crate) fn release_scratch(&self) -> Result<()> { self.storage.guard.release() }
+    pub(crate) fn release_scratch(&self) -> Result<()> {
+        unsafe { self.finalize_fork_head()?; }
+        self.storage.guard.release()
+    }
     /// Orders this stream's next writes after the last release.
     fn acquire_scratch(&self) -> Result<()> {
         #[cfg(test)]
@@ -369,6 +384,42 @@ impl AttentionQueryWave<'_, '_> {
     }
     pub fn positions(&self) -> CuteafdDeviceBuffer {
         self.b(5)
+    }
+    /// `V41_INDEX_FORK=on`: split index-producer queries after `q_a + norm1280`
+    /// so the index query and selection overlap `q_b`/rope.
+    fn split_query(&self) -> bool {
+        !self.weights.split_query_b
+            && super::graph_policy::index_fork_enabled()
+            && super::v41_index_lane::is_producer(self.weights.layer)
+    }
+    fn graph_key(&self, rows: u32) -> (usize, u32) {
+        (self.weights.layer, rows)
+    }
+    /// Merge the deferred head piece (`q_b` + rope) into the chain head once
+    /// the index/selection stages have joined their own dependencies. Call
+    /// before attention reads `rotated` (or before releasing shared scratch).
+    pub(crate) unsafe fn finalize_fork_head(&self) -> Result<()> {
+        if !self.pending_fork_head.get() { return Ok(()); }
+        let library = self.storage.stream.library;
+        let stream = self.storage.stream.raw;
+        let result = (|| -> Result<()> {
+            // Bind the stream's device: `finish` selects the chain event with the
+            // current CUDA device, and an unchained drain must not record a head
+            // into an unrelated chain that may be active on this thread.
+            let device = self.input().device_id;
+            let previous = library.cuda_get_device()?;
+            let switched = previous != device;
+            if switched { library.cuda_set_device(device)?; }
+            let merged = if crate::shared::memory::chain::active() {
+                unsafe { crate::shared::memory::chain::finish(library, stream) }
+            } else {
+                unsafe { library.cuda_stream_synchronize(stream) }
+            };
+            let restored = if switched { library.cuda_set_device(previous) } else { Ok(()) };
+            merged.and(restored)
+        })();
+        if result.is_ok() { self.pending_fork_head.set(false); }
+        result
     }
     fn synchronize(&self) -> Result<()> {
         unsafe { self.storage.stream.library.cuda_stream_synchronize(self.storage.stream.raw) }
@@ -418,6 +469,12 @@ impl AttentionQueryWave<'_, '_> {
         ensure!(!self.weights.split_query_b,"split query-B weights require TP2 execution");
         unsafe {
             self.enqueue_rank(rows)?;
+            self.enqueue_head(rows)?;
+        }
+        Ok(())
+    }
+    unsafe fn enqueue_head(&self, rows: u32) -> Result<()> {
+        unsafe {
             self.storage.kernels[1].launch(
                 self.b(2),
                 self.weights.tensors.get(&self.weights.names[2])?,
@@ -446,12 +503,50 @@ impl AttentionQueryWave<'_, '_> {
         }
         Ok(())
     }
+    /// Enqueue the rank piece, publish the fork/early head on an active chain,
+    /// then enqueue the head piece. Returns whether the head was deferred into
+    /// [`Self::finalize_fork_head`] (an active chain).
+    unsafe fn enqueue_split_stage(&self, rows: u32, drain_outside: bool) -> Result<bool> {
+        self.pending_fork_head.set(false);
+        unsafe { self.enqueue_rank(rows)?; }
+        let active = crate::shared::memory::chain::active();
+        if active {
+            unsafe {
+                crate::shared::memory::chain::mark_fork(
+                    self.storage.stream.library,
+                    self.storage.stream.raw,
+                )?;
+                crate::shared::memory::chain::finish(
+                    self.storage.stream.library,
+                    self.storage.stream.raw,
+                )?;
+            }
+        }
+        unsafe { self.enqueue_head(rows)?; }
+        if active {
+            self.pending_fork_head.set(true);
+        } else if drain_outside {
+            unsafe {
+                crate::shared::memory::chain::finish(
+                    self.storage.stream.library,
+                    self.storage.stream.raw,
+                )?;
+            }
+        }
+        Ok(active)
+    }
     /// # Safety
     /// Inputs are finite, initialized in matching row order on this device, with
     /// producer writes complete. Positions are below 1048576. No writes may race
     /// this wave; callers bind outputs to the matching request/query snapshot.
     pub unsafe fn execute(&mut self, rows: u32) -> Result<AttentionQueryOutput<'_>> {
+        self.pending_fork_head.set(false);
         self.validate(rows)?;
+        if self.split_query() {
+            unsafe { self.enqueue_split_stage(rows, true)?; }
+            self.ready = Some(rows);
+            return self.output();
+        }
         // Launch and return under a stage chain; outside one, `finish` drains.
         let launched = unsafe { self.enqueue(rows) };
         launched.and(unsafe { crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw) })?;
@@ -464,6 +559,18 @@ impl AttentionQueryWave<'_, '_> {
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
+        if self.split_query() {
+            ensure!(
+                self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none()
+                    && self.fork_graphs.get_shape(self.weights.layer, self.weights, rows).is_none(),
+                "attention query graph already captured"
+            );
+            unsafe { self.execute(rows)?; }
+            self.ready = None;
+            self.binding = None;
+            self.tokens.clear();
+            return unsafe { self.capture_ready_split(rows, true, true) };
+        }
         ensure!(
             self.graphs.get_shape(self.weights.layer, self.weights, rows).is_none(),
             "attention query graph already captured"
@@ -481,22 +588,45 @@ impl AttentionQueryWave<'_, '_> {
         self.storage.stream.require_complete()?;
         // SAFETY: capture records only this owner's stable buffers and bound
         // weights. It does not execute kernels or publish a query binding.
-        unsafe { self.capture_ready_kind(rows, self.weights.split_query_b) }
+        let captured = unsafe {
+            if self.split_query() {
+                self.capture_ready_split(rows, true, true)
+            } else {
+                self.capture_ready_kind(rows, self.weights.split_query_b)
+            }
+        };
+        let drained = self.storage.stream.synchronize();
+        captured.and(drained)
     }
     /// Capture only after the input producer and warmup have completed.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
+        if self.split_query() {
+            let layer = self.weights.layer;
+            let rank = self.graphs.get_shape(layer, self.weights, rows).is_none();
+            let head = self.fork_graphs.get_shape(layer, self.weights, rows).is_none();
+            return unsafe { self.capture_ready_split(rows, rank, head) };
+        }
         unsafe { self.capture_ready_kind(rows, false) }
     }
+    unsafe fn capture_ready_split(&mut self, rows: u32, rank: bool, head: bool) -> Result<()> {
+        if rank { unsafe { self.capture_ready_kind(rows, false)?; } }
+        if head { unsafe { self.capture_fork_head(rows)?; } }
+        Ok(())
+    }
     unsafe fn capture_ready_kind(&mut self, rows: u32, prefix: bool) -> Result<()> {
+        let rank = prefix || self.split_query();
+        let key = self.graph_key(rows);
+        let device = self.storage.buffers[0].as_ref().unwrap().buffer.device_id;
+        let pinned = super::graph_policy::pinned_shape(device, rows);
         let graphs = if prefix { &mut self.tp2_prefix_graphs } else { &mut self.graphs };
-        let Some(mut ticket) = graphs.cache_ticket(&(self.weights.layer, rows), super::graph_policy::pinned_shape(self.storage.buffers[0].as_ref().unwrap().buffer.device_id, rows), None) else {
+        let Some(mut ticket) = graphs.cache_ticket(&key, pinned, None) else {
             super::graph_policy::note_miss(format!("attention_query rows={rows} layer={}", self.weights.layer), || "graph cache selected eager".into());
             return Ok(());
         };
         unsafe {
             ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?;
         }
-        let launched = unsafe { if prefix { self.enqueue_rank(rows) } else { self.enqueue(rows) } };
+        let launched = unsafe { if rank { self.enqueue_rank(rows) } else { self.enqueue(rows) } };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
         match (launched, captured) {
             (Ok(()), Ok((graph, nodes, width, spans, _))) => {
@@ -521,9 +651,47 @@ impl AttentionQueryWave<'_, '_> {
             (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
         }
     }
+    unsafe fn capture_fork_head(&mut self, rows: u32) -> Result<()> {
+        let key = self.graph_key(rows);
+        let device = self.storage.buffers[0].as_ref().unwrap().buffer.device_id;
+        let pinned = super::graph_policy::pinned_shape(device, rows);
+        let Some(mut ticket) = self.fork_graphs.cache_ticket(&key, pinned, None) else {
+            super::graph_policy::note_miss(format!("attention_query.fork rows={rows} layer={}", self.weights.layer), || "graph cache selected eager".into());
+            return Ok(());
+        };
+        unsafe {
+            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?;
+        }
+        let launched = unsafe { self.enqueue_head(rows) };
+        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
+        match (launched, captured) {
+            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
+                if let Err(error) = unsafe {
+                    self.fork_graphs.cache_insert(self.weights.layer, self.weights, rows, graph, ticket, nodes as u64, width, spans)
+                } {
+                    unsafe {
+                        self.storage.stream.library.cuda_graph_exec_destroy(graph)?;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
+            (Err(e), Ok((graph, _, _, _, _))) => {
+                unsafe {
+                    self.storage.stream.library.cuda_graph_exec_destroy(graph)?;
+                }
+                Err(e)
+            }
+            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
+            (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
+        }
+    }
     /// # Safety
     /// Same matching initialized inputs as execute. Captured live row count is fixed.
     pub unsafe fn replay(&mut self, rows: u32) -> Result<AttentionQueryOutput<'_>> {
+        if self.split_query() {
+            return unsafe { self.replay_split(rows) };
+        }
         self.validate(rows)?;
         let Some((graph, count)) = self.graphs.cached_launch(self.weights.layer, self.weights, rows) else {
             return unsafe { self.execute(rows) };
@@ -533,6 +701,47 @@ impl AttentionQueryWave<'_, '_> {
             crate::shared::decode_graph::launch(&self.storage.stream.library, graph, self.storage.stream.raw, self.graphs.launch_tally())
         };
         launched.and(unsafe { crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw) })?;
+        self.ready = Some(rows);
+        self.output()
+    }
+    unsafe fn replay_split(&mut self, rows: u32) -> Result<AttentionQueryOutput<'_>> {
+        self.pending_fork_head.set(false);
+        self.validate(rows)?;
+        let layer = self.weights.layer;
+        let weights = self.weights;
+        // Require both shapes before cached_launch records either bank as a hit.
+        if self.graphs.get_shape(layer, weights, rows).is_none()
+            || self.fork_graphs.get_shape(layer, weights, rows).is_none()
+        {
+            return unsafe { self.execute(rows) };
+        }
+        let Some((rank_graph, rank_count)) = self.graphs.cached_launch(layer, weights, rows) else {
+            return unsafe { self.execute(rows) };
+        };
+        let Some((head_graph, head_count)) = self.fork_graphs.cached_launch(layer, weights, rows) else {
+            return unsafe { self.execute(rows) };
+        };
+        ensure!(rank_count == rows && head_count == rows, "attention query capture row count differs");
+        let active = crate::shared::memory::chain::active();
+        let launched = (|| -> Result<()> { unsafe {
+            crate::shared::decode_graph::launch(
+                &self.storage.stream.library, rank_graph, self.storage.stream.raw, self.graphs.launch_tally(),
+            )?;
+            if active {
+                crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?;
+                crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw)?;
+            }
+            crate::shared::decode_graph::launch(
+                &self.storage.stream.library, head_graph, self.storage.stream.raw, self.fork_graphs.launch_tally(),
+            )?;
+            if active {
+                self.pending_fork_head.set(true);
+            } else {
+                crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw)?;
+            }
+            Ok(())
+        } })();
+        launched?;
         self.ready = Some(rows);
         self.output()
     }
@@ -554,6 +763,7 @@ impl AttentionQueryWave<'_, '_> {
         tokens: &[u64],
         prepare: impl FnOnce(*mut std::ffi::c_void, CuteafdDeviceBuffer) -> Result<()>,
     ) -> Result<AttentionQueryOutput<'_>> {
+        self.pending_fork_head.set(false);
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
@@ -576,11 +786,32 @@ impl AttentionQueryWave<'_, '_> {
                 )?;
             }
             prepare(self.storage.stream.raw, self.input())?;
-            // The normalized input is complete here; cache producers fork from it.
-            unsafe { crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?; }
+            let split = self.split_query();
+            if !split {
+                // The normalized input is complete here; cache producers fork from it.
+                unsafe { crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?; }
+            }
             let rows = tokens.len() as u32;
             if self.window.is_windowed() || !super::graph_policy::captures_shape(rows) {
                 unsafe { self.execute(rows)?; }
+                return Ok(());
+            }
+            if split {
+                let layer = self.weights.layer;
+                let rank_missing = self.graphs.get_shape(layer, self.weights, rows).is_none();
+                let head_missing = self.fork_graphs.get_shape(layer, self.weights, rows).is_none();
+                if rank_missing || head_missing {
+                    self.ready = None;
+                    self.binding = None;
+                    self.tokens.clear();
+                    // Warmup once, then capture only the missing pieces.
+                    unsafe { self.execute(rows)?; }
+                    self.ready = None;
+                    self.binding = None;
+                    self.tokens.clear();
+                    unsafe { self.capture_ready_split(rows, rank_missing, head_missing)?; }
+                }
+                unsafe { self.replay_split(rows)?; }
                 return Ok(());
             }
             if self
@@ -614,6 +845,7 @@ impl AttentionQueryWave<'_, '_> {
     pub(crate) async unsafe fn execute_tokens_prepared_cooperative(&mut self, tokens: &[u64],
         prepare: impl FnOnce(*mut std::ffi::c_void, CuteafdDeviceBuffer) -> Result<()>)
         -> Result<AttentionQueryOutput<'_>> {
+        self.pending_fork_head.set(false);
         ensure!(tokens.len() <= self.capacity as usize, "query rows exceed capacity");
         self.validate(tokens.len() as u32)?;
         ensure!(tokens.iter().all(|&p| p < 1048576), "invalid query tokens");
@@ -622,27 +854,84 @@ impl AttentionQueryWave<'_, '_> {
         for (dst, token) in self.position_staging.bytes_mut().chunks_exact_mut(8).zip(tokens) {
             dst.copy_from_slice(&token.to_ne_bytes());
         }
-        let graph = if self.window.is_windowed() { None } else { self.graphs.cached_launch(self.weights.layer, self.weights, rows) };
+        let split = self.split_query();
+        let lookup = !self.window.is_windowed() && super::graph_policy::captures_shape(rows);
+        let eager = crate::shared::decode_graph::census::eager("layer_row");
+        let (graph, fork_graph) = if lookup && !eager {
+            let layer = self.weights.layer;
+            let weights = self.weights;
+            if split {
+                // Require both shapes before cached_launch records either bank as a hit.
+                if self.graphs.get_shape(layer, weights, rows).is_some()
+                    && self.fork_graphs.get_shape(layer, weights, rows).is_some()
+                {
+                    (self.graphs.cached_launch(layer, weights, rows).map(|(raw, _)| raw),
+                     self.fork_graphs.cached_launch(layer, weights, rows).map(|(raw, _)| raw))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (self.graphs.cached_launch(layer, weights, rows).map(|(raw, _)| raw), None)
+            }
+        } else {
+            (None, None)
+        };
+        let use_split_graphs = split && lookup && !eager && graph.is_some() && fork_graph.is_some();
+        let mut deferred_head = false;
         let queued = (|| -> Result<()> { unsafe {
             crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
             self.acquire_scratch()?;
             self.storage.stream.library.copy_host_buffer_h2d_async(self.positions(), self.position_staging.buffer,
                 tokens.len()*8, self.storage.stream.raw)?;
             prepare(self.storage.stream.raw, self.input())?;
-            // The normalized input is complete here; cache producers fork from it.
-            crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?;
-            if crate::shared::decode_graph::census::dispatch(self.storage.stream.library, self.storage.stream.raw, c"layer_row",
-                rows as usize, graph.map(|(raw, _)| raw), || self.enqueue(rows))? { self.graphs.record_launch(); }
+            if split {
+                if use_split_graphs {
+                    let active = crate::shared::memory::chain::active();
+                    let rank_graph = graph.unwrap();
+                    let head_graph = fork_graph.unwrap();
+                    let dispatch = || -> Result<()> { unsafe {
+                        crate::shared::decode_graph::launch(&self.storage.stream.library, rank_graph,
+                            self.storage.stream.raw, self.graphs.launch_tally())?;
+                        if active {
+                            crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?;
+                            crate::shared::memory::chain::finish(self.storage.stream.library, self.storage.stream.raw)?;
+                        }
+                        crate::shared::decode_graph::launch(&self.storage.stream.library, head_graph,
+                            self.storage.stream.raw, self.fork_graphs.launch_tally())?;
+                        self.pending_fork_head.set(active);
+                        Ok(())
+                    } };
+                    if crate::shared::decode_graph::census::enabled() {
+                        self.storage.stream.library.cuda_graph_census_call(self.storage.stream.raw,
+                            c"layer_row", rows as usize, true, crate::shared::decode_graph::census::arm(), dispatch)?;
+                    } else { dispatch()?; }
+                    deferred_head = active;
+                } else {
+                    if crate::shared::decode_graph::census::enabled() {
+                        crate::shared::decode_graph::census::dispatch(self.storage.stream.library,
+                            self.storage.stream.raw, c"layer_row", rows as usize, None, || {
+                                deferred_head = self.enqueue_split_stage(rows, false)?;
+                                Ok(())
+                            })?;
+                    } else { deferred_head = self.enqueue_split_stage(rows, false)?; }
+                }
+            } else {
+                // The normalized input is complete here; cache producers fork from it.
+                crate::shared::memory::chain::mark_fork(self.storage.stream.library, self.storage.stream.raw)?;
+                if crate::shared::decode_graph::census::dispatch(self.storage.stream.library, self.storage.stream.raw, c"layer_row",
+                    rows as usize, graph, || self.enqueue(rows))? { self.graphs.record_launch(); }
+            }
             Ok(())
         } })();
         let drained = if queued.is_err() { self.storage.stream.wait().await }
+            else if deferred_head { Ok(()) }
             else { unsafe { crate::shared::memory::chain::finish_cooperative(&self.storage.stream).await } };
         queued.and(drained)?;
-        if graph.is_none() {
+        if (graph.is_none() || (split && fork_graph.is_none())) && !use_split_graphs {
             // Eager output is complete; capture only records the next execution.
             // Replaying now would duplicate work whenever a shape was evicted.
             if !self.window.is_windowed() && super::graph_policy::captures_shape(rows)
-                && !crate::shared::decode_graph::census::eager("layer_row") {
+                && !eager {
                 unsafe { self.capture_ready(rows)?; }
             }
         }
@@ -736,9 +1025,11 @@ impl AttentionQueryWave<'_, '_> {
         self.ready = None;
         self.binding = None;
         self.tokens.clear();
+        unsafe { self.finalize_fork_head()?; }
         self.synchronize()?;
         unsafe {
             self.graphs.remove(self.weights.layer)?;
+            self.fork_graphs.remove(self.weights.layer)?;
             self.tp2_prefix_graphs.remove(self.weights.layer)?;
         }
         Ok(())
@@ -746,10 +1037,14 @@ impl AttentionQueryWave<'_, '_> {
 }
 impl Drop for AttentionQueryWave<'_, '_> {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .synchronize()
+        let finalized = unsafe { self.finalize_fork_head() };
+        if let Err(error) = finalized
+            .and_then(|()| self.synchronize())
             .and_then(|()| unsafe {
-                let first=self.graphs.clear();let second=self.tp2_prefix_graphs.clear();first.and(second)
+                let first=self.graphs.clear();
+                let second=self.fork_graphs.clear();
+                let third=self.tp2_prefix_graphs.clear();
+                first.and(second).and(third)
             })
         {
             crate::shared::decode_graph::fatal_drain(Err(error), "attention query");
@@ -928,6 +1223,8 @@ mod guarded_scratch_tests {
                 library.copy_d2d_async(destination, source, source.bytes, stream)
             })? };
             let rotated = output.rotated;
+            drop(output);
+            unsafe { slots[0].finalize_fork_head()?; }
             reader.device.run(|| unsafe {
                 crate::shared::memory::chain::join(&library, reader.raw)?;
                 if reader_device == 0 { library.copy_d2d_async(copy.buffer, rotated, rotated_bytes, reader.raw)?; } else { library.copy_peer_async(copy.buffer, rotated, rotated_bytes, reader.raw)?; }
@@ -942,6 +1239,7 @@ mod guarded_scratch_tests {
             unsafe { slots[1].execute_tokens_prepared(&tokens(1), |stream, destination| {
                 library.copy_d2d_async(destination, source, source.bytes, stream)
             })?; }
+            unsafe { slots[1].finalize_fork_head()?; }
             anyhow::Ok(())
         }))?;
         // B is queued. Give it every chance to run: unordered (no guard) it
@@ -991,6 +1289,43 @@ mod bounded_graph_tests {
     use super::*;
     use crate::shared::decode_graph::{device::{Basis, Cycle, Preference, Site}, RowGraphs};
 
+    /// F6: the split rank/head banks keep the unchanged `(layer, rows)` key;
+    /// once both are captured, steady-state dispatch hits them without a new
+    /// capture ticket.
+    #[test]
+    fn split_query_graphs_keep_layer_row_key_and_run_without_recapture() -> Result<()> {
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let site = Site { name: "v41.attention.query.fork", cycle: Cycle::Wave,
+            preference: Preference::Capture, bootstrap: 10, basis: Basis::Bytes, spans_devices: false };
+        let weights = ();
+        let mut rank: LayerGraphs<'_, '_, ()> = LayerGraphs::new(&library, 64, "deepseek_v41");
+        let mut head: LayerGraphs<'_, '_, ()> = LayerGraphs::new(&library, 64, "deepseek_v41");
+        rank.attach_device(&library, -88442, 64 << 20, site)?;
+        head.attach_device(&library, -88443, 64 << 20, site)?;
+        for bank in [&mut rank, &mut head] {
+            let ticket = bank.cache_ticket(&(2, 5), true, None).expect("pinned seed fits");
+            // SAFETY: the CPU fixture records no device work; weights outlive the banks.
+            unsafe {
+                library.cuda_graph_begin_capture(std::ptr::null_mut())?;
+                let raw = library.cuda_graph_end_capture(std::ptr::null_mut())?;
+                bank.cache_insert(2, &weights, 5, raw, ticket, 1, 1, false)?;
+            }
+        }
+        rank.cache_measured(20);
+        head.cache_measured(20);
+        for _ in 0..3 {
+            assert!(rank.get_shape(2, &weights, 5).is_some());
+            assert!(head.get_shape(2, &weights, 5).is_some());
+            assert!(rank.get_shape(2, &weights, 6).is_none());
+            assert!(head.get_shape(2, &weights, 6).is_none());
+        }
+        assert_eq!((rank.len(), head.len()), (1, 1));
+        assert!(!crate::shared::decode_graph::CacheAttached::needs_boundary(&rank));
+        assert!(!crate::shared::decode_graph::CacheAttached::needs_boundary(&head));
+        Ok(())
+    }
+
     #[test]
     fn primitive_wrappers_full_reserve_dispatch_eager_without_refusal() -> Result<()> {
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
@@ -1036,7 +1371,7 @@ mod bounded_graph_tests {
     #[test]
     fn primitive_native_capture_inventory_uses_ticket_topology_and_visitor() {
         let sites = [
-            (include_str!("v41_attention_query.rs"), 1),
+            (include_str!("v41_attention_query.rs"), 2),
             (include_str!("v41_attention_output.rs"), 1),
             (include_str!("v41_backbone_router.rs"), 1),
             (include_str!("v41_backbone_shared.rs"), 1),

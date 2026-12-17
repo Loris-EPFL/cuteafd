@@ -1,6 +1,7 @@
 //! Serve-loop parts a family scheduler composes: independent decode lanes
 //! ([`lanes`]) and the two-part lane commit ([`lanes::LaneCommit`]).
 pub(crate) mod lanes;
+pub(crate) mod lane_phase;
 
 /// A host-side validation failure attributed to one request, before executing
 /// its round. Device/transport errors must never be wrapped in this type.

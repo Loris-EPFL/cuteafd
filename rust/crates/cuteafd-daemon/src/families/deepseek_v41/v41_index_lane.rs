@@ -12,6 +12,11 @@ use std::rc::Rc;
 use crate::shared::memory::row_window::RowWindow;
 
 const LAYERS: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
+/// Whether `layer` runs an index producer query (the layers whose attention
+/// query exposes `normalized_rank` to the learned index query).
+pub(crate) fn is_producer(layer: usize) -> bool {
+    LAYERS.contains(&layer)
+}
 pub(crate) struct IndexLaneWeights<'a> {
     library: &'a NativeLibrary,
     weights: Vec<DeviceOwner<'a, IndexQueryWeights<'a>>>,

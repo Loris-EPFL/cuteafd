@@ -324,7 +324,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let media_push = vision.as_mut().map(|vision| std::mem::take(&mut vision.push)).unwrap_or_default();
         layout.speculator = engine.drafter.as_ref().map(|draft| console::Speculator {
             name: if matches!(draft, super::dspark::Drafter::Dspark(_)) { "dSpark" } else { "DFlash2" }.into(),
-            positions: draft.drafts(), policy: policy.length.label(draft.drafts()) });
+            positions: draft.drafts(), policy: policy.length.label(draft.drafts(), draft.head_kind()) });
         let mut hub = Some(console::hub(console_text, || Ok(layout)));
         media_push.commit()?;
         let preparer = vision.as_ref().map(|vision| vision.preparer.clone());

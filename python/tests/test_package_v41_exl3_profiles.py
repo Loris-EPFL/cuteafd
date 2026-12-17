@@ -109,7 +109,7 @@ class PackageProfileTests(unittest.TestCase):
         self.assertEqual(package.activation('v41'), 'silu')
         capacities = (1, 16, 80, 256, 1024, 2048, 2752, 4096)
         with tempfile.TemporaryDirectory() as temporary:
-            _, manifest, calls, _ = self.build_fixture(
+            output, manifest, calls, _ = self.build_fixture(
                 Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
                 capacities=capacities, require=('tp2-rank0', 'tp2-rank1'),
                 profiles=('tp2-width1152',))
@@ -125,11 +125,68 @@ class PackageProfileTests(unittest.TestCase):
                                   variant['output_dtype'], variant['bits']),
                                  (1152, 384, 6, 'bf16', [2, 3]), variant['directory'])
                 self.assertEqual(variant['codebook'], 'mul1')
+                self.assertNotIn('schedule', variant)
+                if variant['capacity'] in (1, 16, 80):
+                    self.assertEqual(variant['decode_schedule'], package.PURE_EVICT_FIRST)
+                else:
+                    self.assertNotIn('decode_schedule', variant)
+                self.assertEqual(variant['blocks_per_sm'],
+                                 2 if variant['capacity'] in (1, 80) else 1)
                 prefill = variant['capacity'] > 80
                 self.assertEqual(variant.get('warp_specialized', False), prefill)
                 self.assertEqual(variant.get('ws_dynamic_tiles', False), prefill)
                 if prefill:
                     self.assertEqual(variant['tile'], [64, 192, 64, 256])
+            self.assertEqual(package.verify(output, 'fixture-revision'), manifest)
+
+    def test_v41_spark_decode_defaults_bake_measured_schedule_and_occupancy(self):
+        """No build env needed: V4.1 Spark TP2 m1/m16/m80 defaults carry the measured recipe."""
+        for bits in ((2, 3), (25, 3)):
+            for capacity in (1, 16, 80):
+                self.assertEqual(package.default_decode_schedule(
+                    'v41', 'spark', 'tp2-width1152', capacity, list(bits)),
+                    package.PURE_EVICT_FIRST)
+            for capacity in (256, 1024, 4096):
+                self.assertIsNone(package.default_decode_schedule(
+                    'v41', 'spark', 'tp2-width1152', capacity, list(bits)))
+            for capacity in (1, 80):
+                cell = package.spark_decode_cell(
+                    'v41', 'spark', 'tp2-width1152', capacity, list(bits))
+                self.assertEqual(cell['decode_schedule'], package.PURE_EVICT_FIRST)
+                self.assertEqual(cell['blocks_per_sm'], 2)
+        self.assertIsNone(package.default_decode_schedule(
+            'v41', 'coordinator', 'tp2-width1152', 1, [2, 3]))
+        self.assertIsNone(package.default_decode_schedule(
+            'v41', 'spark', 'tp2-compact-width1152', 1, [2, 3]))
+        with tempfile.TemporaryDirectory() as temporary:
+            output, manifest, calls, _ = self.build_fixture(
+                Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
+                capacities=(1, 16, 80, 256), require=('tp2-rank0', 'tp2-rank1'),
+                profiles=('tp2-width1152',))
+            self.assertEqual(len(calls), 4)
+            self.assertEqual({variant['directory'] for variant in manifest['variants']},
+                             {f'tp2-rank{rank}/m{capacity}'
+                              for rank in range(2) for capacity in (1, 16, 80, 256)})
+            for variant in manifest['variants']:
+                meta = json.loads((output / variant['directory'] / 'v41_exl3.json').read_text())
+                self.assertNotIn('schedule', variant)
+                if variant['capacity'] in (1, 16, 80):
+                    self.assertEqual(variant['decode_schedule'], package.PURE_EVICT_FIRST)
+                    self.assertEqual(meta['decode_schedule'], package.PURE_EVICT_FIRST)
+                else:
+                    self.assertNotIn('decode_schedule', variant)
+                    self.assertNotIn('decode_schedule', meta)
+                self.assertEqual(variant['blocks_per_sm'],
+                                 2 if variant['capacity'] in (1, 80) else 1)
+            self.assertEqual(package.verify(output, 'fixture-revision'), manifest)
+        # verify() rejects a V4.1 Spark default built/exported without the recipe.
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(
+                    ValueError, 'V4.1 Spark default decode export .* lacks measured decode_schedule'):
+                self.build_fixture(
+                    Path(temporary), 'spark', (2, 3), geometry='v41', codebook='mul1',
+                    capacities=(1,), require=('tp2-rank0', 'tp2-rank1'),
+                    profiles=('tp2-width1152',), decode_schedule='default')
 
     def test_v41_hybrid_k25_package_name_build_and_mul1_contract(self):
         """K2.5 renders 2h: [25,3] -> exl3-v41-k2h3-mul1, MUL1 only."""
@@ -164,6 +221,12 @@ class PackageProfileTests(unittest.TestCase):
             for variant in manifest['variants']:
                 self.assertEqual(variant['bits'], [25, 3], variant['directory'])
                 self.assertEqual(variant['codebook'], 'mul1')
+                if variant['capacity'] == 1:
+                    self.assertEqual(variant['decode_schedule'], package.PURE_EVICT_FIRST)
+                    self.assertEqual(variant['blocks_per_sm'], 2)
+                else:
+                    self.assertNotIn('decode_schedule', variant)
+                    self.assertEqual(variant['blocks_per_sm'], 1)
                 # K2.5 prefill defaults to the cooperative arm.
                 self.assertFalse(variant.get('warp_specialized', False), variant['directory'])
             with patch.dict('os.environ', {'CUTEAFD_V41_K25_PREFILL': 'ws'}):

@@ -42,18 +42,25 @@ def main():
     results = []
     with torch.cuda.stream(stream), torch.no_grad():
         levels = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6], device='cuda')
+        def scale_bytes(shape):
+            n = 1
+            for d in shape: n *= d
+            values = (torch.arange(n, device='cuda', dtype=torch.int64) * 73 + 41) % 256
+            return values.to(torch.uint8).reshape(shape)
         def decode(values, scales):
             codes = torch.stack((values & 15, values >> 4), -1).flatten(-2).long()
             v = levels[codes & 7] * torch.where(codes & 8 != 0, -1., 1.)
             return (v * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)).bfloat16()
-        for queries, count, slots, stride in ((1,3,1,1), (16,255,16,4), (80,511,16,8),
-                                              (256,64,16,8), (4096,3,16,1), (1,4096,16,4096), (1,16384,1,64)):
+        cases = ((1,3,1,1), (16,255,16,4), (80,511,16,8), (256,64,16,8),
+                 (4096,3,16,1), (1,4096,16,4096), (1,16384,1,64))
+        cases += tuple((rows, 257, 16, 4) for rows in (1,2,3,4,5,6,7,8,16))
+        for queries, count, slots, stride in cases:
             capacity = slots * stride * 256
             q = torch.randint(256, (queries,32,64), device='cuda', dtype=torch.uint8)
-            qs = torch.randint(123,128, (queries,32,4), device='cuda', dtype=torch.uint8)
+            qs = scale_bytes((queries,32,4))
             w = torch.randn(queries,32, device='cuda').bfloat16()
             keys = torch.randint(256, (capacity,64), device='cuda', dtype=torch.uint8)
-            ks = torch.randint(123,128, (capacity,4), device='cuda', dtype=torch.uint8)
+            ks = scale_bytes((capacity,4))
             pages = torch.randperm(slots*stride, device='cuda').int().reshape(slots,stride)
             pages[-1,-1] = slots*stride-1  # exercise the last physical row
             lengths = torch.full((slots,), stride*256, device='cuda', dtype=torch.int64)
@@ -85,7 +92,7 @@ def main():
                 physical = physical.clamp(0,capacity-1)
                 expected = reference(decode(q,qs)[:,None],decode(keys[physical],ks[physical]),w[:,None])[:,0].float()
                 expected.masked_fill_(~valid,-float('inf'))
-                torch.testing.assert_close(y,expected,rtol=0,atol=0)
+                torch.testing.assert_close(y,expected,rtol=0,atol=0,equal_nan=True)
                 return int(valid.sum().item())
             launch()
             valid = compare()
@@ -120,6 +127,7 @@ def main():
                           (queries,count,slots,stride,16777217)):
                 assert score(*ptrs,*shape,stream.cuda_stream) != 0
             results.append({'queries':queries,'candidates':count,'slots':slots,'stride':stride,
+                            'all_e8m0_scale_bytes':bool(capacity*4 >= 256 and queries*128 >= 256),
                             'capacity':capacity,'valid_scores':valid,'changed_valid_scores':changed,
                             'reference_bf16_exact':True,'all_masked_exact':True,'guards':True})
             print(f'PASS queries={queries} candidates={count} capacity={capacity}',flush=True)

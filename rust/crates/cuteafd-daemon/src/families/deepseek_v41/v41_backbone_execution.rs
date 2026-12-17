@@ -677,6 +677,8 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         let query = lane.query_output()?;
         ensure!(query.layer == 20, "encoder boundary projection layer differs");
         unsafe { bank.produce_source(batch, &query, &mut self.sources[3])?; }
+        drop(query);
+        unsafe { lane.finalize_query_head()?; }
         bank.publish_encoder_source(batch, 20, &mut self.sources[3])?;
         self.progress.finish_decoder_source();
         Ok(())
@@ -694,6 +696,8 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         let query = lane.query_output()?;
         ensure!(query.layer == 20, "decoder source requires layer-20 projection input");
         unsafe { bank.produce_source(batch, &query, &mut self.sources[3])?; }
+        drop(query);
+        unsafe { lane.finalize_query_head()?; }
         self.progress.finish_decoder_source();
         Ok(())
     }

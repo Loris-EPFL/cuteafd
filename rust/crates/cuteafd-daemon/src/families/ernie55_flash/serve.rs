@@ -208,7 +208,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                     cuteafd_bench::context::set_resolved("tp2-dflash", if fit.draft_ranks.len() == 2 { "true" } else { "false" });
                     publish_drafter(fit, &rank_devices)?;
                     let draft_mode = if fit.draft_ranks.is_empty() { "no speculation".into() }
-                        else { worker_args.draft_length.label(cfg.dspark_block) };
+                        else { worker_args.draft_length.label(cfg.dspark_block, cuteafd_core::HeadScore::Probability) };
                     cuteafd_bench::context::set_resolved("draft-mode", &draft_mode);
                     tracing::info!(fit = %serde_json::to_string(&fit.devices)?, pool_tokens = fit.pool_tokens,
                         onboarded = fit.onboarded, "ERNIE allocating fit");
@@ -281,7 +281,7 @@ fn console_layout(args: &ServeArgs, model: String, eos: Vec<u32>, cfg: &Ernie55F
         layout.speculator = Some(console::Speculator {
             name: format!("dSpark ({draft_placement})"),
             positions,
-            policy: args.draft_length.label(cfg.dspark_block),
+            policy: args.draft_length.label(cfg.dspark_block, cuteafd_core::HeadScore::Probability),
         });
     }
     // Only the shared scheduler's measured stages. ERNIE does not yet emit

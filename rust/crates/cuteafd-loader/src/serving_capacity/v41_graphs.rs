@@ -60,9 +60,19 @@ pub fn v41_prewarm(ranks: usize, rank: usize) -> Option<&'static V41RankPrewarm>
         .ranks.iter().find(|list| list.rank == rank)
 }
 
+/// Complete decode row coverage up to the resolved lane budget, capped at the
+/// compiled `V41_VERIFY_ROWS` band. Trace entries keep their measured pin
+/// policy; rows the trace never visited are prewarmed unpinned so live C1..C8
+/// verify shapes never capture or run eagerly after readiness.
 pub fn v41_prewarm_rows(ranks: usize, rank: usize, decode_rows: usize) -> Vec<V41PrewarmEntry> {
-    v41_prewarm(ranks, rank).into_iter().flat_map(|list| &list.entries)
-        .copied().filter(|entry| entry.rows <= decode_rows).collect()
+    let Some(inventory) = v41_prewarm(ranks, rank) else { return Vec::new() };
+    let pins: std::collections::BTreeMap<usize, bool> =
+        inventory.entries.iter().map(|entry| (entry.rows, entry.pin)).collect();
+    let limit = decode_rows.min(cuteafd_core::V41_VERIFY_ROWS);
+    (1..=limit).map(|rows| V41PrewarmEntry {
+        rows,
+        pin: pins.get(&rows).copied().unwrap_or(false),
+    }).collect()
 }
 
 /// Only traced replay demand qualifies prefill startup geometry. Production
@@ -111,9 +121,13 @@ mod tests {
                 assert_eq!(inventory.reserve_base_bytes % (2 << 20), 0);
                 assert_eq!(inventory.reserve_extra_bytes, 2 << 20);
                 let rows = v41_prewarm_rows(ranks, rank, cuteafd_core::V41_VERIFY_ROWS);
-                assert_eq!(rows, inventory.entries);
-                let mut seen = std::collections::HashSet::new();
-                assert!(rows.iter().all(|entry| entry.rows > 0 && entry.rows <= 64 && seen.insert(entry.rows)));
+                assert_eq!(rows.iter().map(|entry| entry.rows).collect::<Vec<_>>(),
+                    (1..=cuteafd_core::V41_VERIFY_ROWS).collect::<Vec<_>>());
+                for entry in &inventory.entries {
+                    assert_eq!(rows.iter().find(|row| row.rows == entry.rows).map(|row| row.pin),
+                        Some(entry.pin), "pin policy row {}", entry.rows);
+                }
+                assert!(v41_prewarm_rows(ranks, rank, 128).iter().all(|entry| entry.rows <= 64));
                 assert!(v41_prewarm_rows(ranks, rank, 1).iter().all(|entry| entry.rows == 1));
                 assert!(v41_prewarm_drafts(ranks, rank, 0, 7).is_empty());
                 assert!(v41_prefill_rows(ranks, rank, 127, Some(2752)).is_empty());
@@ -125,6 +139,25 @@ mod tests {
         for rank in 0..2 {
             assert!(joined.iter().all(|rows| v41_prewarm_rows(2, rank, 64)
                 .iter().any(|entry| entry.rows == *rows)));
+        }
+    }
+    #[test]
+    fn prewarm_rows_cover_every_decode_shape_and_pad_buckets() {
+        const BUCKETS: [usize; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64];
+        for ranks in [1, 2] {
+            for rank in 0..ranks {
+                let rows: Vec<usize> = v41_prewarm_rows(ranks, rank, 64)
+                    .into_iter().map(|entry| entry.rows).collect();
+                assert_eq!(rows, (1..=64).collect::<Vec<_>>());
+                for bucket in BUCKETS {
+                    assert!(rows.contains(&bucket), "layout {ranks} rank {rank} misses bucket {bucket}");
+                }
+            }
+        }
+        for decode_rows in [1, 7, 32, 64, 128] {
+            let rows: Vec<usize> = v41_prewarm_rows(1, 0, decode_rows)
+                .into_iter().map(|entry| entry.rows).collect();
+            assert_eq!(rows, (1..=decode_rows.min(64)).collect::<Vec<_>>());
         }
     }
     #[test]

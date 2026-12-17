@@ -135,11 +135,16 @@ coordinator while the Spark per-chunk busy time stays flat. Pick 2752 only if fo
 The quick generated-row fidelity differed by chunk size only in the third digit
 (1024: KL 0.0372, top-1 0.9563; 768: KL 0.0349, top-1 0.9575).
 
-Decode kernel recipe (build-time, Spark role only, bit-identical): export
-`CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first CUTEAFD_EXL3_DECODE_OCCUPANCY=1+80=2`
-when building the WIP slot (`./wip.sh`, with the native cache cleared: its key
-does not include these values). On a GB10 replay the exports return identical
-digests at 0.85x (1 row) to 0.91-0.94x (8-80 rows) kernel time. Measured on the
+Decode kernel recipe (packaged default for the V4.1 Spark TP2 K2/K3 and K2.5/K3
+`tp2-width1152` cells, bit-identical): the package bakes
+`decode_schedule=l2=2,pf1=0,pf2=0,pdl=1` on the default m1/m16/m80 exports and
+`blocks_per_sm=2` on m1/m80 (`python/tools/aot/package_exl3_aot.py`,
+`SPARK_DECODE_CELLS`/`default_decode_schedule`; `verify()` enforces it), so a
+plain `./wip.sh` build reproduces the measured recipe; no build-time env flags
+are needed. `CUTEAFD_EXL3_DECODE_SCHEDULE` / `CUTEAFD_EXL3_DECODE_OCCUPANCY`
+remain optional operator overrides (clear the native cache if changed). On a
+GB10 replay the exports return identical digests at 0.85x (1 row) to 0.91-0.94x
+(8-80 rows) kernel time. Measured on the
 RTX 5090 + 2 Sparks (Mia `tools/bench.py`, random prompts, 512 tokens, two
 candidate runs against three earlier controls of the same code): aggregate decode
 174-181 / 229-242 / 324-331 tok/s at 8 / 16 / 32 streams against 159-163 /
@@ -198,7 +203,15 @@ candidate kernel patches remain under measurement.
 - Speculator: three-stage dSpark drafter (`markov_head`, `confidence_head`,
   `main_proj`) with the full native seven-position block. The shared `history`
   policy chooses verified lengths from per-position acceptance history; the
-  calibrated head only skips an explore below 0.3. No draft cost model.
+  calibrated head only skips an explore below 0.3. The opt-in
+  `DRAFT_VERIFY_PRICING=on` path (default off) replaces that fixed cut and
+  explore row for scored heads with confidence-head verify-row pricing:
+  expected accepted tokens against a batch-dependent row cost `V(R)` plus an
+  online learned non-row base, tuned by `DRAFT_ROW_MS`, `DRAFT_ROW_SHARE` and
+  `DRAFT_CONF_GATE`. `DRAFT_UNION_PRICING=on` selects the causal fixed +
+  expert-union marginal price (`DRAFT_ROW_FIXED_MS`, anchored to
+  `DRAFT_ROW_MS`) and prices copy rows jointly from reaching survival.
+  Unscored heads and non-`history` controls keep the ordinary policy.
 - KV format: compressed MLA latent in FP8 32x32 blocks. Prefix cache: the
   shared engine cache (`ReuseRule::V41`: exact ancestors, official bounded
   replay for partial divergence, ranked by rows left to compute; see `PREFIX_PARTIAL`); shared
@@ -230,7 +243,13 @@ candidate kernel patches remain under measurement.
   KV pool in [#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474))
   and **2 lanes on 2× RTX** (keeps the C16 win and 2.28× larger KV pool).
   Explicit `DECODE_LANES=1|2` overrides either layout; `CONCURRENCY=1` always
-  resolves to one lane.
+  resolves to one lane. With two resolved lanes the lanes already run independent
+  passes, streams and Spark owner streams; the opt-in `V41_LANE_STAGGER=on`
+  selector adds a staging-aware exchange gate and per-decode-call layout choice
+  (single, merged fallback, anti-phase stagger or lockstep) for one coordinator
+  RTX with remote Spark decode links and no TP2 decode layer. Default off
+  pending A/B; ordering-only and old Spark-worker compatible; expected small
+  single-digit to low-double-digit percent at C2-C8, not 1.5x.
 - Bundled vision tower (MoonViT-style) when the checkpoint carries
   `vision_config`. `VISION=auto` admits it whenever the KV pool still meets
   `KV_MIN_TOKENS`.
@@ -239,7 +258,8 @@ candidate kernel patches remain under measurement.
 
 | Setting | Default | Scope |
 | --- | --- | --- |
-| `DECODE_LANES` | `1` on 1× RTX; `2` on 2× RTX (`1` at `CONCURRENCY=1`) | Independent decode lanes at `DECODE_ROWS=64`. Explicit `1` or `2` overrides the layout default; plan, admission and lane-scaled graph reserve follow the resolved count ([#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474)). |
+ | `DECODE_LANES` | `1` on 1× RTX; `2` on 2× RTX (`1` at `CONCURRENCY=1`) | Independent decode lanes at `DECODE_ROWS=64`. Explicit `1` or `2` overrides the layout default; plan, admission and lane-scaled graph reserve follow the resolved count ([#2460](https://github.com/tpurtell/cuteafd/issues/2460#issuecomment-7165698474)). |
+ | `V41_LANE_STAGGER` | `off` | Opt-in two-lane layout selector and staging-aware anti-phase exchange gate for one coordinator RTX, `DECODE_LANES=2`, remote Spark decode links and no TP2 decode layer. Lossless ordering-only; unmeasured; mutually exclusive with `CUTEAFD_DIAG_V41_LANE_PHASE=alternate` and `CUTEAFD_DIAG_V41_LANE_MERGE=on`; `V41_LANE_STAGGER_MIN_ACTIVE` defaults to `4`. See [options](../options.md#optional-performance-levers). |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
 | `EXPERT_TOPP` | `0.85` (Mia's recipe) | Row-local routed-expert top-p pruning on decode/verify waves: ranks each row's six routed weights by fraction, keeps min-k 3 or every slot whose predecessor fraction sum is below `p`, renormalises kept weights to the routed scaling factor and masks the rest. **Lossy and on by default**: `EXPERT_TOPP=off` (or `1.0`) restores exact routing. Prefill rows and local RTX layers stay exact; a verify row prunes exactly as it would decoded alone, so speculative verification stays lossless relative to the same pruned decode. |
 | `PREDICTION`, `PREDICTION_MAX` | `on`, `65536` | OpenAI `prediction` (Predicted Outputs) copy-drafting: content parts are tokenized without BOS, joined with a sentinel and capped at `PREDICTION_MAX` tokens (0–262144), then seeded into the draft policy suffix index behind a sentinel before the prompt; tokens never enter the prompt/KV/penalties. Matching uses `n = 3` suffix n-grams and minimum match 4 with per-request decayed acceptance pricing, 8 → 15 adaptive offers, probe/backoff and dSpark fallback; copy-first skips the dSpark draft pass when every lane member has a priced hit. Strictly lossless for greedy (bitwise identical) and sample-and-match for sampled requests; usage reports `accepted_prediction_tokens` / `rejected_prediction_tokens`. `PREDICTION=off` ignores the request field. |

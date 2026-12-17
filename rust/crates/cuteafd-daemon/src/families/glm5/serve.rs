@@ -233,7 +233,9 @@ fn console_layout(args: &ServeArgs, model: &str, cfg: &cuteafd_loader::families:
         format!("{resolved} split")
     });
     layout.concurrency = max_sequences;
-    let policy = args.draft_length.label(native);
+    let policy = args.draft_length.label(native, if args.engine.dspark {
+        cuteafd_core::HeadScore::None
+    } else { cuteafd_core::HeadScore::CandidateProbability });
     layout.speculator = (args.engine.draft.is_some() || args.engine.dspark).then(|| console::Speculator {
         name: if args.engine.dspark { "dSpark" } else { "DFlash2" }.into(),
         positions: native, policy });
@@ -295,7 +297,7 @@ fn serve_loop(resolved: super::ResolvedEngineArgs, mut receive: mpsc::Receiver<N
         }
         layout.speculator = engine.drafter.as_ref().map(|draft| console::Speculator {
             name: if draft.token_only() { "dSpark" } else { "DFlash2" }.into(),
-            positions: draft.cfg.drafts(), policy: policy.length.label(draft.cfg.drafts()) });
+            positions: draft.cfg.drafts(), policy: policy.length.label(draft.cfg.drafts(), draft.score_source()) });
         let mut hub = Some(console::hub(console_text, || Ok(layout)));
         media_push.commit()?;
         anyhow::ensure!(transport.is_some() || engine.skip_routed() || engine.has_local(), "serve-glm needs Spark peers, local TP2 or --skip-routed-experts");

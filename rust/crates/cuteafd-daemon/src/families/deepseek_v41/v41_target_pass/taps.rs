@@ -263,7 +263,7 @@ mod storage_tests {
             Ok(allocation)
         }).collect::<Result<Vec<_>>>()?;
         let row = |position| ExpertRow { request_id: 42, position,
-            kind: cuteafd_transport::ExpertV2SourceKind::Prefill };
+            kind: cuteafd_transport::ExpertV2SourceKind::Prefill, padded: false };
         for (seed, slot) in slots.iter_mut().enumerate() {
             slot.select_window(RowWindow::rows(seed * unit..seed * unit + rows))?;
             slot.rows = (0..rows).map(|i| row(i as u64)).collect();

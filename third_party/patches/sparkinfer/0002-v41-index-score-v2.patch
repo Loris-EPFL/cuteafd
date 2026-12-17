@@ -1,0 +1,288 @@
+diff --git a/b12x/attention/dsa_indexer/_v41_overlay.py b/b12x/attention/dsa_indexer/_v41_overlay.py
+index 2c2b45d8..d44b0cf1 100644
+--- a/b12x/attention/dsa_indexer/_v41_overlay.py
++++ b/b12x/attention/dsa_indexer/_v41_overlay.py
+@@ -2,13 +2,17 @@
+ 
+ Pointer-only launch ABI; all pool arithmetic is Int64, live geometry is runtime.
+ A warp scores sixteen candidates against 32 index heads in four MMA column tiles.
++The row-grouped variant shares one decoded key tile across rows in a CTA while
++keeping the exact per-row MMA/head-reduction arithmetic of the original kernel.
+ """
+ import cuda.bindings.driver as cuda
+ import cutlass
+ import cutlass.cute as cute
+ from cutlass import BFloat16, Float32, Int32, Int64, Uint32, Uint64
+ from ..._lib.intrinsics import (bf16_mma_m16n8k16_f32, fp4_decode_2,
+-    f16x2_to_f32x2, u32_as_f32, cvt_f32_to_bf16_bits)
++    f16x2_to_f32x2, u32_as_f32, cvt_f32_to_bf16_bits, get_ptr_as_int64,
++    ld_global_nc_u32, ld_global_v4_u32, ld_shared_u32, shared_ptr_to_u32,
++    st_shared_v4_u32)
+ from .mxfp4 import _flat
+ 
+ 
+@@ -22,6 +26,21 @@ def _pair(data, scales, base, sfbase, column):
+     return cvt_f32_to_bf16_bits(lo * scale) | (cvt_f32_to_bf16_bits(hi * scale) << Uint32(16))
+ 
+ 
++@cute.jit
++def _decode_byte_bf16x2(byte_val, scale):
++    lo, hi = f16x2_to_f32x2(fp4_decode_2(byte_val))
++    return cvt_f32_to_bf16_bits(lo * scale) | (cvt_f32_to_bf16_bits(hi * scale) << Uint32(16))
++
++
++@cute.jit
++def _store_decoded_word(sk_addr, key_idx, dim, word, scale):
++    p0 = _decode_byte_bf16x2(word & Uint32(0xff), scale)
++    p1 = _decode_byte_bf16x2((word >> Uint32(8)) & Uint32(0xff), scale)
++    p2 = _decode_byte_bf16x2((word >> Uint32(16)) & Uint32(0xff), scale)
++    p3 = _decode_byte_bf16x2((word >> Uint32(24)) & Uint32(0xff), scale)
++    st_shared_v4_u32(sk_addr + (key_idx * Int32(136) + dim) * Int32(2), p0, p1, p2, p3)
++
++
+ class V41OverlayScore:
+     @cute.jit
+     def __call__(self, q:cute.Pointer, qs:cute.Pointer, weights:cute.Pointer,
+@@ -136,3 +155,242 @@ class V41OverlayScore:
+                 col=start_col+group+part*8
+                 if pair==0 and col<width:
+                     output[row*Int64(width)+Int64(col)]=Float32(-float('inf'))
++
++
++class V41OverlayScoreR:
++    """Row-grouped extended overlay scorer (flags per cuteafd_v41_index_scores.h)."""
++    @cute.jit
++    def __call__(self, q:cute.Pointer, qs:cute.Pointer, q_bf16:cute.Pointer,
++                 weights:cute.Pointer, keys:cute.Pointer, ks:cute.Pointer,
++                 pages:cute.Pointer, lengths:cute.Pointer, metadata:cute.Pointer,
++                 positions:cute.Pointer, selection_lengths:cute.Pointer,
++                 max_length:cute.Pointer, output:cute.Pointer, proposals:cute.Pointer,
++                 ps:cute.Pointer,
++                 rows:Int32, width:Int32, count:Int32, slots:Int32, stride:Int32,
++                 capacity:Int64, proposal_capacity:Int64, row_group:Int32,
++                 flags:Int32, begin:Int64, stream:cuda.CUstream):
++        self.kernel(_flat(q),_flat(qs),_flat(q_bf16),_flat(weights),_flat(keys),_flat(ks),
++                    _flat(pages),_flat(lengths),_flat(metadata),_flat(positions),
++                    _flat(selection_lengths),_flat(max_length),_flat(output),
++                    _flat(proposals),_flat(ps),rows,width,count,slots,stride,capacity,
++                    proposal_capacity,row_group,
++                    flags,begin).launch(
++                        grid=((width+63)//64,(rows+row_group-1)//row_group,1),
++                        block=(128,1,1),stream=stream)
++
++    @cute.kernel
++    def kernel(self,q,qs,q_bf16,weights,keys,ks,pages,lengths,metadata,positions,
++               selection_lengths,max_length,output,proposals,ps,rows,width,count,slots,
++               stride,capacity,proposal_capacity,row_group,flags,begin):
++        tx,_,_=cute.arch.thread_idx()
++        bx,by,_=cute.arch.block_idx()
++        row_base=Int64(by)*Int64(row_group)
++        cta_start=Int32(bx)*Int32(64)
++        implicit_pos=(flags & Int32(1))!=0
++        partial_active=(flags & Int32(10))==Int32(2)
++        row_bound_active=(flags & Int32(13))==Int32(5)
++        implicit_blocks=(flags & Int32(8))!=0
++        use_qbf16=(flags & Int32(16))!=0
++        active_count=width if implicit_blocks else count
++        if partial_active:
++            max_length_value=Uint64(max_length[0])
++            begin_u=Uint64(begin)
++            if max_length_value>begin_u:
++                remaining=max_length_value-begin_u
++                if remaining<Uint64(width):
++                    if remaining<Uint64(active_count):
++                        active_count=Int32(remaining)
++            else:
++                active_count=Int32(0)
++        smem=cutlass.utils.SmemAllocator()
++        # 136 BF16 elements per key row keeps the 8x8 ld.shared rows bank-conflict free.
++        sk=smem.allocate_tensor(BFloat16,cute.make_layout((64,136),stride=(136,1)),byte_alignment=16)
++        key_pos=smem.allocate_tensor(Int32,cute.make_layout((64,)),byte_alignment=16)
++        sk_addr=shared_ptr_to_u32(sk.iterator)
++        lane=Int32(tx)%Int32(32)
++        warp=Int32(tx)//Int32(32)
++        group=lane//Int32(4)
++        pair=lane%Int32(4)
++        start_col=cta_start+warp*Int32(16)
++        valid=cute.make_rmem_tensor((2,),Int32)
++        acc=cute.make_rmem_tensor((4,4),Float32)
++        a=cute.make_rmem_tensor((4,),Uint32)
++        vals=cute.make_rmem_tensor((4,2),Float32)
++        any_row=Int32(0)
++        if cta_start<active_count:
++            if row_bound_active:
++                for rr in cutlass.range(row_group, unroll=1):
++                    candidate_row=row_base+Int64(rr)
++                    if candidate_row<Int64(rows):
++                        if Uint64(begin)+Uint64(cta_start)<Uint64(selection_lengths[candidate_row]):
++                            any_row=Int32(1)
++            else:
++                if row_base<Int64(rows):
++                    any_row=Int32(1)
++        if cta_start<active_count and any_row!=0:
++            key_idx=Int32(tx)//Int32(2)
++            half=Int32(tx)%Int32(2)
++            col_global=cta_start+key_idx
++            k_valid=Int32(0)
++            k_pos=Int64(0)
++            physical=Int64(0)
++            proposed=Int32(0)
++            if col_global<width and col_global<active_count:
++                slot=metadata[row_base*Int64(6)]
++                start=metadata[row_base*Int64(6)+Int64(2)]
++                proposal_count=metadata[row_base*Int64(6)+Int64(3)]
++                offset=metadata[row_base*Int64(6)+Int64(4)]
++                step=metadata[row_base*Int64(6)+Int64(5)]
++                if slot>=0 and slot<Int64(slots):
++                    pos_ok=Int32(0)
++                    if implicit_blocks:
++                        end=Uint64(selection_lengths[row_base])
++                        word=positions[row_base*Int64(1024)+Int64(col_global//Int32(16))]
++                        shift=Uint64(((col_global//Int32(8))%Int32(2))*Int32(32))
++                        raw=Uint32((Uint64(word)>>shift)&Uint64(0xffffffff))
++                        if raw<Uint32(131072) and end<=Uint64(1048576):
++                            candidate=Int64(raw)*Int64(8)+Int64(col_global%Int32(8))
++                            if candidate>=0 and Uint64(candidate)<end:
++                                k_pos=candidate
++                                pos_ok=Int32(1)
++                    elif implicit_pos:
++                        candidate=begin+Int64(col_global)
++                        if candidate>=0:
++                            k_pos=candidate
++                            pos_ok=Int32(1)
++                    else:
++                        candidate=positions[row_base*Int64(width)+Int64(col_global)]
++                        if candidate>=0:
++                            k_pos=candidate
++                            pos_ok=Int32(1)
++                    committed=lengths[slot]
++                    descriptor=(start==committed and start>=0 and start<=1048576 and
++                        proposal_count>=0 and proposal_count<=1048576-start and
++                        (step==1 or step==2) and offset>=0 and offset<=proposal_capacity)
++                    if proposal_count>0:
++                        descriptor=descriptor and offset<proposal_capacity
++                        if offset<proposal_capacity and step>0:
++                            descriptor=descriptor and proposal_count-1<=(proposal_capacity-1-offset)//step
++                    if descriptor and pos_ok!=0:
++                        if k_pos<committed:
++                            if k_pos<Int64(stride)*256:
++                                p=Int64(pages[slot*Int64(stride)+k_pos//256])*256+k_pos%256
++                                if p>=0 and p<capacity:
++                                    physical=p
++                                    k_valid=Int32(1)
++                        elif k_pos-committed<proposal_count:
++                            physical=offset+(k_pos-committed)*step
++                            proposed=Int32(1)
++                            k_valid=Int32(1)
++            if half==0:
++                stored_pos=Int32(-1)
++                if k_valid!=0:
++                    stored_pos=Int32(k_pos)
++                key_pos[key_idx]=stored_pos
++            if k_valid!=0:
++                key_addr=Int64(0)
++                scale_addr=Int64(0)
++                if proposed!=0:
++                    key_addr=get_ptr_as_int64(proposals,physical*Int64(64)+Int64(half)*Int64(32))
++                    scale_addr=get_ptr_as_int64(ps,physical*Int64(4))
++                else:
++                    key_addr=get_ptr_as_int64(keys,physical*Int64(64)+Int64(half)*Int64(32))
++                    scale_addr=get_ptr_as_int64(ks,physical*Int64(4))
++                sc=ld_global_nc_u32(scale_addr)
++                for chunk in cutlass.range_constexpr(2):
++                    shift_k=Uint32((half*Int32(2)+Int32(chunk))*Int32(8))
++                    sf=(sc>>shift_k)&Uint32(0xff)
++                    scale=u32_as_f32(sf<<Uint32(23))
++                    if sf==Uint32(0):
++                        scale=Float32(2.0**-127)
++                    w0,w1,w2,w3=ld_global_v4_u32(key_addr+Int64(chunk)*Int64(16))
++                    dim_base=half*Int32(64)+Int32(chunk)*Int32(32)
++                    _store_decoded_word(sk_addr,key_idx,dim_base,w0,scale)
++                    _store_decoded_word(sk_addr,key_idx,dim_base+Int32(8),w1,scale)
++                    _store_decoded_word(sk_addr,key_idx,dim_base+Int32(16),w2,scale)
++                    _store_decoded_word(sk_addr,key_idx,dim_base+Int32(24),w3,scale)
++            cute.arch.sync_threads()
++            for r in cutlass.range(row_group, unroll=1):
++                row=row_base+Int64(r)
++                if row<Int64(rows):
++                    skip_row=Int32(0)
++                    if row_bound_active:
++                        if Uint64(begin)+Uint64(cta_start)>=Uint64(selection_lengths[row]):
++                            skip_row=Int32(1)
++                    if skip_row!=0:
++                        if Int32(tx)<Int32(64):
++                            write_col=cta_start+Int32(tx)
++                            if write_col<width:
++                                output[row*Int64(width)+Int64(write_col)]=Float32(-float('inf'))
++                    else:
++                        causal=Uint64(metadata[row*Int64(6)+Int64(1)])
++                        for part in cutlass.range_constexpr(2):
++                            cta_col=warp*Int32(16)+group+part*8
++                            kpos=key_pos[cta_col]
++                            valid[part]=Int32(0)
++                            if kpos>=0 and Uint64(kpos)<causal:
++                                valid[part]=Int32(1)
++                        live=cute.arch.vote_ballot_sync((valid[0]!=0) | (valid[1]!=0))
++                        if live!=0:
++                            acc.fill(Float32(0))
++                            for tile in cutlass.range_constexpr(8):
++                                a.fill(Uint32(0))
++                                column=Int64(tile*16+pair*2)
++                                col_idx=Int32(tile*16)+pair*Int32(2)
++                                for part in cutlass.range_constexpr(2):
++                                    if valid[part]!=0:
++                                        cta_col=warp*Int32(16)+group+part*8
++                                        sk_off=(cta_col*Int32(136)+col_idx)*Int32(2)
++                                        a[part]=ld_shared_u32(sk_addr+sk_off)
++                                        a[part+2]=ld_shared_u32(sk_addr+sk_off+Int32(16))
++                                for chunk in cutlass.range_constexpr(4):
++                                    head=Int64(chunk*8+group)
++                                    b0=Uint32(0)
++                                    b1=Uint32(0)
++                                    if use_qbf16:
++                                        qb16=(row*Int64(32)+head)*Int64(128)
++                                        b0=ld_global_nc_u32(get_ptr_as_int64(q_bf16,qb16+column))
++                                        b1=ld_global_nc_u32(get_ptr_as_int64(q_bf16,qb16+column+Int64(8)))
++                                    else:
++                                        qb=(row*Int64(32)+head)*Int64(64)
++                                        sb=(row*Int64(32)+head)*Int64(4)
++                                        b0=_pair(q,qs,qb,sb,column)
++                                        b1=_pair(q,qs,qb,sb,column+8)
++                                    d0,d1,d2,d3=bf16_mma_m16n8k16_f32(
++                                        acc[chunk,0],acc[chunk,1],acc[chunk,2],acc[chunk,3],
++                                        a[0],a[1],a[2],a[3],b0,b1)
++                                    acc[chunk,0]=d0
++                                    acc[chunk,1]=d1
++                                    acc[chunk,2]=d2
++                                    acc[chunk,3]=d3
++                            for part in cutlass.range_constexpr(2):
++                                for chunk in cutlass.range_constexpr(4):
++                                    for h in cutlass.range_constexpr(2):
++                                        dot=Float32(BFloat16(acc[chunk,part*2+h]))
++                                        weight=Float32(weights[row*Int64(32)+Int64(chunk*8+pair*2+h)])
++                                        vals[chunk,h]=Float32(BFloat16(cutlass.max(dot,Float32(0))*weight))
++                                x0=(vals[0,0]+vals[2,0])+(vals[1,0]+vals[3,0])
++                                x1=(vals[0,1]+vals[2,1])+(vals[1,1]+vals[3,1])
++                                x0=x0+cute.arch.shuffle_sync_bfly(x0,offset=2)
++                                x1=x1+cute.arch.shuffle_sync_bfly(x1,offset=2)
++                                x0=x0+cute.arch.shuffle_sync_bfly(x0,offset=1)
++                                x1=x1+cute.arch.shuffle_sync_bfly(x1,offset=1)
++                                result=Float32(BFloat16(x0+x1))
++                                col=start_col+group+part*8
++                                if pair==0 and col<width:
++                                    if valid[part]==0:
++                                        result=Float32(-float('inf'))
++                                    output[row*Int64(width)+Int64(col)]=result
++                        else:
++                            for part in cutlass.range_constexpr(2):
++                                col=start_col+group+part*8
++                                if pair==0 and col<width:
++                                    output[row*Int64(width)+Int64(col)]=Float32(-float('inf'))
++        else:
++            if Int32(tx)<Int32(64):
++                write_col=cta_start+Int32(tx)
++                if write_col<width:
++                    for rr in cutlass.range(row_group, unroll=1):
++                        row=row_base+Int64(rr)
++                        if row<Int64(rows):
++                            output[row*Int64(width)+Int64(write_col)]=Float32(-float('inf'))

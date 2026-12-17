@@ -657,20 +657,19 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // Requests arrive back-to-back while serving, so the loop spins: it is the
     // wakeup path and this is the GPU owner thread. A quiet connection switches
     // to the endpoint's QP completion event wait (`ibv_req_notify_cq` +
-    // completion-channel poll, which still busy-polls briefly) with an
-    // `idle_wait` upper bound. One wait covers one endpoint, so while idle the
-    // loop blocks on one connection per pass and rotates; the pass itself still
-    // sweeps every connection with a non-blocking poll, so a request on a
-    // connection other than the waited one is picked up when that wait ends:
-    // within one window, or two when the rotation wraps past it (three or more
-    // connections). The wait must therefore end after `idle_wait`
-    // (`LocalVerbsExpertConnection::poll`), not after an active exchange's
-    // timeout. Any request or admission resets the idle timer.
+    // completion-channel poll) with an upper bound on the wait. One wait covers
+    // one endpoint, so while idle the loop blocks on one connection per pass
+    // and rotates; the pass itself still sweeps every connection with a
+    // non-blocking poll, so a request on a connection other than the waited
+    // one is picked up when that wait ends. The wait must therefore end after
+    // the rotating window (`LocalVerbsExpertConnection::poll`), not after an
+    // active exchange's timeout; the native wait skips its active busy-poll
+    // budget for short windows so the idle worker still sleeps between
+    // completions. Any request or admission resets the idle timer.
     // Busy serving spins; after the shared idle-park time without a request
     // (`--idle-park-seconds`, 30 s by default) the loop parks on completion
     // events, so an idle worker uses no CPU.
     let idle_spin = cuteafd_transport::wait_policy::wait_policy().idle_park;
-    let idle_wait = Duration::from_millis(100);
     let mut last_activity = Instant::now();
     let mut idle_cursor = 0usize;
     // The unit counters' debug line: off unless `cuteafd::expert_stats` is enabled at
@@ -733,7 +732,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             let mut intake_blocked = false;
             let mut received = false;
             let wait = (intake == 0 && !executions.iter().any(Execution::has_staged)
-                && wait_index == Some(index)).then_some(idle_wait);
+                && wait_index == Some(index)).then(|| idle_wait_window(connections.len()));
             let mut serve = Serve { config: &config, executor_id, resident: &resident,
                 weights: &weights, exchange: &mut exchange, row_indices: &mut row_indices, skip_compute,
                 log_ingress: pending_steady_log };
@@ -746,7 +745,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 if let Some(unit) = ready_front { phases.ready(unit); }
                 let finished = match ready_front {
                     Some(unit) => connections[index].finish_deferred(|view, mapped, emit| {
-                        let response = Serve::device_response(view, mapped, executor_id, &config)?
+                        let response = Serve::device_response(view, mapped, executor_id)?
                             .with_pace(queues.pace(unit));
                         emit(ProtocolV2ExecutorResponseRef::Device(response))
                     }).and_then(|()| {
@@ -817,7 +816,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                                 queues.complete_ready(earlier.owner, &mut executions[earlier.owner])?;
                                 phases.ready(earlier);
                                 connections[index].finish_deferred(|view, mapped, emit| {
-                                    let response = Serve::device_response(view, mapped, executor_id, &config)?;
+                                    let response = Serve::device_response(view, mapped, executor_id)?;
                                     emit(ProtocolV2ExecutorResponseRef::Device(response))
                                 })?;
                                 holding[index].pop_front();
@@ -979,6 +978,14 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
 
 #[derive(Default)]
 struct IntakeStats { received: u64, send_ring_full: u64, empty_second_receive: u64 }
+
+/// Idle completion-event wait for one connection. One wait arms one endpoint;
+/// with several admitted connections a short rotating window bounds how long
+/// a frame queued on another connection waits behind it. A lone connection
+/// keeps the long window because nothing else can arrive.
+fn idle_wait_window(connections: usize) -> Duration {
+    if connections > 1 { Duration::from_millis(2) } else { Duration::from_millis(100) }
+}
 
 fn flush_after_sweep(staged: bool, blocked: bool, idle: impl FnOnce() -> Result<bool>) -> Result<bool> {
     Ok(staged && (blocked || idle()?))
@@ -1207,6 +1214,15 @@ mod phase_tests {
         assert!(phases.open.is_empty());
         assert!(phases.output.is_none());
     }
+
+    #[test]
+    fn idle_wait_window_stays_short_while_other_connections_may_receive() {
+        assert_eq!(idle_wait_window(0), Duration::from_millis(100));
+        assert_eq!(idle_wait_window(1), Duration::from_millis(100));
+        for connections in 2..=16 {
+            assert_eq!(idle_wait_window(connections), Duration::from_millis(2), "{connections} connections");
+        }
+    }
 }
 
 /// GPU publication follows owner FIFO; transport emission follows connection
@@ -1343,10 +1359,12 @@ impl<'w, 'a> Serve<'_, 'w, 'a> {
 
     /// The device response a launched request writes into its send slot.
     fn device_response(view: &cuteafd_transport::ExpertProtocolV2RequestView<'_>,
-        mapped: cuteafd_transport::ProtocolV2RequestDevicePayload, executor_id: u64,
-        config: &NativeExpertServiceConfig)
+        mapped: cuteafd_transport::ProtocolV2RequestDevicePayload, executor_id: u64)
         -> Result<cuteafd_transport::ExpertProtocolV2DeviceResponseRef<'static>> {
-        let request = Self::parse(view, config)?;
+        // `launch` parsed and validated this frame's canonical body before the
+        // unit entered the deferred FIFO; the transport holds the receive slot
+        // unchanged until this response is posted.
+        let request = BackboneRequest::from_validated_view(view.clone());
         let slot = mapped.response_slot.context("deferred request lost its response slot")?;
         let prefix = cuteafd_transport::EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         let bytes = request.plane_bytes()?;

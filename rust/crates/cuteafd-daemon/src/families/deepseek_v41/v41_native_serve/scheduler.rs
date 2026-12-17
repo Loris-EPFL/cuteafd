@@ -8,9 +8,11 @@ mod queue;
 mod round_failure;
 pub(super) mod stall;
 pub(crate) mod layout;
-use layout::ServingTarget;
+use layout::{DecodeLayout, ServingTarget, StaggerReset};
+use super::lane_stagger::{LayoutPlan, StaggerConfig};
 use super::scores::{ScoreRows, VOCAB};
 use crate::families::deepseek_v41::v41_backbone_cache::{CacheLease, UNIT_TOKENS};
+use crate::shared::serve::lane_phase::PhaseHandle;
 use cuteafd_engine::reserve::{Demand, KvReserve, Ledger, Lease, Room};
 use crate::families::deepseek_v41::v41_requests::RequestBatch;
 use crate::families::deepseek_v41::v41_backbone_lane::Capture;
@@ -48,8 +50,10 @@ pub(crate) fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary
     type Pass<'w, 'a> = crate::families::deepseek_v41::v41_target_pass::DistributedTargetPass<'w, 'a>;
     Pass::begin_request(first_transport)?;
     Pass::begin_request(second_transport)?;
+    let mut recent_rows = [0u32; 2];
     Pass::decode_round(lib, runtime, first, Some(&mut *second), requests, first_transport, Some(&mut *second_transport),
-        &mut active, &[vec![0], vec![]], Some(draft), &mut prefixes, &receive, admission::Wake::default())?;
+        &mut active, &[vec![0], vec![]], Some(draft), &mut prefixes, &receive, None,
+        &mut recent_rows, admission::Wake::default())?;
     ensure!(active.iter().all(Option::is_none), "distributed serving round did not retire its request");
     ensure!(requests.cache().request_id(lease).is_err(), "retired target lease remains live");
     let mut finished = 0;
@@ -250,14 +254,15 @@ pub(super) fn prepare_prefix_cache<'a>(lib: &'a NativeLibrary, args: &crate::cli
 /// the previous key shape when one is bound.
 fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache<'_>,
     kv_waiter: &cuteafd_engine::prefix::DeferredAdmission<admission::Prepared>,
-    media: &admission::Media<C>, prefilling: usize, reserve: &KvReserve, stalled: usize, decoding: usize)
+    media: &admission::Media<C>, prefilling: usize, reserve: &KvReserve, stalled: usize, decoding: usize,
+    phase: Option<&PhaseHandle>)
     -> serde_json::Value {
     // Deliberately exports the cache's whole effective `Config` under
     // `host_cache_config` (packet HC-9), not just `store_pace_ns`: fleet
     // operators tune several of these knobs, and one key keeps the export
     // forward-compatible as new knobs land.
     let forced_counters = crate::shared::draft::forced::counters();
-    let stats = serde_json::json!({
+    let mut stats = serde_json::json!({
         "host_cache": prefixes.host_metrics(),
         "host_cache_config": prefixes.host_config(),
         // The engine's prefix counters: hits by kind, hit tokens, host promotions (host-tier
@@ -287,6 +292,19 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
         // `graph_instantiate_ns` groups).
         "active": decoding,
     });
+    if let Some(gate) = phase {
+        let phase = gate.snapshot();
+        stats["lane_phase"] = serde_json::json!({
+            "enabled": phase.enabled,
+            "owner": phase.owner,
+            "next": phase.next,
+            "waiting": phase.waiting,
+            "acquired": phase.acquired,
+            "released": phase.released,
+            "bypass": phase.bypass,
+            "last_wait_ns": phase.last_wait_ns,
+        });
+    }
     stats
 }
 
@@ -786,12 +804,18 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
                 return if reset { self.reset_links() } else { Ok(()) };
             }
         };
+        if let Some(draft) = self.draft.as_deref_mut() {
+            if let Err(error) = draft.begin_copy_tracking(id, &self.args.snapshot, &prompt, cached) {
+                tracing::warn!(request_id=id, %error, "suffix-copy state initialization failed; continuing without copy");
+            }
+        }
         // The lane it was announced on at admission (queued prompts count in `loads`).
         let lane = ticket.lane();
         let loop_abort = self.args.loop_abort.config().guard(job.finish_detail.clone(), id);
         let mut request = Active { constraint, forced: crate::shared::draft::forced::Settings::from_args(self.args),
             ticket, lease, job, decoder, anchor, generated: 0, buffered: 0,
-            finished: false, cacheable: false, failed: false, tokens: prompt, image_keys, next_after_commit,
+            finished: false, cacheable: false, failed: false,
+            tokens: prompt, image_keys, next_after_commit,
             reserve, stalled: false, loop_abort };
         request.ticket.first(request.anchor);
         if let Err(error) = request.emit(&[request.anchor]) {
@@ -905,6 +929,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     vision: &mut crate::families::deepseek_v41::v41_vision_encoder::Encoder,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
     mut prefixes: PrefixCache<'a>,
+    stagger: Option<(StaggerConfig, PhaseHandle)>,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if args.prefill_packing == crate::shared::prefill_packing::PackingMode::Exact {
@@ -914,11 +939,16 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             "native coordinator exact cap differs from validated inventory");
     }
     let lanes = args.resolved_decode_lanes();
+    let decode_rows = args.resolved_decode_rows() as usize;
     ensure!(second.is_some() == (lanes > 1) && second_transport.is_some() == (lanes > 1),
         "V4.1 serve owners differ from the {lanes} resolved decode lane(s)");
     let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
     let _stall_watch = stall::spawn();
     let mut active: Vec<Option<Active<'a>>> = (0..args.concurrency).map(|_| None).collect();
+    let mut previous_layout: Option<LayoutPlan> = None;
+    // Each lane's most recent actually-staged round row total (zero before the
+    // first round after process start; refreshed by every lane round).
+    let mut recent_lane_rows: [u32; 2] = [0; 2];
     let mut compiler = crate::shared::constraints::Compiler::new(lib, args.snapshot.join("tokenizer.json"), VOCAB);
     let mut id = 0u64;
     let mut closed = false;
@@ -974,7 +1004,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 // Requests finished in the last round are retired just below: not decoding.
                 *slot = serving_stats(&prefixes, &kv_waiter, &media, prefills.len(), &reserve,
                     active.iter().flatten().filter(|r| r.stalled).count(),
-                    active.iter().flatten().filter(|r| !(r.finished || r.job.events.is_closed())).count());
+                    active.iter().flatten().filter(|r| !(r.finished || r.job.events.is_closed())).count(),
+                    stagger.as_ref().map(|(_, gate)| gate));
             }
         }
         if let Some(live) = console::live().filter(|live| live.gauges_due()) {
@@ -1051,7 +1082,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                         // `active` is empty here (it counts in `busy_slots`), so the
                         // published `phases.active_decode` is 0 across the wait.
                         *slot = serving_stats(&prefixes, &kv_waiter, &media, prefills.len(), &reserve,
-                            active.iter().flatten().filter(|r| r.stalled).count(), active.iter().flatten().count());
+                            active.iter().flatten().filter(|r| r.stalled).count(), active.iter().flatten().count(),
+                            stagger.as_ref().map(|(_, gate)| gate));
                         stats_published = Instant::now();
                     }
                     // Idle is exactly this wait: nothing admitted, nothing queued.
@@ -1311,9 +1343,44 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             reserve_round(&mut reserve, requests, &mut active, &holders, &mut prefixes, draft.as_deref_mut(),
                 verify_rows, limit)?;
         }
-        let members: [Vec<usize>; 2] = std::array::from_fn(|lane| active.iter().enumerate()
+        let mut members: [Vec<usize>; 2] = std::array::from_fn(|lane| active.iter().enumerate()
             .filter_map(|(slot, request)| request.as_ref().filter(|r| r.lane() == lane && !r.finished && !r.stalled
                 && !r.job.events.is_closed()).map(|_| slot)).collect());
+        let mut layout_choice: Option<DecodeLayout<'_>> = None;
+        let mut gate_reset: Option<StaggerReset<'_>> = None;
+        if let Some((config, gate)) = stagger.as_ref() {
+            let previous = previous_layout;
+            let one_lane_capacity = lane_capacity(active.len(), 1);
+            let (plan, chosen, rows_est, times) = layout::choose_layout(
+                active.as_mut_slice(),
+                decode_rows,
+                one_lane_capacity,
+                config,
+                previous,
+                recent_lane_rows,
+                |entry| entry.as_ref().map(|request| request.lane()),
+                |entry, lane| {
+                    if let Some(request) = entry.as_mut() { request.ticket.set_lane(lane); }
+                },
+                |entry| entry.as_ref().is_some_and(|request| !request.finished && !request.stalled
+                    && !request.job.events.is_closed()),
+            );
+            previous_layout = Some(plan);
+            let reset = StaggerReset::new(gate);
+            reset.set_enabled(plan.stagger_enabled());
+            tracing::info!(target: "cuteafd::lane_schedule", layout = plan.name(),
+                active0 = times.active_requests_per_lane[0],
+                active1 = times.active_requests_per_lane[1],
+                members0 = chosen[0].len(), members1 = chosen[1].len(),
+                rows_est = ?rows_est, rows0 = ?times.rows_per_lane[0], rows1 = ?times.rows_per_lane[1],
+                recent_lane_rows0 = recent_lane_rows[0], recent_lane_rows1 = recent_lane_rows[1],
+                t_lock_us = ?times.lock_us, t_stagger_us = ?times.stagger_us,
+                t_merge_us = ?times.merge_us, force = config.force,
+                previous = ?previous, "V4.1 decode layout selected");
+            members = chosen;
+            layout_choice = Some(DecodeLayout { plan, gate: Some(gate) });
+            gate_reset = Some(reset);
+        }
         if members.iter().all(Vec::is_empty) {
             // Every decoding request waits for units: a retirement or snapshot capture frees them.
             if active.iter().flatten().any(|r| r.stalled) { std::thread::sleep(Duration::from_millis(1)); }
@@ -1347,18 +1414,29 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         let cycle = (!whole && !prefills.is_empty()).then(Instant::now);
         stall::mark(stall::Phase::Decode, active.iter().flatten().count() + prefills.len());
         let decode_started = cycle.unwrap_or_else(Instant::now);
-        let result = room.and_then(|_| P::decode_round(lib, runtime, first, second.as_deref_mut(),
-            requests, first_transport, second_transport.as_deref_mut(), &mut active, &members,
-            draft.as_deref_mut(), &mut prefixes, receive,
-            admission::Wake { media_pending: media.len() > 0,
-                media_slots: media.len() + prefills.len(),
-                host_pending: {
-                    let donors: Vec<(bool, &admission::Prepared)> = prefills.iter().filter_map(|queued| queued.request())
-                        .map(|waiting| (!waiting.images, &waiting.prepared)).collect();
-                    host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)
-                },
-                retry: kv_waiter.pending().map(|prepared| (&prepared.job, requests.release_epoch())),
-                prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())) }));
+        let result = match room {
+            Ok(()) => {
+                let result = P::decode_round(lib, runtime, first, second.as_deref_mut(),
+                    requests, first_transport, second_transport.as_deref_mut(), &mut active, &members,
+                    draft.as_deref_mut(), &mut prefixes, receive, layout_choice,
+                    &mut recent_lane_rows,
+                    admission::Wake { media_pending: media.len() > 0,
+                        media_slots: media.len() + prefills.len(),
+                        host_pending: {
+                            let donors: Vec<(bool, &admission::Prepared)> = prefills.iter().filter_map(|queued| queued.request())
+                                .map(|waiting| (!waiting.images, &waiting.prepared)).collect();
+                            host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)
+                        },
+                        retry: kv_waiter.pending().map(|prepared| (&prepared.job, requests.release_epoch())),
+                        prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())) });
+                drop(gate_reset.take());
+                result
+            }
+            Err(error) => {
+                drop(gate_reset.take());
+                Err(error)
+            }
+        };
         // The call's wall time, whether prompts were waiting to prefill behind it, and
         // its member rows.
         let decode_elapsed = decode_started.elapsed();
@@ -1713,17 +1791,26 @@ pub(crate) struct SamplingMember {
 /// these.
 pub(crate) fn build_target_sampling_plan(members: &[SamplingMember], inputs: &[Vec<u32>],
 ) -> Result<SamplingPlan> {
+    ensure!(members.len() == inputs.len(), "sampling member count differs from row inputs");
+    let rows: Vec<usize> = inputs.iter().map(Vec::len).collect();
+    build_target_sampling_plan_rows(members, &rows)
+}
+
+/// [`build_target_sampling_plan`] from per-member row counts, including
+/// trailing padded rows whose masks are `None`.
+fn build_target_sampling_plan_rows(members: &[SamplingMember], rows: &[usize]) -> Result<SamplingPlan> {
     let mut plan = SamplingPlan {
         rows: Vec::new(), greedy: Vec::new(), route: Vec::new(), mask: Vec::new(),
         params: Vec::new(), position: Vec::new(),
     };
-    for (meta, input) in members.iter().zip(inputs) {
+    ensure!(members.len() == rows.len(), "sampling member count differs from row counts");
+    for (meta, &rows) in members.iter().zip(rows) {
         let params = meta.params;
         ensure!(
-            meta.row_masks.len() == input.len(),
+            meta.row_masks.len() == rows,
             "sampling row masks differ from the member's rows"
         );
-        for index in 0..input.len() {
+        for index in 0..rows {
             let greedy = params.is_greedy();
             let output_row = u32::try_from(plan.rows.len()).context("sampled row index overflow")?;
             let needs_mask = meta.row_masks[index].is_some();
@@ -1924,29 +2011,37 @@ impl SamplingRound {
 /// `trace` mirrors the commit-side `cuteafd::logit_trace` gate so both sides
 /// agree on which rows are downloaded.
 fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
-    inputs: &[Vec<u32>], trace: bool,
+    inputs: &[Vec<u32>], padding: &[usize], trace: bool,
 ) -> Result<SamplingRound> {
+    ensure!(padding.len() == inputs.len() && members.len() == inputs.len(),
+        "sampling member count differs from padding count");
     let mut resolved: Vec<SamplingMember> = Vec::with_capacity(members.len());
-    for (&slot, input) in members.iter().zip(inputs) {
+    let mut row_counts = Vec::with_capacity(members.len());
+    for (member, (&slot, input)) in members.iter().zip(inputs).enumerate() {
         let request = active[slot].as_ref().unwrap();
-        let row_masks = match request.constraint.as_ref() {
+        let extra = padding[member];
+        let real_masks = match request.constraint.as_ref() {
             Some(constraint) => constraint.prepare_verification_masks(input)
                 .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
             None => vec![None; input.len()],
         };
         // These extents still have an owning request, before any kernel reads
         // the packed arena. Aggregate output extents below remain round faults.
-        if row_masks.len() != input.len() || row_masks.iter().flatten().any(|mask| mask.len() != VOCAB.div_ceil(32)) {
+        if real_masks.len() != input.len() || real_masks.iter().flatten().any(|mask| mask.len() != VOCAB.div_ceil(32)) {
             return Err(crate::shared::serve::RequestFailure::new(request.id(), "sampling member mask extent differs").into());
         }
+        let mut row_masks = real_masks;
+        row_masks.extend(std::iter::repeat_n(None, extra));
+        let rows = row_masks.len();
+        row_counts.push(rows);
         resolved.push(SamplingMember {
             params: request.job.sampling,
             base_position: request.generated as u64,
             row_masks,
         });
     }
-    let plan = build_target_sampling_plan(&resolved, inputs)?;
-    let rows: usize = inputs.iter().map(Vec::len).sum();
+    let plan = build_target_sampling_plan_rows(&resolved, &row_counts)?;
+    let rows: usize = plan.rows.len();
     let mut arena = vec![0u32; rows * VOCAB.div_ceil(32)];
     // Only the rows the device will actually read are staged. A fallback row is
     // already `NO_MASK` in the plan, so its arena slice stays zero and the
@@ -2160,14 +2255,113 @@ pub(super) fn lane_capacity(slots: usize, lanes: usize) -> usize {
     slots.div_ceil(lanes.max(1)).min(cuteafd_core::v41_lane_members(lanes.max(1)))
 }
 
+/// `V41_PAD_ROWS=on|off` (default off): pad a decode lane's verify batch to the
+/// next captured graph row bucket with trailing rows whose Spark routes are
+/// masked and whose sampling/cache results are ignored. Off leaves every batch
+/// exact-row.
+fn pad_rows_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| parse_pad_rows(std::env::var("V41_PAD_ROWS").ok().as_deref()));
+    *ENABLED
+}
+
+fn parse_pad_rows(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true"))
+}
+
+/// Graph row buckets for padded decode/verify shapes (TensorFold `rowtab`).
+/// Small batches keep exact widths; only larger verify shapes round up.
+const VERIFY_ROW_BUCKETS: [usize; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64];
+
+/// Smallest bucket holding `rows` within the admitted decode row capacity.
+fn verify_row_bucket(rows: usize, capacity: usize) -> Option<usize> {
+    if rows == 0 || rows > capacity { return None; }
+    VERIFY_ROW_BUCKETS.iter().copied().find(|&bucket| bucket >= rows && bucket <= capacity)
+}
+
+/// Per-member trailing padding counts for a decode lane batch. Only the last
+/// member is padded, so every real row remains the flat prefix of the batch
+/// (sampling, commit and console offsets stay real-row indexed). Returns all
+/// zeroes when the key is off, the batch is already on a bucket, the context or
+/// source-page reservation cannot hold the trailing rows, or the lane row
+/// capacity is exceeded.
+pub(super) fn plan_verify_padding(requests: &Requests<'_>, active: &[Option<Active<'_>>],
+    members: &[usize], inputs: &[Vec<u32>]) -> Result<Vec<usize>> {
+    let mut padding = vec![0usize; members.len()];
+    if !pad_rows_enabled() || members.is_empty() || members.len() != inputs.len() { return Ok(padding); }
+    let total = inputs.iter().try_fold(0usize, |sum, input|
+        sum.checked_add(input.len()).context("verify row count overflow"))?;
+    let capacity = crate::families::deepseek_v41::graph_policy::max_decode_rows() as usize;
+    let Some(bucket) = verify_row_bucket(total, capacity) else { return Ok(padding); };
+    let extra = bucket - total;
+    if extra == 0 { return Ok(padding); }
+    let last = members.len() - 1;
+    let request = active[members[last]].as_ref().context("padded decode member is missing")?;
+    let rows = inputs[last].len().checked_add(extra).context("padded verify row count overflow")?;
+    let Ok(rows_u32) = u32::try_from(rows) else { return Ok(padding); };
+    let committed = requests.cache().committed_end(request.lease)?;
+    if committed.checked_add(rows as u64).is_none_or(|end| end > 1_048_576) { return Ok(padding); }
+    // The trailing proposal rows must fit the last member's bound source pages
+    // even though commit will reject them; otherwise preparation would fail.
+    if requests.cache().check_append_capacity(&[(request.lease, rows_u32)]).is_err() { return Ok(padding); }
+    padding[last] = extra;
+    Ok(padding)
+}
+
 fn prepare_decode_lane<'a>(requests: &mut Requests<'a>, active: &[Option<Active<'a>>],
-    members: &[usize], inputs: &[Vec<u32>], speculative: bool) -> Result<RequestBatch> {
+    members: &[usize], inputs: &[Vec<u32>], padding: &[usize], speculative: bool) -> Result<RequestBatch> {
     validate_proposals(active, members, inputs)?;
+    ensure!(padding.len() == inputs.len(), "decode proposals differ from padding count");
     let work: Vec<_> = members.iter().zip(inputs).map(|(&slot, tokens)| RequestTokens {
         lease: active[slot].as_ref().unwrap().lease, tokens, image_mask: None,
         kind: if speculative { ExpertV2SourceKind::MtpVerify } else { ExpertV2SourceKind::Decode },
     }).collect();
-    requests.prepare(&work)
+    if padding.iter().any(|&extra| extra > 0) {
+        requests.prepare_padded(&work, padding)
+    } else {
+        requests.prepare(&work)
+    }
+}
+
+#[cfg(test)]
+mod verify_padding_tests {
+    use super::*;
+
+    #[test]
+    fn pad_rows_key_defaults_off_and_verify_buckets_match_graph_rows() {
+        assert!(!parse_pad_rows(None));
+        assert!(!parse_pad_rows(Some("off")));
+        assert!(!parse_pad_rows(Some("0")));
+        assert!(parse_pad_rows(Some("on")));
+        assert!(parse_pad_rows(Some("1")));
+        assert!(parse_pad_rows(Some("TRUE")));
+        for rows in 1..=64usize {
+            let bucket = verify_row_bucket(rows, 64).unwrap();
+            assert!(bucket >= rows && bucket <= 64);
+            assert_eq!(bucket, *VERIFY_ROW_BUCKETS.iter().find(|&&b| b >= rows).unwrap());
+        }
+        assert_eq!(verify_row_bucket(0, 64), None);
+        assert_eq!(verify_row_bucket(65, 64), None);
+        assert_eq!(verify_row_bucket(17, 24), Some(24));
+        assert_eq!(verify_row_bucket(17, 16), None);
+    }
+
+    #[test]
+    fn padded_sampling_rows_keep_real_masks_and_leave_padding_unmasked() {
+        use cuteafd_core::TargetSamplingParams;
+        let member = SamplingMember {
+            params: TargetSamplingParams::greedy(),
+            base_position: 10,
+            row_masks: vec![None, None, None, None, None],
+        };
+        let plan = build_target_sampling_plan_rows(&[member], &[5]).unwrap();
+        assert_eq!(plan.rows.len(), 5);
+        assert_eq!(plan.position, vec![10, 11, 12, 13, 14]);
+        assert!(plan.mask.iter().all(Option::is_none));
+        assert!(plan.rows.iter().all(|row|
+            row.row.mask_row == cuteafd_ffi::CUTEAFD_V41_SAMPLER_NO_MASK_ROW
+                && row.row.flags & cuteafd_ffi::CUTEAFD_V41_SAMPLER_FLAG_NO_MASK != 0));
+    }
 }
 
 /// Start a newly admitted request's Engram look-ahead with the units it will
@@ -2285,6 +2479,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     lane: usize, pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
     transport: &mut NativeTp4Wave<'a>, active: &mut [Option<Active<'a>>],
     members: &[usize], mut draft: Option<&mut DraftRuntime<'_, 'a>>, retain_enabled: bool,
+    recent_rows: &mut [u32; 2],
 ) -> Result<()> {
     let _capture_watch = crate::shared::decode_graph::CaptureWatch::round();
     let started = Instant::now();
@@ -2311,6 +2506,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             (request.id(), request.tokens.as_slice(), request.job.max_tokens.saturating_sub(request.generated))
         }).collect();
         draft.prepare_prediction(lane, &contexts);
+        draft.prepare_copy(lane, &contexts);
     }
     let mut inputs = if let Some(draft) = draft.as_deref_mut() {
         match draft.propose(lane, &seeds) {
@@ -2331,6 +2527,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             crate::shared::serve::RequestFailure::new(r.id(), error))?; }
         if crate::shared::probe::no_speculation(&r.job.probe) { input.truncate(1); }
     }
+    let padding = plan_verify_padding(requests, active, members, &inputs)?;
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
     let compact = !tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG)
@@ -2351,11 +2548,13 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     // A traced round still takes this path, but `SamplingRound::trace_rows` then
     // downloads every row for `top_two`.
     let sampling_round = (!compact && round_has_device_rows(active, members)).then(||
-        build_sampling_round(active, members, &inputs,
+        build_sampling_round(active, members, &inputs, &padding,
             tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG))).transpose()?;
     // Forced rows in a no-drafter round still submit multi-row verify work.
     let speculative_rows = speculative || inputs.iter().any(|input| input.len() > 1);
-    let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative_rows)?);
+    let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, &padding, speculative_rows)?);
+    let staged_rows = batch.as_ref().unwrap().cache()?.positions().len();
+    recent_rows[lane] = u32::try_from(staged_rows).unwrap_or(u32::MAX);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
     let batch_id = batch.as_ref().unwrap().cache()?.identity();
@@ -3724,7 +3923,7 @@ mod sampling_tests {
         let mut encoder = cuteafd_engine::media::FakeEncoder::default();
         let media = admission::Media::new(&mut encoder, 4).unwrap();
         let reserve = KvReserve::new(cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 131_072).unwrap(), UNIT_TOKENS);
-        let snapshot = serving_stats(&disabled, &waiter, &media, 2, &reserve, 2, 0);
+        let snapshot = serving_stats(&disabled, &waiter, &media, 2, &reserve, 2, 0, None);
         assert!(snapshot["admission"]["deferred"].is_u64(), "missing admission deferred in {snapshot}");
         for key in ["top_ups", "stalls", "early_terminations", "deadlock_breaks", "admission_waits"] {
             assert!(snapshot["kv_reserve"]["stats"][key].is_u64(), "missing kv_reserve {key} in {snapshot}");
@@ -3745,7 +3944,7 @@ mod sampling_tests {
         }
         // A configured bank keeps the **full** key set (the host keys stay null
         // here, because this fixture has no host cache attached either).
-        let configured = serving_stats(&PrefixCache::configured(8), &waiter, &media, 0, &reserve, 0, 0);
+        let configured = serving_stats(&PrefixCache::configured(8), &waiter, &media, 0, &reserve, 0, 0, None);
         assert!(configured["prefix"]["promotions"].is_u64(), "{configured}");
         assert!(configured["host_cache"].is_null(), "{configured}");
         assert!(configured["host_cache_config"].is_null(), "{configured}");
@@ -4257,15 +4456,36 @@ mod telemetry_tests {
         let media = admission::Media::new(&mut encoder, 4).unwrap();
         let reserve = KvReserve::new(cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 131_072).unwrap(), UNIT_TOKENS);
         let prefixes = PrefixCache::disabled();
-        let mut busy = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 3);
+        let mut busy = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 3, None);
         crate::shared::probe::graph_capture_stats(&mut busy);
         assert_eq!(busy["phases"]["active_decode"], 3);
-        let mut idle = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 0);
+        let mut idle = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 0, None);
         crate::shared::probe::graph_capture_stats(&mut idle);
         assert_eq!(idle["phases"]["active_decode"], 0, "the idle publish must not keep the busy count");
         assert!(idle["graph_instantiate_ns"].is_u64());
         // The exchange group is published beside it, per rank.
         assert_eq!(idle["exchange"]["expert_prefill_units"]["units_total"].as_array().unwrap().len(),
             cuteafd_core::MAX_SPARK_WORLD);
+    }
+
+    #[test]
+    fn lane_phase_stats_are_key_gated_and_report_gate_state() {
+        use super::*;
+        let waiter = cuteafd_engine::prefix::DeferredAdmission::default();
+        let mut encoder = cuteafd_engine::media::FakeEncoder::default();
+        let media = admission::Media::new(&mut encoder, 4).unwrap();
+        let reserve = KvReserve::new(cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 131_072).unwrap(), UNIT_TOKENS);
+        let prefixes = PrefixCache::disabled();
+        let default_off = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 1, None);
+        assert!(default_off.get("lane_phase").is_none(), "default off adds no stats key");
+        let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+        gate.set_enabled(true);
+        let armed = serving_stats(&prefixes, &waiter, &media, 0, &reserve, 0, 1, Some(&gate));
+        let phase = &armed["lane_phase"];
+        assert_eq!(phase["enabled"].as_bool(), Some(true));
+        assert!(phase["owner"].is_null());
+        assert_eq!(phase["waiting"], serde_json::json!([false, false]));
+        assert!(phase["acquired"].is_u64() && phase["released"].is_u64()
+            && phase["bypass"].is_u64() && phase["last_wait_ns"].is_u64(), "{phase}");
     }
 }

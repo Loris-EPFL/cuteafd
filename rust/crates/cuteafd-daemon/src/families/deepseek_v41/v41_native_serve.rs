@@ -3,6 +3,7 @@ use prefill_target::PrefillTarget;
 use speculative::DraftChain;
 pub(crate) mod speculative;
 pub(crate) mod scheduler;
+pub(crate) mod lane_stagger;
 pub(crate) mod console;
 pub(crate) mod verify_routes;
 mod distributed;
@@ -410,6 +411,16 @@ fn worker(
     ensure!(!args.tp2_output_projection || args.rtx_gpus==2,"--tp2-output-projection requires --rtx-gpus 2");
     ensure!(!args.tp2_query_projection || args.rtx_gpus==2,"--tp2-query-projection requires --rtx-gpus 2");
     ensure!(!args.tp2_attention || args.rtx_gpus==2,"--tp2-attention requires --rtx-gpus 2");
+    let stagger = lane_stagger::StaggerConfig::from_env()?;
+    if stagger.enabled && args.rtx_gpus != 2 {
+        let lanes = args.resolved_decode_lanes();
+        ensure!(lanes == 2, "V41_LANE_STAGGER=on requires DECODE_LANES=2 (resolved {lanes})");
+        ensure!(!crate::families::deepseek_v41::v41_backbone_lane::merge::merge_requested()?,
+            "V41_LANE_STAGGER=on and CUTEAFD_DIAG_V41_LANE_MERGE=on are mutually exclusive");
+        ensure!(std::env::var(crate::families::deepseek_v41::v41_backbone_lane::LANE_PHASE_ENV)
+                .map_or(true, |phase| phase.is_empty() || phase == "off"),
+            "V41_LANE_STAGGER=on and CUTEAFD_DIAG_V41_LANE_PHASE=alternate are mutually exclusive");
+    }
     if args.rtx_gpus == 2 {
         // Probe before the distributed loader reserves either device's weights.
         // SAFETY: the configured native library is trusted and remains live for the probe.
@@ -425,7 +436,7 @@ fn worker(
         // Restore the home device even when a directional probe fails.
         let restore = library.cuda_set_device(0);
         require_planned_peer(probe, restore)?;
-        return distributed::worker(args, receive, ready, stats);
+        return distributed::worker(args, receive, ready, stats, stagger);
     }
     // SAFETY: the configured library remains owned by this worker until all CUDA work drains.
     let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
@@ -521,6 +532,10 @@ fn worker(
         lib.v41_compact_reducer()?.require_rank_count(world.topology().world_size() as u32)?;
         Some(world)
     } else { None };
+    if stagger.enabled {
+        ensure!(spark_world.is_some() && remote_experts && expert_world > 0,
+            "V41_LANE_STAGGER=on requires remote Spark decode links");
+    }
     let start = Instant::now();
     admission::startup_phase(&lib, "v41/startup", device_total)?;
     use crate::shared::experts::rtx::{dense, push::PushPolicy};
@@ -658,14 +673,40 @@ fn worker(
     // Every Spark world reserves its exact physical rank plane count.
     // Each decode lane's link at its own width (P3); the prefill link below at the unit.
     let lane_set = crate::shared::serve::lanes::LaneSet::default();
-    let decode_transport = |lane: crate::shared::serve::lanes::LaneLease<'_>| match spark_world {
-        Some(world) => NativeTp4Wave::new(&lib, spark_transport(&args.peers, decode_rows,
-            protocol_v2_timing, world, u32::try_from(lane.index())?)?,
-            NativeTp4Wave::device_bytes_for(decode_rows, expert_world)?),
-        None => NativeTp4Wave::unlinked(&lib, decode_rows),
+    let phase_gate = if stagger.enabled {
+        let gate = crate::shared::serve::lane_phase::LanePhaseGate::new();
+        tracing::info!(min_active = stagger.min_active, min_stagger_rows = ?stagger.min_stagger_rows,
+            max_stagger_rows = ?stagger.max_stagger_rows, stagger_margin = ?stagger.stagger_margin,
+            merged_margin = ?stagger.merged_margin, hysteresis = ?stagger.hysteresis,
+            force = stagger.force, decode_rows, lanes,
+            "V41 lane stagger armed for two decode lanes");
+        Some(gate)
+    } else { None };
+    let transport_phase = phase_gate.clone();
+    let decode_transport = |lane: crate::shared::serve::lanes::LaneLease<'_>| {
+        let phase = transport_phase.as_ref().map(|gate| (gate.clone(), lane.index() as u8));
+        match spark_world {
+            Some(world) => NativeTp4Wave::with_phase(&lib, spark_transport(&args.peers, decode_rows,
+                protocol_v2_timing, world, u32::try_from(lane.index())?)?,
+                NativeTp4Wave::device_bytes_for(decode_rows, expert_world)?, phase),
+            None => NativeTp4Wave::unlinked(&lib, decode_rows),
+        }
     };
     let mut transport = decode_transport(lane_set.lease(0))?;
     let mut second_transport = (lanes > 1).then(|| decode_transport(lane_set.lease(1))).transpose()?;
+    if stagger.enabled {
+        ensure!(spark_world.is_some() && transport.spark_world() > 0
+                && second_transport.as_ref().is_some_and(|second| second.spark_world() > 0),
+            "V41_LANE_STAGGER=on requires two remote Spark decode links");
+        for layer in 0..40 {
+            ensure!(!transport.has_tp2_layer(layer) && !transport.has_tp2_shared_layer(layer),
+                "V41_LANE_STAGGER=on cannot combine with a TP2 decode layer");
+            if let Some(second) = second_transport.as_ref() {
+                ensure!(!second.has_tp2_layer(layer) && !second.has_tp2_shared_layer(layer),
+                    "V41_LANE_STAGGER=on cannot combine with a TP2 decode layer");
+            }
+        }
+    }
     admission::startup_phase(&lib, "v41/transport", device_total)?;
     // `CUTEAFD_DIAG_V41_LANE_MERGE=on`: one Spark request per same-layer pair
     // of decode lanes (`CUTEAFD_DIAG_V41_LANE_SKEW=on` measures the skew it
@@ -993,8 +1034,11 @@ fn worker(
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");
     let health = vision.health_handle();
+    let serve_stagger = if stagger.enabled {
+        Some((stagger, phase_gate.clone().expect("lane stagger gate")))
+    } else { None };
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(),
-        &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, || {
+        &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, serve_stagger, || {
             ready.take().context("startup readiness missing")?
                 .send(Ok((health, args.max_context_tokens)))
                 .map_err(|_| anyhow::anyhow!("API startup cancelled"))

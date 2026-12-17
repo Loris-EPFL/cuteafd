@@ -720,10 +720,11 @@ fn console_layout(args: &ServeArgs, model: &str) -> Result<crate::shared::consol
     layout.speculator = args.draft.as_deref().map(|snapshot| {
         let depth = block_dspark::DsparkConfig::read(snapshot)?.drafts();
         Ok::<_, anyhow::Error>(console::Speculator { name: "dSpark".into(), positions: depth,
-            policy: args.draft_length.label(depth) })
+            policy: args.draft_length.label(depth, cuteafd_core::HeadScore::Probability) })
     }).transpose()?;
     if args.mtp > 0 {
-        layout.speculator = Some(console::Speculator { name: "MTP".into(), positions: usize::from(args.mtp), policy: args.draft_length.label(usize::from(args.mtp)) });
+        layout.speculator = Some(console::Speculator { name: "MTP".into(), positions: usize::from(args.mtp),
+            policy: args.draft_length.label(usize::from(args.mtp), cuteafd_core::HeadScore::None) });
     }
     Ok(layout)
 }

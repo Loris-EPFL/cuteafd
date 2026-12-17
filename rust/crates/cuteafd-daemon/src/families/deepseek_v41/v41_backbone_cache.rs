@@ -55,6 +55,10 @@ pub(crate) struct CacheWork {
 }
 struct BatchRequest {
     work: CacheWork,
+    /// Trailing rows of `work.tokens` added only to reach a captured graph row
+    /// bucket. Their expert routes are masked and their results are never
+    /// accepted or committed.
+    padded: u32,
     id: u64,
     version: u64,
     position: u64,
@@ -90,10 +94,12 @@ impl CacheBatch {
         self.requests
             .iter()
             .flat_map(|r| {
+                let real = r.work.tokens.saturating_sub(r.padded);
                 (0..r.work.tokens).map(move |i| ExpertRow {
                     request_id: r.id,
                     position: r.position + u64::from(i),
                     kind: r.work.kind,
+                    padded: i >= real,
                 })
             })
             .collect()
@@ -492,7 +498,14 @@ impl<'a> BackboneCache<'a> {
         Ok(r.end)
     }
     pub fn plan(&self, work: &[CacheWork]) -> Result<CacheBatch> {
-        self.plan_stage(work, false, false)
+        self.plan_stage(work, false, false, None)
+    }
+    /// Plan a decode/verify batch whose members carry trailing padding rows
+    /// (`padding[i]` of member `i`'s tokens). Padding rows are exposed as
+    /// `ExpertRow::padded` and contribute nothing on commit.
+    pub fn plan_padded(&self, work: &[CacheWork], padding: &[u32]) -> Result<CacheBatch> {
+        ensure!(padding.len() == work.len(), "cache batch padding count differs");
+        self.plan_stage(work, false, false, Some(padding))
     }
     pub fn stage(&self, lease: CacheLease) -> Result<CacheStage> {
         Ok(self.request(lease)?.phase.stage())
@@ -545,14 +558,21 @@ impl<'a> BackboneCache<'a> {
         work.iter().map(|&(lease, tokens)| Ok((self.request(lease)?.sources[source], tokens))).collect()
     }
     pub fn plan_replay(&self, work: &[CacheWork]) -> Result<CacheBatch> {
-        self.plan_stage(work, true, false)
+        self.plan_stage(work, true, false, None)
     }
-    fn plan_stage(&self, work: &[CacheWork], replay: bool, reserve: bool) -> Result<CacheBatch> {
+    fn plan_stage(&self, work: &[CacheWork], replay: bool, reserve: bool, padding: Option<&[u32]>) -> Result<CacheBatch> {
         self.healthy()?;
         ensure!(
             !work.is_empty() && work.len() <= cuteafd_core::V41_MAX_REQUESTS,
             "invalid cache batch request count"
         );
+        if let Some(padding) = padding {
+            ensure!(padding.len() == work.len(), "cache batch padding count differs");
+            ensure!(
+                padding[..padding.len().saturating_sub(1)].iter().all(|&extra| extra == 0),
+                "cache batch padding is only supported on the last member"
+            );
+        }
         let mut stage = None;
         let mut rows = 0usize;
         let mut requests = Vec::with_capacity(work.len());
@@ -560,6 +580,15 @@ impl<'a> BackboneCache<'a> {
             ensure!(
                 item.tokens > 0 && !work[..i].iter().any(|w| w.lease == item.lease),
                 "empty or duplicate cache batch request"
+            );
+            let padded = match padding {
+                Some(padding) => padding[i],
+                None => 0,
+            };
+            ensure!(padded <= item.tokens, "cache batch padding exceeds proposed tokens");
+            ensure!(
+                padded == 0 || matches!(item.kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify),
+                "cache batch padding requires decode or verify rows"
             );
             rows = rows
                 .checked_add(item.tokens as usize)
@@ -592,6 +621,7 @@ impl<'a> BackboneCache<'a> {
             let r = self.request(item.lease)?;
             requests.push(BatchRequest {
                 work: item,
+                padded,
                 id: r.id,
                 version: r.version,
                 position,
@@ -1046,6 +1076,39 @@ mod tests {
 #[cfg(test)]
 #[path = "v41_backbone_cache/commit_tests.rs"]
 mod commit_tests;
+
+#[cfg(test)]
+mod padding_tests {
+    use super::*;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+    #[test]
+    fn padded_plan_marks_only_trailing_rows_and_refuses_prefill() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut bank = BackboneCache::new(&library, 1, [8, 8, 8, 16], usize::MAX)?;
+        bank.use_engine_pages()?;
+        let lease = bank.begin_request(0, 77)?;
+        let work = [CacheWork { lease, tokens: 5, kind: ExpertV2SourceKind::Decode }];
+        let batch = bank.plan_padded(&work, &[2])?;
+        let rows = batch.expert_rows();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.iter().map(|row| row.padded).collect::<Vec<_>>(),
+            vec![false, false, false, true, true]);
+        assert_eq!(rows.iter().map(|row| row.position).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+        assert!(bank.plan_padded(&[CacheWork { lease, tokens: 5, kind: ExpertV2SourceKind::Prefill }], &[2]).is_err());
+        assert!(bank.plan_padded(&work, &[6]).is_err());
+        assert!(bank.plan_padded(&work, &[1, 0]).is_err());
+        let early = bank.plan_padded(&[
+            CacheWork { lease, tokens: 5, kind: ExpertV2SourceKind::Decode },
+            CacheWork { lease, tokens: 5, kind: ExpertV2SourceKind::Decode },
+        ], &[1, 0]).err().expect("earlier-member padding must fail");
+        assert!(early.to_string().contains("last member"), "unexpected error: {early}");
+        Ok(())
+
+    }
+}
 
 #[cfg(test)]
 mod context_geometry_tests {

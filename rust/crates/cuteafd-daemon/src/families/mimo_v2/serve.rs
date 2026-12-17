@@ -212,7 +212,9 @@ fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, native: u
         args.engine.local_experts);
     layout.split = args.engine.split_device.map(|_| "head split".into());
     layout.concurrency = max_sequences;
-    let policy = args.draft_length.label(native);
+    let policy = args.draft_length.label(native, if args.engine.draft.is_some() {
+        cuteafd_core::HeadScore::CandidateProbability
+    } else { cuteafd_core::HeadScore::None });
     let drafter = if args.engine.draft.is_some() { Some("DFlash") } else if args.engine.mtp > 0 { Some("MTP") } else { None };
     layout.speculator = drafter.map(|name| console::Speculator {
         name: name.into(), positions: native, policy });
@@ -269,10 +271,11 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let mut ready = Some(ready);
     let result = opened.with_engine_reserved_media(&args, Some((&prefix, max_sequences)), media_push.records(),
         cuteafd_loader::families::mimo_v2::MimoPrefillOutput::LastRow, |engine, host_config| {
-        layout.speculator = engine.drafter.as_ref().map(|draft| ("DFlash", draft.cfg.drafts()))
-            .or_else(|| engine.mtp.as_ref().map(|mtp| ("MTP", mtp.stages.len())))
-            .map(|(name, native)| console::Speculator { name: name.into(), positions: native,
-                policy: draft.length.label(native) });
+        layout.speculator = engine.drafter.as_ref().map(|draft| ("DFlash", draft.cfg.drafts(),
+                cuteafd_core::HeadScore::CandidateProbability))
+            .or_else(|| engine.mtp.as_ref().map(|mtp| ("MTP", mtp.stages.len(), cuteafd_core::HeadScore::None)))
+            .map(|(name, native, head)| console::Speculator { name: name.into(), positions: native,
+                policy: draft.length.label(native, head) });
         let mut hub = Some(console::hub(console_text, || Ok(layout)));
         media_push.commit()?;
         anyhow::ensure!(engine.weights.layers.len() == engine.cfg.layers, "serve-mimo needs every layer");

@@ -206,6 +206,17 @@ impl<'a> BackboneRequest<'a> {
         validate_canonical(&view.header, max_rows, |i| view.row(i), |i| view.route(i))?;
         Ok(Self { view })
     }
+    /// Reuse a request view whose canonical body was validated when its unit
+    /// was launched: the deferred worker still holds the same, unchanged
+    /// receive slot until the reply is posted, so response construction does
+    /// not repeat the per-row/per-route admission scan.
+    ///
+    /// The caller must pass a view that satisfied [`Self::parse`] or
+    /// [`Self::validate_owned`] with an admitted row capacity and whose frame
+    /// bytes have not changed since.
+    pub fn from_validated_view(view: ExpertProtocolV2RequestView<'a>) -> Self {
+        Self { view }
+    }
     /// Check a locally owned request using the worker's canonical contract,
     /// without serializing or copying its activation payload.
     pub fn validate_owned(request: &crate::ExpertProtocolV2Request, max_rows: u32) -> Result<()> {
@@ -673,6 +684,31 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    fn validated_view_device_response_matches_full_parse() -> Result<()> {
+        use cuteafd_ffi::CuteafdDeviceBuffer;
+        use std::ffi::c_void;
+        let owned = request(3);
+        let frame = owned.encode()?;
+        let view = ExpertProtocolV2RequestView::parse(&frame)?;
+        let parsed = BackboneRequest::parse(&frame, 3)?;
+        let validated = BackboneRequest::from_validated_view(view);
+        let bytes = parsed.plane_bytes()?;
+        assert_eq!(validated.plane_bytes()?, bytes);
+        let output = CuteafdDeviceBuffer {
+            ptr: 0x1000usize as *mut c_void, bytes, device_id: 0, flags: 0,
+        };
+        let expected = parsed.response_device(77, output)?;
+        let actual = validated.response_device(77, output)?;
+        assert_eq!(actual.header, expected.header);
+        assert_eq!(actual.row_indices, expected.row_indices);
+        assert_eq!(actual.partial_output_payload.ptr, expected.partial_output_payload.ptr);
+        assert_eq!(actual.partial_output_payload.bytes, expected.partial_output_payload.bytes);
+        assert_eq!(actual.partial_output_payload.device_id, expected.partial_output_payload.device_id);
+        assert_eq!(actual.partial_output_payload.flags, expected.partial_output_payload.flags);
+        Ok(())
+    }
     #[test]
     fn declared_worlds_cover_one_through_eight_ranks() -> Result<()> {
         for ranks in 1..=cuteafd_core::MAX_SPARK_WORLD {

@@ -10,7 +10,8 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
     first: &mut P, second: Option<&mut P>, requests: &mut Requests<'a>,
     first_transport: &mut P::Transport, second_transport: Option<&mut P::Transport>,
     active: &mut [Option<Active<'a>>], draft: Option<&mut DraftRuntime<'_, 'a, C>>,
-    prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
+    prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>,
+    recent_lane_rows: &mut [u32; 2], wake: admission::Wake<'_>,
 ) -> Result<()> {
     let second = match (second, second_transport) {
         (Some(pass), Some(transport)) => Some((pass, transport)),
@@ -34,16 +35,19 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
     let active = RefCell::new(active);
     let draft = RefCell::new(draft);
     let prefixes = RefCell::new(prefixes);
+    let recent = RefCell::new(*recent_lane_rows);
     let set = LaneSet::default();
-    match second {
+    let result = match second {
         Some((second, second_transport)) => runtime.block_on(drive_lanes(&set, || requests.borrow().release_epoch(),
-            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, wake),
-            |lease, control| lane(lease, control, lanes, second, second_transport, &requests, &active, &draft, &prefixes, receive, wake),
+            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, &recent, wake),
+            |lease, control| lane(lease, control, lanes, second, second_transport, &requests, &active, &draft, &prefixes, receive, &recent, wake),
         )),
         None => runtime.block_on(drive_lane(&set, || requests.borrow().release_epoch(),
-            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, wake),
+            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, &recent, wake),
         )),
-    }
+    };
+    *recent_lane_rows = recent.into_inner();
+    result
 }
 
 /// Run both lanes of one call. Units released since both lanes started (a retirement on
@@ -152,7 +156,8 @@ async fn retire_completed<M: round_failure::RoundMember, F: std::future::Future<
 async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease<'_>, mut control: LaneControl,
     lanes: usize, pass: &mut P, transport: &mut P::Transport, requests: &RefCell<&mut Requests<'a>>,
     active: &RefCell<&mut [Option<Active<'a>>]>, draft: &RefCell<Option<&mut DraftRuntime<'_, 'a, C>>>,
-    prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
+    prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>,
+    recent_rows: &RefCell<[u32; 2]>, wake: admission::Wake<'_>,
 ) -> Result<()> {
     let lane = lease.index();
     let merge = pass.lane_merge();
@@ -272,6 +277,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                             request.job.max_tokens.saturating_sub(request.generated))
                     }).collect();
                     draft.prepare_prediction(lane, &contexts);
+                    draft.prepare_copy(lane, &contexts);
                 }
             }
             let (drafted, draft_us) = if drafting.is_empty() { (Vec::new(), 0) } else { loop {
@@ -301,7 +307,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, &inputs);
             let proposal = console::Proposal::capture(&inputs, console::live());
             let shared = active.borrow().iter().flatten().any(|r| r.lane() != lane);
-            let (inputs, mut batch, capture) = {
+            let (inputs, mut batch, capture, padding) = {
                 let active = active.borrow();
                 let mut requests = requests.borrow_mut();
                 let mut draft = draft.borrow_mut();
@@ -311,9 +317,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                             crate::shared::serve::RequestFailure::new(r.id(), error))?; }
                     if crate::shared::probe::no_speculation(&r.job.probe) { input.truncate(1); }
                 }
+                let padding = super::plan_verify_padding(&**requests, &**active, &members, &inputs)?;
                 let speculative_rows = draft.is_some() || inputs.iter().any(|input| input.len() > 1);
-                let batch = prepare_decode_lane(&mut requests, &active, &members, &inputs, speculative_rows)?;
-                (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
+                let batch = prepare_decode_lane(&mut requests, &active, &members, &inputs, &padding, speculative_rows)?;
+                (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default(), padding)
             };
             let prepared_us = started.elapsed().as_micros() as u64;
             round_id += 1;
@@ -330,7 +337,9 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 pass.set_l2_prefetch(!shared);
                 let current = batch.as_mut().unwrap();
                 let batch_id = current.cache()?.identity();
-                let selected: Vec<_> = (0..current.cache()?.positions().len()).collect();
+                let staged_rows = current.cache()?.positions().len();
+                recent_rows.borrow_mut()[lane] = u32::try_from(staged_rows).unwrap_or(u32::MAX);
+                let selected: Vec<_> = (0..staged_rows).collect();
                 let active_borrow = active.borrow();
                 let compact = !tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG)
                     && !super::probe_rows_wanted(&active_borrow, &members)
@@ -355,7 +364,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     ScoreRows::from_greedy(scores::VOCAB, greedy)?
                 } else if use_sampled_terminal(P::SUPPORTS_SAMPLED_TERMINAL,
                     round_has_device_rows(&active.borrow(), &members)) {
-                    let built = build_sampling_round(&active.borrow(), &members, &inputs,
+                    let built = build_sampling_round(&active.borrow(), &members, &inputs, &padding,
                         tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG))?;
                     let scored = execute_shared_sampled_rows(pass, requests, current,
                         transport, &built).await?;

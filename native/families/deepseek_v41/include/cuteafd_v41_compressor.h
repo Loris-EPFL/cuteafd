@@ -44,11 +44,15 @@ int32_t cuteafd_v41_compressor_pool(const float* kv, const float* scores,
 int32_t cuteafd_v41_index_weights_project(void* handle,const uint16_t* input,
     const uint16_t* weight,uint16_t* output,int32_t rows,void* stream);
 // BF16 queries [rows,32,128], FP32 frequencies [rows,32,2], BF16 head weights
-// [rows,32] -> FP4/E8M0 [rows,32,64/4], BF16 scaled weights [rows,32].
+// [rows,32] -> FP4/E8M0 [rows,32,64/4], BF16 scaled weights [rows,32] and
+// optional decoded BF16 query [rows,32,128] (`q_bf16`; null skips it).
 // Rotate final 64 query dimensions, round to BF16 then quantize group-32 FP4.
+// `q_bf16` holds the exact E2M1/E8M0 decode with BF16 RNE used by the score
+// kernel; it may alias `input` exactly (in-place) but is otherwise disjoint.
 // Weight scaling is exactly 1/64 AFTER projection's BF16 round. Outputs disjoint.
 int32_t cuteafd_v41_index_query_prepare(const uint16_t* input,const float* frequencies,
-    const uint16_t* weights,uint8_t* packed,uint8_t* scales,uint16_t* scaled_weights,int32_t rows,void* stream);
+    const uint16_t* weights,uint8_t* packed,uint8_t* scales,uint16_t* scaled_weights,
+    uint16_t* q_bf16,int32_t rows,void* stream);
 #ifdef __cplusplus
 }
 #endif

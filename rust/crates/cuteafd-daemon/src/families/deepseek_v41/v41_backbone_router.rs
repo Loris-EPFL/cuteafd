@@ -147,6 +147,7 @@ pub(crate) fn batch_route_gate(
         return None;
     }
     let wave = wave?;
+    if wave.padded { return None; }
     (wave.rows == rows && wave.requests >= 2).then_some(rule)
 }
 
@@ -171,6 +172,9 @@ fn batch_route_required(
 pub(crate) struct WaveRows {
     pub rows: u32,
     pub requests: u32,
+    /// A wave carrying any padded row never batch re-routes: padded rows are
+    /// excluded from the descriptor counts and the gate below rejects it.
+    pub padded: bool,
 }
 impl WaveRows {
     pub(crate) fn of(rows: &[ExpertRow]) -> Result<Self> {
@@ -185,12 +189,14 @@ impl WaveRows {
             rows.iter().all(|row| row.kind != ExpertV2SourceKind::Prefill),
             "batch-route wave carries prefill rows"
         );
-        let mut requests: Vec<u64> = rows.iter().map(|row| row.request_id).collect();
+        let real: Vec<&ExpertRow> = rows.iter().filter(|row| !row.padded).collect();
+        let mut requests: Vec<u64> = real.iter().map(|row| row.request_id).collect();
         requests.sort_unstable();
         requests.dedup();
         Ok(Self {
-            rows: rows.len() as u32,
+            rows: real.len() as u32,
             requests: requests.len() as u32,
+            padded: rows.iter().any(|row| row.padded),
         })
     }
 }
@@ -800,6 +806,7 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         let wave = self.wave_rows.context(
             "V4.1 batch route needs the wave's rows (set_wave_rows) before the router executes",
         )?;
+        if wave.padded { return Ok(()); }
         ensure!(wave.rows == rows, "batch-route wave rows differ from the block");
         Ok(())
     }
@@ -948,7 +955,9 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         // opposite bank would pin an executable that live traffic never uses.
         // SAFETY: capture records stable owned buffers and borrowed weights;
         // no kernel executes and no routes are published during startup.
-        unsafe { self.capture_ready(rows) }
+        let captured = unsafe { self.capture_ready(rows) };
+        let drained = self.stream().synchronize();
+        captured.and(drained)
     }
     // Warmup has completed. Capture never yields with the stream in capture mode.
     unsafe fn capture_ready(&mut self, rows: u32) -> Result<()> {
@@ -1264,6 +1273,10 @@ pub(crate) struct ExpertRow {
     pub request_id: u64,
     pub position: u64,
     pub kind: cuteafd_transport::ExpertV2SourceKind,
+    /// A trailing row added only to reach a captured verify-row graph bucket:
+    /// its Spark routes are masked to invalid zero-weight entries so the
+    /// remote route planner skips it.
+    pub padded: bool,
 }
 impl RouterOutput<'_> {
     /// Whether the Spark request carries BF16 rows (NVFP4 experts) instead of FP8 wire rows.
@@ -1327,8 +1340,10 @@ impl RouterOutput<'_> {
             row_id: i as u64, source_kind: r.kind, source_request_id: r.request_id, token_position: r.position,
             route_offset: i as u32 * 6, route_count: 6,
         }).collect();
+        let padded: Vec<usize> = rows.iter().enumerate().filter_map(|(i, r)| r.padded.then_some(i)).collect();
         let (layer, count, dtype) = (self.layer as u32, self.rows, request_hidden_format(self.request_nvfp4).0);
-        Ok((binding, Box::new(move |routes, wire| {
+        Ok((binding, Box::new(move |mut routes, wire| {
+            mask_padded_routes(&mut routes, &padded)?;
             let mut request = ExpertProtocolV2Request::new_bytes(request_id, placement, layer, 5120, dtype,
                 descriptors, routes, wire)?;
             request.header.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
@@ -1843,6 +1858,20 @@ pub(crate) mod batch_route_reference {
     }
 }
 
+pub(crate) fn mask_padded_routes(
+    routes: &mut [cuteafd_transport::ExpertProtocolV2RouteEntry], padded: &[usize],
+) -> Result<()> {
+    for &row in padded {
+        for slot in 0..6 {
+            let route = routes.get_mut(row * 6 + slot)
+                .context("padded Spark request route is missing")?;
+            route.expert_id = u32::MAX;
+            route.gate_weight = 0.0;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod batch_route_tests {
     use super::batch_route_reference::{reroute, union, wave};
@@ -1870,11 +1899,19 @@ mod batch_route_tests {
     #[test]
     fn wave_rows_count_requests_and_reject_non_decode_rows() {
         use cuteafd_transport::ExpertV2SourceKind;
-        let row = |request_id: u64, kind| super::ExpertRow { request_id, position: 0, kind };
+        let row = |request_id: u64, kind| super::ExpertRow { request_id, position: 0, kind, padded: false };
+        let padded = |request_id: u64, kind| super::ExpertRow {
+            request_id, position: 9, kind, padded: true,
+        };
         let decode = ExpertV2SourceKind::Decode;
         assert_eq!(
             WaveRows::of(&[row(7, decode), row(7, ExpertV2SourceKind::MtpVerify), row(8, decode)]).unwrap(),
-            WaveRows { rows: 3, requests: 2 }
+            WaveRows { rows: 3, requests: 2, padded: false }
+        );
+        // Padded rows are excluded from the counts and mark the wave ineligible.
+        assert_eq!(
+            WaveRows::of(&[row(7, decode), row(8, decode), padded(8, decode)]).unwrap(),
+            WaveRows { rows: 2, requests: 2, padded: true }
         );
         // The internal bench path's decode rows re-route like served decode.
         assert_eq!(
@@ -1886,6 +1923,21 @@ mod batch_route_tests {
         assert_eq!(WaveRows::of(&[row(7, decode), row(7, decode)]).unwrap().requests, 1);
         assert!(WaveRows::of(&[row(7, ExpertV2SourceKind::Prefill)]).is_err());
         assert!(WaveRows::of(&[]).is_err());
+    }
+
+    #[test]
+    fn padded_routes_are_masked_and_missing_route_fails() {
+        use cuteafd_transport::ExpertProtocolV2RouteEntry;
+        let mut routes: Vec<_> = (0..12).map(|index| ExpertProtocolV2RouteEntry {
+            row_index: index / 6, expert_id: index % 6, gate_weight: 0.5,
+        }).collect();
+        super::mask_padded_routes(&mut routes, &[1]).unwrap();
+        for slot in 0..6 {
+            assert_eq!(routes[slot].expert_id, slot as u32);
+            assert_eq!(routes[6 + slot].expert_id, u32::MAX);
+            assert_eq!(routes[6 + slot].gate_weight, 0.0);
+        }
+        assert!(super::mask_padded_routes(&mut routes, &[2]).is_err());
     }
 
     #[test]
@@ -1912,19 +1964,22 @@ mod batch_route_tests {
         use super::batch_route_gate;
         use cuteafd_ffi::expert_usage::UsagePhase;
         let rule = Some(BatchRoute { keep: 4, pool: 12, min_rows: 9 });
-        let multi = Some(WaveRows { rows: 15, requests: 3 });
+        let multi = Some(WaveRows { rows: 15, requests: 3, padded: false });
         // The only applying cell.
         assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, multi), rule);
+        // Padded waves never re-route, even with multiple requests and width.
+        let padded = Some(WaveRows { rows: 15, requests: 3, padded: true });
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, padded), None);
         // One request of 15 rows (e.g. a long verify wave) must not move.
-        let single = Some(WaveRows { rows: 15, requests: 1 });
+        let single = Some(WaveRows { rows: 15, requests: 1, padded: false });
         assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, single), None);
         // Prefill (both by phase and by a wave that names no decode rows).
         assert_eq!(batch_route_gate(rule, Some(UsagePhase::Prefill), true, 15, multi), None);
         // A local (5090) layer costs no Spark bytes.
         assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), false, 15, multi), None);
         // Narrow wave, and a wave that is wider than the launch (stale descriptor).
-        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 8, Some(WaveRows { rows: 8, requests: 3 })), None);
-        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, Some(WaveRows { rows: 16, requests: 3 })), None);
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 8, Some(WaveRows { rows: 8, requests: 3, padded: false })), None);
+        assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, Some(WaveRows { rows: 16, requests: 3, padded: false })), None);
         // Raw/test launches carry no phase or no descriptor.
         assert_eq!(batch_route_gate(rule, None, true, 15, multi), None);
         assert_eq!(batch_route_gate(rule, Some(UsagePhase::Decode), true, 15, None), None);

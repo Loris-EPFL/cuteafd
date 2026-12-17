@@ -60,23 +60,86 @@ fn sparse64(unit: u64, decode_rows: u64) -> u64 {
     2 * unit * 64 * 1024 + batch * 10 * 64 * 514 * 4 / 64 * 64 + batch * 120 + unit * 8 + unit * 80
 }
 
-/// Index selection's unit scratch (`IndexSelectionWave::sizes`).
-fn index_selection(unit: u64) -> Result<u64> {
+/// Index selection backend launch keys (`V41_INDEX_TOPK=cub|radix`,
+/// `V41_INDEX_BLOCKS=cub|fused`, and `V41_INDEX_IMPLICIT_POS`,
+/// `V41_INDEX_PARTIAL_TILE`, `V41_INDEX_ROW_BOUND` as off|on). Defaults keep the
+/// original CUB/off path; selecting radix/fused/implicit shrinks the scratch the
+/// runtime allocates and that admission reserves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexSelectionModes {
+    pub topk_radix: bool,
+    pub blocks_fused: bool,
+    pub implicit_positions: bool,
+    pub partial_tile: bool,
+    pub row_bound: bool,
+}
+
+fn env_choice(name: &str, values: &[&str], default: &str) -> Result<String> {
+    match std::env::var_os(name) {
+        None => Ok(default.to_owned()),
+        Some(raw) => {
+            let value = raw.to_string_lossy().trim().to_ascii_lowercase();
+            ensure!(values.contains(&value.as_str()),
+                "{name} must be one of {}, got {raw:?}", values.join("|"));
+            Ok(value)
+        }
+    }
+}
+
+fn env_toggle(name: &str) -> Result<bool> {
+    let value = env_choice(name, &["off", "on", "0", "1", "false", "true"], "off")?;
+    Ok(matches!(value.as_str(), "on" | "1" | "true"))
+}
+
+pub fn index_selection_modes() -> Result<IndexSelectionModes> {
+    Ok(IndexSelectionModes {
+        topk_radix: env_choice("V41_INDEX_TOPK", &["cub", "radix"], "cub")? == "radix",
+        blocks_fused: env_choice("V41_INDEX_BLOCKS", &["cub", "fused"], "cub")? == "fused",
+        implicit_positions: env_toggle("V41_INDEX_IMPLICIT_POS")?,
+        partial_tile: env_toggle("V41_INDEX_PARTIAL_TILE")?,
+        row_bound: env_toggle("V41_INDEX_ROW_BOUND")?,
+    })
+}
+
+/// Per-unit-row bytes of `IndexSelectionWave::sizes` (without the 8-byte
+/// device max_length word appended to the lengths buffer).
+pub fn index_selection_unit_row_bytes(modes: IndexSelectionModes) -> u64 {
     const WIDTH: u64 = 16384;
     const BLOCKS: u64 = WIDTH / 8;
     let topk = |candidates: u64, k: u64| candidates.div_ceil(2 * k) * k * 8 * 2;
-    Ok(unit * (48 + 8 + 8 + WIDTH * 8 + WIDTH * 4 + BLOCKS * 4 + BLOCKS * 8 + 4096
-        + topk(WIDTH, 512) + 2048 + 16384 + topk(BLOCKS, 2048) + 8192))
+    let mut bytes = 48 + 8 + 8;
+    if !modes.implicit_positions { bytes += WIDTH * 8; }
+    bytes += WIDTH * 4;
+    if !modes.blocks_fused { bytes += BLOCKS * 4 + BLOCKS * 8; }
+    bytes += 4096;
+    if !modes.topk_radix { bytes += topk(WIDTH, 512); }
+    bytes += 2048 + 16384;
+    if !modes.blocks_fused { bytes += topk(BLOCKS, 2048); }
+    bytes += 8192;
+    bytes
+}
+
+/// Index selection's unit scratch (`IndexSelectionWave::sizes`) plus the 8-byte
+/// device max_length word at lengths[unit].
+fn index_selection(unit: u64, modes: IndexSelectionModes) -> Result<u64> {
+    unit.checked_mul(index_selection_unit_row_bytes(modes))
+        .and_then(|bytes| bytes.checked_add(8))
+        .context("V4.1 index selection byte overflow")
 }
 
 /// Source and follower index-selection owners. Selected IDs survive later
 /// attention hooks in both owners; only source candidate blocks span the reserve.
 /// Shared with the runtime so admission and allocation use one retention formula.
-pub fn index_selection_storage_bytes(reserve: u64, unit: u64) -> Result<[u64; 2]> {
+pub fn index_selection_storage_bytes_with(reserve: u64, unit: u64,
+    modes: IndexSelectionModes) -> Result<[u64; 2]> {
     ensure!((1..=4096).contains(&unit) && unit <= reserve && reserve <= 8256,
         "invalid V4.1 index selection geometry");
-    Ok([index_selection(unit)? + (reserve - unit) * (2048 + 8192),
+    Ok([index_selection(unit, modes)? + (reserve - unit) * (2048 + 8192),
         reserve * 2048 + unit * 8192])
+}
+
+pub fn index_selection_storage_bytes(reserve: u64, unit: u64) -> Result<[u64; 2]> {
+    index_selection_storage_bytes_with(reserve, unit, index_selection_modes()?)
 }
 
 /// Single-RTX cache execution retains a per-layer descriptor/destination table.
@@ -519,10 +582,7 @@ impl<'a> NativePrograms<'a> {
                 }
                 let index_rows = rows;
                 let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + 4 + index_rows * 23560;
-                let topk = 16384u64.div_ceil(2 * 512) * 512 * 8 * 2;
-                let blocks = 2048u64.div_ceil(2 * 2048) * 2048 * 8 * 2;
-                let selection = index_rows * (48 + 8 + 8 + 16384 * 8 + 16384 * 4
-                    + 2048 * 4 + 2048 * 8 + 4096 + topk + 2048 + 16384 + blocks + 8192);
+                let selection = index_rows * index_selection_unit_row_bytes(index_selection_modes()?) + 8;
                 let follower = if rank == ranks - 1 { index_rows * (2048 + 8192) } else { 0 };
                 add(&mut out, "index", index_query + selection + follower);
                 if rank == 0 {

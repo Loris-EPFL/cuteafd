@@ -312,14 +312,13 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         })();
         // End capture even if a tail failed, so the owner is not left capturing.
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (queued, captured) {
+        let result = match (queued, captured) {
             (Ok(()), Ok((graph, nodes, width, spans, inspection))) => {
                 if let Some(error) = inspection { tracing::warn!(%error, "sparse graph topology inspection failed"); }
                 if let Err(error) = self.insert_graph(key, graph, ticket, nodes, width, spans) {
                     unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
+                    Err(error)
+                } else { Ok(()) }
             }
             (Err(error), Ok((graph, _, _, _, _))) => {
                 unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
@@ -327,7 +326,9 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             }
             (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
-        }
+        };
+        let drained = self.storage.stream.synchronize();
+        result.and(drained)
     }
     fn insert_graph(&mut self, key: (usize, Vec<usize>), graph: *mut c_void,
         ticket: CaptureTicket, nodes: usize, width: usize, spans: bool) -> Result<()> {

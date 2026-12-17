@@ -22,6 +22,7 @@ type QueryPrepare = unsafe extern "C" fn(
     *mut u8,
     *mut u8,
     *mut u16,
+    *mut u16,
     i32,
     *mut c_void,
 ) -> i32;
@@ -159,6 +160,9 @@ impl V41Compressor<'_> {
     /// weights [rows,32], disjoint FP4/E8M0 [rows,32,64/4] and BF16 [rows,32]
     /// outputs live on the stream device. Inputs are finite. No normalization
     /// is applied here: queries come from the model's normalized query-rank input.
+    /// `q_bf16`, when present, receives the decoded BF16 query [rows,32,128]
+    /// and may alias `input` exactly for in-place decoding.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn query_prepare(
         &self,
         input: CuteafdDeviceBuffer,
@@ -167,6 +171,7 @@ impl V41Compressor<'_> {
         packed: CuteafdDeviceBuffer,
         scales: CuteafdDeviceBuffer,
         scaled_weights: CuteafdDeviceBuffer,
+        q_bf16: Option<CuteafdDeviceBuffer>,
         rows: usize,
         stream: *mut c_void,
     ) -> Result<()> {
@@ -181,6 +186,9 @@ impl V41Compressor<'_> {
         ] {
             buffer(b, rows * n)?;
         }
+        if let Some(q_bf16) = q_bf16 {
+            buffer(q_bf16, rows * 8192)?;
+        }
         let status = unsafe {
             (self.query_prepare)(
                 input.ptr.cast(),
@@ -189,6 +197,7 @@ impl V41Compressor<'_> {
                 packed.ptr.cast(),
                 scales.ptr.cast(),
                 scaled_weights.ptr.cast(),
+                q_bf16.map_or(std::ptr::null_mut(), |b| b.ptr.cast()),
                 rows as i32,
                 stream,
             )

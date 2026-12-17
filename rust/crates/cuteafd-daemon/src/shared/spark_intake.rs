@@ -36,6 +36,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_transport::expert::{SparkExperts, SparkExpertWave, WaveReceipt};
 use cuteafd_transport::{DeviceLanding, GpuLandingProbe, VerbsHostProtocolV2ResponsePayload};
 use crate::shared::wave_geometry::SlotGeometry;
+use crate::shared::serve::lane_phase::PhaseHandle;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1541,6 +1542,9 @@ pub(crate) struct SparkLink<'a> {
     world_size: usize,
     capacity: u32,
     admitted: Option<cuteafd_loader::placement::PreparedSparkLink>,
+    /// Optional decode-lane phase gate and lane id; kept across exchange
+    /// restarts so a reset reuses the same decode link gate.
+    phase: Option<(PhaseHandle, u8)>,
 }
 
 impl<'a> SparkLink<'a> {
@@ -1595,7 +1599,7 @@ impl<'a> SparkLink<'a> {
         config: cuteafd_transport::TcpTransportConfig, row_bytes: usize) -> Result<Self> {
         let timing = config.timing;
         let transport = SparkExperts::new_world(world, peers, capacity, config, 0)?;
-        Self::with_egress_waves(library, transport, row_bytes, IntakePreference::Probed, true, false, 1, capacity, timing)
+        Self::with_egress_waves(library, transport, row_bytes, IntakePreference::Probed, true, false, 1, capacity, timing, None)
     }
 
     /// A link admitting `waves` outstanding waves of up to `capacity` rows,
@@ -1610,7 +1614,7 @@ impl<'a> SparkLink<'a> {
         let timing = config.timing;
         let mut transport = SparkExperts::new_world(world, peers, capacity, config, 0)?;
         transport.set_max_waves(waves)?;
-        Self::with_egress_waves(library, transport, row_bytes, IntakePreference::Probed, true, true, waves, wave_rows, timing)
+        Self::with_egress_waves(library, transport, row_bytes, IntakePreference::Probed, true, true, waves, wave_rows, timing, None)
     }
 
     /// Construct exactly the endpoint geometry already admitted. The existing
@@ -1630,7 +1634,7 @@ impl<'a> SparkLink<'a> {
         let enable_egress = matches!(spec.waves.staging, SparkWaveStaging::Registered { .. })
             || spec.unused_egress_bytes.is_some();
         let mut link = Self::with_egress_waves(library, transport, usize::try_from(spec.intake.row_bytes)?,
-            IntakePreference::Probed, enable_egress, spec.prefill, spec.intake.waves, capacity, timing)?;
+            IntakePreference::Probed, enable_egress, spec.prefill, spec.intake.waves, capacity, timing, None)?;
         ensure!(admitted.candidates().iter().any(|candidate| candidate.mode == link.intake.mode.planner_mode()),
             "probed Spark intake mode was not admitted");
         link.admitted = Some(admitted);
@@ -1669,9 +1673,10 @@ impl<'a> SparkLink<'a> {
     /// Adopts an existing topology-bound or canonical transport without changing
     /// its route contract, rank identities or connection configuration.
     pub(crate) fn from_transport(library: &'a NativeLibrary, transport: SparkExperts,
-        row_bytes: usize, preference: IntakePreference, timing: bool) -> Result<Self> {
+        row_bytes: usize, preference: IntakePreference, timing: bool,
+        phase: Option<(PhaseHandle, u8)>) -> Result<Self> {
         let capacity = transport.capacity();
-        Self::with_egress_waves(library, transport, row_bytes, preference, false, false, 1, capacity, timing)
+        Self::with_egress_waves(library, transport, row_bytes, preference, false, false, 1, capacity, timing, phase)
     }
 
     /// [`Self::from_transport`] with `waves` outstanding waves of `wave_rows`
@@ -1680,13 +1685,14 @@ impl<'a> SparkLink<'a> {
         row_bytes: usize, preference: IntakePreference, waves: usize, wave_rows: u32, timing: bool) -> Result<Self> {
         ensure!((1..=transport.capacity()).contains(&wave_rows), "Spark return slot rows exceed the transport capacity");
         transport.set_max_waves(waves)?;
-        Self::with_egress_waves(library, transport, row_bytes, preference, false, true, waves, wave_rows, timing)
+        Self::with_egress_waves(library, transport, row_bytes, preference, false, true, waves, wave_rows, timing, None)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn with_egress_waves(library: &'a NativeLibrary, mut transport: SparkExperts,
         row_bytes: usize, preference: IntakePreference, enable_egress: bool, prefill: bool, waves: usize, wave_rows: u32,
-        timing: bool) -> Result<Self> {
+        timing: bool, phase: Option<(PhaseHandle, u8)>) -> Result<Self> {
+        ensure!(phase.is_none() || !prefill, "prefill Spark link cannot carry a decode phase gate");
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
         let ranks = transport.world_size();
         let capacity = transport.capacity();
@@ -1703,7 +1709,7 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None, phase })
     }
 
     /// The transport while no exchange runs (setup and teardown only).
@@ -1851,7 +1857,7 @@ impl<'a> SparkLink<'a> {
             if let Err(error) = check { self.transport = Some(transport); return Err(error); }
         }
         self.exchange = Some(crate::shared::spark_waves::Waves::start(intake.library, geometry, transport, grouping,
-            arenas, self.timing, storage)?);
+            arenas, self.timing, storage, self.phase.clone())?);
         Ok(())
     }
 

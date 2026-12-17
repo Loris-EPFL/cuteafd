@@ -5,6 +5,15 @@
 //! position the policy kept matches it; the copied positions are then verified
 //! on their own acceptance history (`cuteafd_core::DraftHistory`'s copy track).
 
+#[path = "copy_suffix.rs"]
+mod copy_suffix;
+#[path = "copy_state.rs"]
+pub(crate) mod copy_state;
+pub(crate) use copy_state::{
+    CopyProposal, CopyState, CopyStateMachine, CopySuffixConfig, CopyTokenMeta, SuffixCopyState,
+    COPY_MAX_DEFAULT, COPY_MAX_LIMIT,
+};
+
 /// Most copy positions beyond the neural draft.
 pub(crate) const COPY_EXTENSION: usize = 32;
 pub(crate) const MIN_DRAFT_AGREEMENT: usize = 3;

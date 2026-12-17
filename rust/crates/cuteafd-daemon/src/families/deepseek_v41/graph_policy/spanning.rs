@@ -16,6 +16,7 @@ pub(super) const SITES: &Table = &[
     ("index_selection", Scope::Local, "v41_index_selection.rs:455 score/top-k; :634 requires local query; proposal replica binds local keys"),
     ("target_head", Scope::Local, "v41_target_head.rs:202 local mHC/norm/vocabulary projection"),
     ("v41.attention.query", Scope::Local, "v41_attention_query.rs:587 local graph dispatch; input staging and chain joins outside capture"),
+    ("v41.attention.query.fork", Scope::Local, "v41_attention_query.rs:637 captures the head piece (q_b/rope) locally after the rank fork; snapshot and chain ordering stay outside capture"),
     ("v41.attention.query.tp2_prefix", Scope::Local, "v41_attention_query.rs:452 captures enqueue_rank only; :659-668 waits projection completion before capture"),
     ("v41.attention.output", Scope::Local, "v41_attention_output.rs:349 local grouped projection/rope; :372 local output-B"),
     ("v41.backbone.shared", Scope::Local, "v41_backbone_shared.rs:277 local FFN enqueue, :315 only enqueue captured"),

@@ -680,6 +680,7 @@ mod tests {
                     request_id: 1000 + i as u64 * 7,
                     position: (segment.start + offset) as u64,
                     kind: ExpertV2SourceKind::Prefill,
+                    padded: false,
                 })
             }).collect::<Vec<_>>();
             for partial in [false, true] {

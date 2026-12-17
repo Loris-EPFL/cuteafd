@@ -105,7 +105,8 @@ __global__ void index_store_kernel(const uint8_t* packed,const uint8_t* scales,
   if(t<64)cache[dst*64+t]=packed[row*64+t];
   if(t<4)cache_scales[dst*4+t]=scales[row*4+t];
 }
-__device__ void index_pack_pair(float a,float b,uint64_t pair,uint8_t* packed,uint8_t* scales) {
+__device__ uint8_t index_pack_pair_values(float a,float b,uint64_t pair,uint8_t* packed,
+    uint8_t* scales,uint32_t& exponent_out) {
   float maximum=fmaxf(fabsf(a),fabsf(b));
   const unsigned mask=__activemask();
   #pragma unroll
@@ -117,8 +118,25 @@ __device__ void index_pack_pair(float a,float b,uint64_t pair,uint8_t* packed,ui
   const float scale=__uint_as_float(exponent<<23);
   if(pair%16==0)scales[pair/16]=uint8_t(exponent);
   // Division by an exact power of two; the native conversion is saturating RNE.
-  packed[pair]=__nv_cvt_float2_to_fp4x2(
+  const uint8_t packed_byte=__nv_cvt_float2_to_fp4x2(
       make_float2(__fdiv_rn(a,scale),__fdiv_rn(b,scale)),__NV_E2M1,cudaRoundNearest);
+  packed[pair]=packed_byte;
+  exponent_out=exponent;
+  return packed_byte;
+}
+__device__ void index_pack_pair(float a,float b,uint64_t pair,uint8_t* packed,uint8_t* scales) {
+  uint32_t exponent=0;
+  (void)index_pack_pair_values(a,b,pair,packed,scales,exponent);
+}
+// Same E2M1/E8M0 decode and BF16 RNE as the overlay score kernel's _pair.
+__device__ uint16_t index_decode_fp4_bf16(uint8_t packed,unsigned high,uint8_t scale_byte) {
+  const unsigned code=(unsigned(packed)>>(high*4))&15u;
+  const unsigned magnitude=code&7u;
+  float level=magnitude<4u?float(magnitude)*0.5f:
+      (magnitude==4u?2.f:(magnitude==5u?3.f:(magnitude==6u?4.f:6.f)));
+  if(code&8u)level=-level;
+  const float scale=scale_byte==0?0x1p-127f:__uint_as_float(uint32_t(scale_byte)<<23);
+  return __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(level,scale)));
 }
 __global__ void index_pack_kernel(const __nv_bfloat16* input,uint8_t* packed,
     uint8_t* scales,uint64_t groups) {
@@ -127,7 +145,8 @@ __global__ void index_pack_kernel(const __nv_bfloat16* input,uint8_t* packed,
   index_pack_pair(__bfloat162float(input[pair*2]),__bfloat162float(input[pair*2+1]),pair,packed,scales);
 }
 __global__ void index_query_prepare_kernel(const __nv_bfloat16* input,const float* frequencies,
-    const __nv_bfloat16* weights,uint8_t* packed,uint8_t* scales,__nv_bfloat16* scaled_weights) {
+    const __nv_bfloat16* weights,uint8_t* packed,uint8_t* scales,__nv_bfloat16* scaled_weights,
+    __nv_bfloat16* q_bf16) {
   const uint64_t pair=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
   const uint64_t head=pair/64,row=head/32;
   const int col=(pair%64)*2;
@@ -139,7 +158,15 @@ __global__ void index_query_prepare_kernel(const __nv_bfloat16* input,const floa
     const float y=__bfloat162float(__float2bfloat16_rn(fmaf(b,c,__fmul_rn(a,s))));
     a=x;b=y;
   }
-  index_pack_pair(a,b,pair,packed,scales);
+  uint32_t exponent=0;
+  const uint8_t packed_byte=index_pack_pair_values(a,b,pair,packed,scales,exponent);
+  if(q_bf16) {
+    // May alias input in place: every thread rewrites only the pair it read.
+    uint16_t* decoded=reinterpret_cast<uint16_t*>(q_bf16);
+    const uint8_t scale_byte=uint8_t(exponent);
+    decoded[pair*2]=index_decode_fp4_bf16(packed_byte,0,scale_byte);
+    decoded[pair*2+1]=index_decode_fp4_bf16(packed_byte,1,scale_byte);
+  }
   if(col==0)scaled_weights[head]=__float2bfloat16_rn(__fmul_rn(__bfloat162float(weights[head]),0.015625f));
 }
 __device__ float sum_warp(float x) {
@@ -284,7 +311,8 @@ extern "C" int32_t cuteafd_v41_index_weights_project(void* handle,const uint16_t
   return project(handle,input,weight,output,rows,1,stream,32,5120);
 }
 extern "C" int32_t cuteafd_v41_index_query_prepare(const uint16_t* input,const float* frequencies,
-    const uint16_t* weights,uint8_t* packed,uint8_t* scales,uint16_t* scaled_weights,int32_t rows,void* stream) {
+    const uint16_t* weights,uint8_t* packed,uint8_t* scales,uint16_t* scaled_weights,
+    uint16_t* q_bf16,int32_t rows,void* stream) {
   if(rows<1 || rows>4096)return cudaErrorInvalidValue;
   const uint64_t r=rows;
   const void* ptrs[]={input,frequencies,weights,packed,scales,scaled_weights};
@@ -294,8 +322,16 @@ extern "C" int32_t cuteafd_v41_index_query_prepare(const uint16_t* input,const f
     if(!valid(ptrs[i],bytes[i],alignment[i]))return cudaErrorInvalidValue;
     if(i>=3)for(int j=0;j<i;++j)if(!disjoint(ptrs[i],bytes[i],ptrs[j],bytes[j]))return cudaErrorInvalidValue;
   }
+  if(q_bf16) {
+    if(!valid(q_bf16,r*8192,2))return cudaErrorInvalidValue;
+    if(reinterpret_cast<const void*>(q_bf16)!=input) {
+      for(int i=0;i<6;++i)if(!disjoint(q_bf16,r*8192,ptrs[i],bytes[i]))return cudaErrorInvalidValue;
+    } else if(!disjoint(input,r*8192,frequencies,r*256)||!disjoint(input,r*8192,weights,r*64)) {
+      return cudaErrorInvalidValue;
+    }
+  }
   index_query_prepare_kernel<<<rows*8,256,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(input),frequencies,reinterpret_cast<const __nv_bfloat16*>(weights),
-      packed,scales,reinterpret_cast<__nv_bfloat16*>(scaled_weights));
+      packed,scales,reinterpret_cast<__nv_bfloat16*>(scaled_weights),reinterpret_cast<__nv_bfloat16*>(q_bf16));
   return cudaGetLastError();
 }

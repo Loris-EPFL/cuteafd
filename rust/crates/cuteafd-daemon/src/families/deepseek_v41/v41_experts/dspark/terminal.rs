@@ -234,15 +234,25 @@ impl DsparkTerminal<'_, '_> {
     }
     pub(super) unsafe fn enqueue_on(&self, requests: usize, stream: *mut c_void) -> Result<()> {
         self.validate_sampling(requests)?;
+        unsafe { self.enqueue_head_geometry(requests, stream)?; self.enqueue_sampling_on(requests, stream) }
+    }
+    /// Record the full terminal chain during startup capture without requiring
+    /// staged sampling state; runtime launch still validates sampling first.
+    /// # Safety
+    /// Capture records only accesses to stable buffers; sampling must be staged
+    /// before any launch of this chain.
+    pub(super) unsafe fn enqueue_capture_on(&self, requests: usize, stream: *mut c_void) -> Result<()> {
+        unsafe { self.enqueue_head_geometry(requests, stream)?; self.enqueue_sampling_geometry(requests, stream) }
+    }
+    unsafe fn enqueue_head_geometry(&self, requests: usize, stream: *mut c_void) -> Result<()> {
         let head = self.local_head.as_ref().context("terminal requires external vocabulary projection")?;
         unsafe {
-            self.enqueue_normalize_on(requests, stream)?;
+            self.enqueue_normalize_geometry(requests, stream)?;
             let span = self.timing.begin_retained("head", "head", None, requests * self.width, stream)?;
             crate::families::deepseek_v41::v41_tensors::project_vocabulary(self.stream.library, head.kernel.as_ref(),
                 head.weights.weight(), head.weights.copy().zip(head.fp8_scratch.as_ref()), self.normalized.buffer,
                 self.shared_logits.buffer, requests * self.width, stream)?;
-            self.timing.end_retained(span, stream)?;
-            self.enqueue_sampling_on(requests, stream)
+            self.timing.end_retained(span, stream)
         }
     }
     unsafe fn enqueue_normalize_on(&self, requests: usize, stream: *mut c_void) -> Result<()> {

@@ -1,7 +1,10 @@
 //! Bounded, captured index selection and snapshot-checked candidate sharing.
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_compressor::{IndexBinding, IndexProposal, IndexScoreGeometry};
-use crate::families::deepseek_v41::v41_index_query::{IndexQueryOutput, IndexQueryGeometry};
+use crate::families::deepseek_v41::v41_index_query::{
+    index_q_bf16_enabled, index_score_rows, IndexQueryGeometry, IndexQueryOutput,
+};
+use cuteafd_loader::placement::families::deepseek_v41::owners::{self, IndexSelectionModes};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LayerStaging, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -20,10 +23,18 @@ const BLOCKS: usize = WIDTH / 8;
 const DECODE_WIDTH_BUCKET: usize = 512;
 const AUDIT_WIDTH: usize = 2048;
 const AUDIT_SOURCE_BYTES: usize = 2048 * 68;
+const TOPK_IMPLICIT: u32 = 1;
+const TOPK_PARTIAL: u32 = 2;
+const TOPK_ROW_BOUND: u32 = 4;
+const TOPK_BLOCKS: u32 = 8;
+const BLOCK_MAX_USE_BEGIN: u32 = 1;
+const BLOCK_MAX_PARTIAL: u32 = 2;
 
-fn metadata_staging_bytes(rows: usize) -> usize { rows * 56 }
+/// Staging layout: metadata [rows,48] B, per-row causal lengths [rows,8] B,
+/// then the device max_length word (for captured partial-tile replay).
+fn metadata_staging_bytes(rows: usize) -> usize { rows * 56 + 8 }
 
-fn stage_metadata(staging: &mut [u8], metadata: &[[u64; 6]]) -> Result<()> {
+fn stage_metadata(staging: &mut [u8], metadata: &[[u64; 6]], max_length: u64) -> Result<()> {
     let rows = metadata.len();
     ensure!(staging.len() >= metadata_staging_bytes(rows), "index metadata staging too small");
     for (i, m) in metadata.iter().enumerate() {
@@ -32,6 +43,8 @@ fn stage_metadata(staging: &mut [u8], metadata: &[[u64; 6]]) -> Result<()> {
         }
         staging[rows * 48 + i * 8..rows * 48 + i * 8 + 8].copy_from_slice(&m[1].to_ne_bytes());
     }
+    let at = rows * 56;
+    staging[at..at + 8].copy_from_slice(&max_length.to_ne_bytes());
     Ok(())
 }
 
@@ -73,14 +86,24 @@ struct ScoreGroup {
     offset: usize,
     rows: usize,
     binding: [usize; 10],
+    /// False when consecutive requests with the same score binding were merged:
+    /// their rows carry different slots/descriptors, so a shared-key CTA row
+    /// group must stay 1. A single request's rows share slot and descriptor
+    /// and differ only in causal bound.
+    single_request: bool,
 }
 
 fn extend_score_groups(groups: &mut Vec<ScoreGroup>, request: usize, rows: usize, binding: [usize; 10]) {
     if let Some(last) = groups.last_mut() {
-        if last.binding == binding { last.rows += rows; return; }
+        if last.binding == binding { last.rows += rows; last.single_request = false; return; }
     }
     let offset = groups.last().map_or(0, |last| last.offset + last.rows);
-    groups.push(ScoreGroup { request, offset, rows, binding });
+    groups.push(ScoreGroup { request, offset, rows, binding, single_request: true });
+}
+
+fn group_row_group(layer: usize, use_candidates: bool, group: &ScoreGroup) -> usize {
+    if use_candidates || layer > 20 || !group.single_request { 1 }
+    else { index_score_rows(layer, group.rows) as usize }
 }
 
 fn selection_fingerprint(query: &IndexQueryGeometry, groups: &[ScoreGroup],
@@ -88,7 +111,11 @@ fn selection_fingerprint(query: &IndexQueryGeometry, groups: &[ScoreGroup],
     use_candidates: bool) -> Result<Vec<usize>> {
     let mut key = vec![query.layer, rows, query.packed.ptr as usize,
         query.scales.ptr as usize, query.head_weights.ptr as usize];
-    for group in groups { key.push(group.rows); key.extend(group.binding); }
+    for group in groups {
+        key.push(group.rows);
+        key.extend(group.binding);
+        key.push(group_row_group(query.layer, use_candidates, group));
+    }
     if query.layer > 20 { key.push(shared.context("candidate blocks missing")?.ptr as usize); }
     key.extend([width, usize::from(use_candidates), if query.layer > 20 { 1 } else { tiles }]);
     Ok(key)
@@ -175,12 +202,20 @@ pub(crate) struct IndexSelectionStorage<'a> {
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
     stream: Rc<LoadStream<'a>>,
-    buffers: Vec<Rc<DeviceAllocation<'a>>>,
+    /// Disabled backend scratch slots are `None` (zero bytes); enabled slots and
+    /// retained row planes are `Some`. The planner sums only allocated bytes.
+    buffers: Vec<Option<Rc<DeviceAllocation<'a>>>>,
     score: V41IndexScores<'a>,
     top: V41IndexTopK<'a>,
     candidates: V41CandidateBlocks<'a>,
     rows: usize,
     unit: usize,
+    modes: IndexSelectionModes,
+}
+impl IndexSelectionStorage<'_> {
+    fn device_id(&self) -> i32 {
+        self.buffers[0].as_ref().map_or(-1, |b| b.buffer.device_id)
+    }
 }
 impl Drop for IndexSelectionStorage<'_> {
     fn drop(&mut self) {
@@ -225,7 +260,7 @@ fn selection_view(window: &RowWindow, retained_blocks: bool, i: usize,
     }
 }
 impl<'a> IndexSelectionWave<'a> {
-    fn sizes(capacity: usize) -> Result<[usize; 13]> {
+    fn sizes_with(capacity: usize, modes: IndexSelectionModes) -> Result<[usize; 13]> {
         ensure!(
             (1..=4096).contains(&capacity),
             "invalid index selection capacity"
@@ -234,21 +269,28 @@ impl<'a> IndexSelectionWave<'a> {
             48,
             8,
             8,
-            WIDTH * 8,
+            if modes.implicit_positions { 0 } else { WIDTH * 8 },
             WIDTH * 4,
-            BLOCKS * 4,
-            BLOCKS * 8,
+            if modes.blocks_fused { 0 } else { BLOCKS * 4 },
+            if modes.blocks_fused { 0 } else { BLOCKS * 8 },
             4096,
-            V41IndexTopK::scratch_bytes(1, WIDTH)?,
+            if modes.topk_radix { 0 } else { V41IndexTopK::scratch_bytes(1, WIDTH)? },
             2048,
             16384,
-            V41IndexTopK::block_scratch_bytes(1, BLOCKS)?,
+            if modes.blocks_fused { 0 } else { V41IndexTopK::block_scratch_bytes(1, BLOCKS)? },
             8192,
         ]
         .map(|n| n * capacity))
     }
+    fn sizes(capacity: usize) -> Result<[usize; 13]> {
+        Self::sizes_with(capacity, owners::index_selection_modes()?)
+    }
     pub fn device_bytes(capacity: usize) -> Result<usize> {
-        Ok(Self::sizes(capacity)?.iter().sum())
+        Ok(Self::sizes(capacity)?.iter().sum::<usize>() + 8)
+    }
+    #[cfg(test)]
+    fn device_bytes_with(capacity: usize, modes: IndexSelectionModes) -> Result<usize> {
+        Ok(Self::sizes_with(capacity, modes)?.iter().sum::<usize>() + 8)
     }
     pub fn storage_bytes(rows: usize, unit: usize) -> Result<usize> {
         Ok(cuteafd_loader::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
@@ -260,25 +302,33 @@ impl<'a> IndexSelectionWave<'a> {
     }
     pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32]) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
-        let sizes = Self::sizes(unit)?;
+        let modes = owners::index_selection_modes()?;
+        let sizes = Self::sizes_with(unit, modes)?;
         Ok(Rc::new(IndexSelectionStorage {
             guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true,
             stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
             buffers: sizes.into_iter().enumerate().map(|(i, bytes)| {
-                DeviceAllocation::new(library, match i {
+                let bytes = match i {
+                    1 => bytes + 8,
                     9 => rows * 2048,
                     12 => rows * 8192,
                     _ => bytes,
-                }, Tag::workspace("v41/index-selection")).map(Rc::new)
+                };
+                if bytes == 0 {
+                    Ok(None)
+                } else {
+                    DeviceAllocation::new(library, bytes, Tag::workspace("v41/index-selection"))
+                        .map(Rc::new).map(Some)
+                }
             }).collect::<Result<_>>()?,
             score: library.v41_index_scores()?, top: library.v41_index_topk()?,
-            candidates: library.v41_candidate_blocks()?, rows, unit,
+            candidates: library.v41_candidate_blocks()?, rows, unit, modes,
         }))
     }
     pub fn on_storage(storage: Rc<IndexSelectionStorage<'a>>) -> Result<Self> {
         let library = storage.stream.library;
         let capacity = storage.unit;
-        ensure!(library.cuda_get_device()? == storage.buffers[0].buffer.device_id,
+        ensure!(library.cuda_get_device()? == storage.device_id(),
             "index selection storage device differs");
         Ok(Self {
             storage, window: RowWindow::NONE, shared_scratch_busy: None,
@@ -304,18 +354,19 @@ impl<'a> IndexSelectionWave<'a> {
     /// and the source stream, so queued hooks are device-ordered across slots.
     pub fn follower_storage(source: &Rc<IndexSelectionStorage<'a>>) -> Result<Rc<IndexSelectionStorage<'a>>> {
         let library = source.stream.library;
-        ensure!(library.cuda_get_device()? == source.buffers[0].buffer.device_id,
+        ensure!(library.cuda_get_device()? == source.device_id(),
             "shared index workspace device differs");
         let buffers = source.buffers.iter().enumerate().map(|(i, allocation)| {
             if [9, 12].contains(&i) { DeviceAllocation::new(library,
-                if i == 9 { source.rows * 2048 } else { source.unit * 8192 }, Tag::workspace("v41/index-selection")).map(Rc::new) }
+                if i == 9 { source.rows * 2048 } else { source.unit * 8192 }, Tag::workspace("v41/index-selection"))
+                .map(Rc::new).map(Some) }
             else { Ok(allocation.clone()) }
         }).collect::<Result<_>>()?;
         Ok(Rc::new(IndexSelectionStorage {
             guard: source.guard.clone(), retained_blocks: false,
             stream: source.stream.clone(), buffers, rows: source.rows, unit: source.unit,
             score: library.v41_index_scores()?, top: library.v41_index_topk()?,
-            candidates: library.v41_candidate_blocks()?,
+            candidates: library.v41_candidate_blocks()?, modes: source.modes,
         }))
     }
     pub fn sharing_scratch(source: &mut Self, budget: usize) -> Result<Self> {
@@ -350,7 +401,8 @@ impl<'a> IndexSelectionWave<'a> {
     }
     fn b(&self, i: usize) -> CuteafdDeviceBuffer {
         selection_view(&self.window, self.storage.retained_blocks, i,
-            self.storage.buffers[i].buffer)
+            self.storage.buffers[i].as_ref().map_or(CuteafdDeviceBuffer::default(),
+                |allocation| allocation.buffer))
     }
     fn synchronize(&self) -> Result<()> {
         unsafe { self.storage.stream.library.cuda_stream_synchronize(self.storage.stream.raw) }
@@ -387,20 +439,19 @@ impl<'a> IndexSelectionWave<'a> {
         self.storage.stream.require_complete()?;
         let mut groups = Vec::new();
         extend_score_groups(&mut groups, 0, rows, source.binding());
-        let Some(mut ticket) = self.graphs.cache_ticket(&key, super::graph_policy::pinned_shape(self.storage.buffers[0].buffer.device_id, rows as u32), None)
+        let Some(mut ticket) = self.graphs.cache_ticket(&key, super::graph_policy::pinned_shape(self.storage.device_id(), rows as u32), None)
             else { return Ok(()) };
         // SAFETY: only commands are recorded; real metadata is uploaded before replay.
         unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?; }
         let recorded = unsafe { self.enqueue(query, &[source], &groups, shared, rows, 1, DECODE_WIDTH_BUCKET, false) };
         let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (recorded, captured) {
+        let result = match (recorded, captured) {
             (Ok(()), Ok((graph, nodes, width, spans, _))) => {
                 if let Err(error) = self.insert_graph(graph, key, ticket, nodes as u64, width, spans) {
                     // SAFETY: insertion failed before taking executable ownership.
                     unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
+                    Err(error)
+                } else { Ok(()) }
             }
             (Err(error), Ok((graph, ..))) => {
                 // SAFETY: graph was recorded but never launched or published.
@@ -409,12 +460,14 @@ impl<'a> IndexSelectionWave<'a> {
             }
             (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
             (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
-        }
+        };
+        let drained = self.storage.stream.synchronize();
+        result.and(drained)
     }
     pub(crate) fn visit_graph_banks(&mut self,
         f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>,
     ) -> Result<()> {
-        f(self.storage.buffers[0].buffer.device_id, "index_selection", false, &mut self.graphs)
+        f(self.storage.device_id(), "index_selection", false, &mut self.graphs)
     }
     fn select_graph(&mut self, fingerprint: &[usize]) -> Result<bool> {
         self.graph = None;
@@ -425,7 +478,7 @@ impl<'a> IndexSelectionWave<'a> {
             return Ok(true);
         }
         self.capture_ticket = self.graphs.cache_ticket(&key,
-            super::graph_policy::pinned_shape(self.storage.buffers[0].buffer.device_id, fingerprint[1] as u32)
+            super::graph_policy::pinned_shape(self.storage.device_id(), fingerprint[1] as u32)
                 && fingerprint[fingerprint.len()-3] == DECODE_WIDTH_BUCKET, None);
         if self.capture_ticket.is_none() {
             super::graph_policy::note_miss(format!("index_selection rows={} width={}", fingerprint[1], fingerprint[fingerprint.len()-3]),
@@ -468,87 +521,257 @@ impl<'a> IndexSelectionWave<'a> {
         let source = query.layer == 20;
         let follower = use_candidates;
         let stream = self.storage.stream.raw;
+        let modes = self.storage.modes;
         let passes = if follower { 1 } else { tiles };
+        let implicit_dense = modes.implicit_positions && !follower;
+        let implicit_blocks = modes.implicit_positions && follower;
+        // Reindex passes (follower) are a single bounded candidate list: the
+        // partial-count and row-bound flags only bound dense history tiles.
+        let partial_flag = if modes.partial_tile && !follower { TOPK_PARTIAL } else { 0 };
+        let row_flag = if modes.row_bound && !follower { TOPK_ROW_BOUND } else { 0 };
+        let flags = (if implicit_dense { TOPK_IMPLICIT } else { 0 })
+            | partial_flag
+            | row_flag
+            | (if implicit_blocks { TOPK_BLOCKS } else { 0 });
+        // The score CTA row bound needs implicit dense positions (begin+col);
+        // explicit-position scoring already checks pos<causal per candidate.
+        let score_flags = (if implicit_dense { TOPK_IMPLICIT } else { 0 })
+            | partial_flag
+            | (if implicit_dense && row_flag != 0 { TOPK_ROW_BOUND } else { 0 })
+            | (if implicit_blocks { TOPK_BLOCKS } else { 0 });
+        // Device word updated with metadata: selection lengths [rows] then max_length.
+        let mut max_length = self.b(1);
+        max_length.ptr = unsafe { max_length.ptr.cast::<u8>().add(rows * 8).cast() };
+        max_length.bytes = 8;
+        let blocks = width / 8;
         for tile in 0..passes {
+            let begin = (tile * width) as u64;
             unsafe {
-                if follower {
-                    self.storage.candidates.expand(
-                        shared.context("candidate blocks missing")?,
-                        self.b(1),
-                        self.b(3),
-                        rows,
-                        stream,
-                    )?;
-                } else {
-                    self.storage.candidates.tile(
-                        self.b(3),
-                        self.b(2),
-                        rows,
-                        width,
-                        (tile * width) as u64,
-                        stream,
-                    )?;
+                if !modes.implicit_positions {
+                    if follower {
+                        self.storage.candidates.expand(
+                            shared.context("candidate blocks missing")?,
+                            self.b(1),
+                            self.b(3),
+                            rows,
+                            stream,
+                        )?;
+                    } else {
+                        self.storage.candidates.tile(
+                            self.b(3),
+                            self.b(2),
+                            rows,
+                            width,
+                            begin,
+                            stream,
+                        )?;
+                    }
                 }
                 for group in groups {
                     let (offset, n) = (group.offset, group.rows);
                     let p = sources[group.request];
                     let slots = p.pool_rows.bytes / 8;
                     let stride = p.pool_pages.bytes / (slots * 4);
-                    self.storage.score.execute_overlay(
-                        slice(query.packed, offset * 2048, n * 2048),
-                        slice(query.scales, offset * 128, n * 128),
-                        slice(query.head_weights, offset * 64, n * 64),
-                        p.packed,
-                        p.scales,
-                        p.pool_pages,
-                        p.pool_rows,
-                        slice(self.b(0), offset * 48, n * 48),
-                        slice(self.b(3), offset * width * 8, n * width * 8),
-                        slice(self.b(4), offset * width * 4, n * width * 4),
-                        p.proposal_packed,
-                        p.proposal_scales,
-                        p.capacity,
-                        n,
-                        width,
-                        slots,
-                        stride,
-                        p.packed.bytes / 64,
-                        stream,
-                    )?;
+                    let q_bf16 = if index_q_bf16_enabled() {
+                        Some(slice(query.q_bf16, offset * 8192, n * 8192))
+                    } else { None };
+                    let row_group = group_row_group(query.layer, follower, group);
+                    let positions = if implicit_blocks {
+                        Some(slice(shared.context("candidate blocks missing")?,
+                            offset * 8192, n * 8192))
+                    } else if implicit_dense {
+                        None
+                    } else {
+                        Some(slice(self.b(3), offset * width * 8, n * width * 8))
+                    };
+                    if score_flags != 0 || q_bf16.is_some() || row_group != 1 {
+                        let sel_lengths = if score_flags & (TOPK_ROW_BOUND | TOPK_BLOCKS) != 0 {
+                            Some(slice(self.b(1), offset * 8, n * 8))
+                        } else { None };
+                        let max_len = if score_flags & TOPK_PARTIAL != 0 {
+                            Some(max_length)
+                        } else { None };
+                        self.storage.score.execute_overlay_v2(
+                            slice(query.packed, offset * 2048, n * 2048),
+                            slice(query.scales, offset * 128, n * 128),
+                            q_bf16,
+                            slice(query.head_weights, offset * 64, n * 64),
+                            p.packed,
+                            p.scales,
+                            p.pool_pages,
+                            p.pool_rows,
+                            slice(self.b(0), offset * 48, n * 48),
+                            positions,
+                            sel_lengths,
+                            max_len,
+                            slice(self.b(4), offset * width * 4, n * width * 4),
+                            p.proposal_packed,
+                            p.proposal_scales,
+                            p.capacity,
+                            n,
+                            width,
+                            width,
+                            slots,
+                            stride,
+                            p.packed.bytes / 64,
+                            row_group,
+                            score_flags,
+                            begin,
+                            stream,
+                        )?;
+                    } else {
+                        self.storage.score.execute_overlay(
+                            slice(query.packed, offset * 2048, n * 2048),
+                            slice(query.scales, offset * 128, n * 128),
+                            slice(query.head_weights, offset * 64, n * 64),
+                            p.packed,
+                            p.scales,
+                            p.pool_pages,
+                            p.pool_rows,
+                            slice(self.b(0), offset * 48, n * 48),
+                            slice(self.b(3), offset * width * 8, n * width * 8),
+                            slice(self.b(4), offset * width * 4, n * width * 4),
+                            p.proposal_packed,
+                            p.proposal_scales,
+                            p.capacity,
+                            n,
+                            width,
+                            slots,
+                            stride,
+                            p.packed.bytes / 64,
+                            stream,
+                        )?;
+                    }
                 }
-                self.storage.top.update(
-                    self.b(4),
-                    self.b(3),
-                    self.b(7),
-                    self.b(8),
-                    self.b(9),
-                    rows,
-                    width,
-                    tile == 0,
-                    stream,
-                )?;
-                if source {
-                    self.storage.candidates.maxima(
+                let topk_positions = if modes.implicit_positions {
+                    if implicit_blocks {
+                        Some(slice(shared.context("candidate blocks missing")?, 0, rows * 8192))
+                    } else { None }
+                } else {
+                    Some(slice(self.b(3), 0, rows * width * 8))
+                };
+                if modes.topk_radix {
+                    self.storage.top.update_radix(
                         self.b(4),
-                        self.b(2),
-                        self.b(1),
-                        self.b(5),
-                        self.b(6),
+                        topk_positions,
+                        self.b(7),
+                        self.b(9),
+                        Some(self.b(1)),
                         rows,
                         width,
+                        begin,
+                        tile == 0,
+                        flags,
                         stream,
                     )?;
-                    self.storage.top.update_blocks(
-                        self.b(5),
-                        self.b(6),
-                        self.b(10),
-                        self.b(11),
-                        self.b(12),
+                } else if flags != 0 {
+                    self.storage.top.update_ext(
+                        self.b(4),
+                        topk_positions,
+                        self.b(7),
+                        self.b(8),
+                        self.b(9),
+                        Some(self.b(1)),
                         rows,
-                        width / 8,
+                        width,
+                        begin,
+                        tile == 0,
+                        flags,
+                        stream,
+                    )?;
+                } else {
+                    self.storage.top.update(
+                        self.b(4),
+                        self.b(3),
+                        self.b(7),
+                        self.b(8),
+                        self.b(9),
+                        rows,
+                        width,
                         tile == 0,
                         stream,
                     )?;
+                }
+                if source {
+                    if modes.blocks_fused {
+                        self.storage.top.update_blocks_fused(
+                            self.b(4),
+                            self.b(1),
+                            self.b(10),
+                            self.b(12),
+                            rows,
+                            width,
+                            begin,
+                            tile == 0,
+                            partial_flag,
+                            stream,
+                        )?;
+                    } else if implicit_dense || modes.partial_tile {
+                        let mut block_flags = BLOCK_MAX_USE_BEGIN;
+                        if modes.partial_tile { block_flags |= BLOCK_MAX_PARTIAL; }
+                        self.storage.candidates.maxima_ex(
+                            self.b(4),
+                            None,
+                            self.b(1),
+                            self.b(5),
+                            self.b(6),
+                            rows,
+                            width,
+                            begin,
+                            block_flags,
+                            stream,
+                        )?;
+                        if modes.partial_tile {
+                            self.storage.top.update_blocks_ext(
+                                self.b(5),
+                                Some(self.b(6)),
+                                self.b(10),
+                                self.b(11),
+                                self.b(12),
+                                Some(self.b(1)),
+                                rows,
+                                blocks,
+                                begin,
+                                tile == 0,
+                                TOPK_PARTIAL,
+                                stream,
+                            )?;
+                        } else {
+                            self.storage.top.update_blocks(
+                                self.b(5),
+                                self.b(6),
+                                self.b(10),
+                                self.b(11),
+                                self.b(12),
+                                rows,
+                                blocks,
+                                tile == 0,
+                                stream,
+                            )?;
+                        }
+                    } else {
+                        self.storage.candidates.maxima(
+                            self.b(4),
+                            self.b(2),
+                            self.b(1),
+                            self.b(5),
+                            self.b(6),
+                            rows,
+                            width,
+                            stream,
+                        )?;
+                        self.storage.top.update_blocks(
+                            self.b(5),
+                            self.b(6),
+                            self.b(10),
+                            self.b(11),
+                            self.b(12),
+                            rows,
+                            blocks,
+                            tile == 0,
+                            stream,
+                        )?;
+                    }
                 }
             }
         }
@@ -629,12 +852,17 @@ impl<'a> IndexSelectionWave<'a> {
         ensure!(
             query.packed.bytes == rows * 2048
                 && query.scales.bytes == rows * 128
-                && query.head_weights.bytes == rows * 64,
+                && query.head_weights.bytes == rows * 64
+                && (!index_q_bf16_enabled() || query.q_bf16.bytes == rows * 8192),
             "query output row count differs"
         );
         ensure!(
             query.packed.device_id == self.b(0).device_id,
             "selection query device differs"
+        );
+        ensure!(
+            !(self.storage.modes.implicit_positions && (self.audit || self.async_audit.is_some())),
+            "CUTEAFD_V41_INDEX_AUDIT requires V41_INDEX_IMPLICIT_POS=off"
         );
         let expected_source = if query.layer >= 20 { 20 } else { query.layer };
         let mut bindings = Vec::with_capacity(rows);
@@ -709,7 +937,7 @@ impl<'a> IndexSelectionWave<'a> {
         let shared_blocks = shared.and_then(|s| s.blocks);
         let fingerprint = selection_fingerprint(&geometry, &groups, shared_blocks, rows, tiles, width, use_candidates)?;
         let (host, staging) = self.staging.region(query.layer);
-        stage_metadata(staging, &metadata)?;
+        stage_metadata(staging, &metadata, max_length)?;
         // Prefill tails (and any other uncached large shape) bind eagerly.
         let forced_eager = self.window.is_windowed() || crate::shared::decode_graph::census::eager("index")
             || !super::graph_policy::captures_shape(rows as u32);
@@ -724,14 +952,14 @@ impl<'a> IndexSelectionWave<'a> {
                 self.acquire_scratch()?;
                 self.storage.stream.library.copy_host_buffer_h2d_async(self.b(0), host, rows * 48, self.storage.stream.raw)?;
                 let mut lengths = host;
-                lengths.ptr = host.ptr.cast::<u8>().add(rows * 48).cast(); lengths.bytes = rows * 8;
-                self.storage.stream.library.copy_host_buffer_h2d_async(self.b(1), lengths, rows * 8, self.storage.stream.raw)?;
+                lengths.ptr = host.ptr.cast::<u8>().add(rows * 48).cast(); lengths.bytes = rows * 8 + 8;
+                self.storage.stream.library.copy_host_buffer_h2d_async(self.b(1), lengths, rows * 8 + 8, self.storage.stream.raw)?;
             }
         } else {
             let (metadata, lengths) = (self.b(0), self.b(1));
             let (_, staged) = self.staging.region(query.layer);
             self.storage.stream.library.copy_h2d(metadata, &staged[..rows * 48])?;
-            self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56])?;
+            self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56 + 8])?;
         }
         if capture && self.graph.is_none() {
             let mut ticket = ticket.context("index capture ticket missing")?;
@@ -1038,7 +1266,8 @@ mod graph_tests {
         for layer in [2, 8, 14, 20, 24, 28, 32, 36] {
             for rows in 1..=cuteafd_core::V41_VERIFY_ROWS {
                 let query = IndexQueryGeometry { layer, packed: buffer(0x1000, rows * 2048),
-                    scales: buffer(0x2000, rows * 128), head_weights: buffer(0x3000, rows * 64) };
+                    scales: buffer(0x2000, rows * 128), head_weights: buffer(0x3000, rows * 64),
+                    q_bf16: buffer(0x3800, rows * 8192) };
                 let source = IndexScoreGeometry { packed: buffer(0x4000, 65536), scales: buffer(0x5000, 4096),
                     pool_pages: buffer(0x6000, 1024), pool_rows: buffer(0x7000, 64),
                     proposal_packed: buffer(0x8000, rows * 64), proposal_scales: buffer(0x9000, rows * 4), capacity: rows };
@@ -1047,14 +1276,20 @@ mod graph_tests {
                 for request in 0..rows { extend_score_groups(&mut runtime, request, 1, source.binding()); }
                 let mut startup = Vec::new();
                 extend_score_groups(&mut startup, 0, rows, source.binding());
-                assert_eq!(startup, runtime);
+                assert_eq!(startup[0].rows, rows);
+                assert!(startup[0].single_request);
+                assert_eq!(runtime[0].single_request, rows == 1);
                 let actual = selection_fingerprint(&query, &runtime, shared, rows, 1, 512, false)?;
                 let mut legacy = vec![layer, rows, 0x1000, 0x2000, 0x3000, rows];
                 legacy.extend(source.binding());
+                legacy.push(group_row_group(layer, false, &runtime[0]));
                 if layer > 20 { legacy.push(0xa000); }
                 legacy.extend([512, 0, 1]);
                 assert_eq!(actual, legacy);
-                assert_eq!(actual, selection_fingerprint(&query, &startup, shared, rows, 1, 512, false)?);
+                let startup_key = selection_fingerprint(&query, &startup, shared, rows, 1, 512, false)?;
+                let shared_keys = group_row_group(layer, false, &startup[0]);
+                if shared_keys == 1 { assert_eq!(actual, startup_key); }
+                else { assert_ne!(actual, startup_key); }
             }
         }
         Ok(())
@@ -1085,11 +1320,43 @@ mod graph_tests {
             let mut source = IndexSelectionWave::sizes(unit)?;
             source[9] = rows * 2048;
             source[12] = rows * 8192;
-            assert_eq!(planned[0] as usize, source.into_iter().sum::<usize>());
+            assert_eq!(planned[0] as usize, source.into_iter().sum::<usize>() + 8);
             assert_eq!(planned[1] as usize, rows * 2048 + unit * 8192);
             assert_eq!(planned[0] as usize, IndexSelectionWave::storage_bytes(rows, unit)?);
             assert_eq!(planned[1] as usize, IndexSelectionWave::follower_storage_bytes(rows, unit)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_selection_bytes_track_backend_modes() -> Result<()> {
+        use cuteafd_loader::placement::families::deepseek_v41::owners::{
+            index_selection_storage_bytes_with, index_selection_unit_row_bytes, IndexSelectionModes,
+        };
+        let profiles = [
+            IndexSelectionModes::default(),
+            IndexSelectionModes { topk_radix: true, ..Default::default() },
+            IndexSelectionModes { topk_radix: true, blocks_fused: true, ..Default::default() },
+            IndexSelectionModes {
+                topk_radix: true, blocks_fused: true, implicit_positions: true,
+                partial_tile: true, row_bound: true,
+            },
+        ];
+        let mut per_row = 0;
+        for modes in profiles {
+            let planned = index_selection_storage_bytes_with(8256, 2752, modes)?;
+            let mut source = IndexSelectionWave::sizes_with(2752, modes)?;
+            source[9] = 8256 * 2048;
+            source[12] = 8256 * 8192;
+            assert_eq!(planned[0] as usize, source.into_iter().sum::<usize>() + 8);
+            assert_eq!(planned[1] as usize, 8256 * 2048 + 2752 * 8192);
+            assert_eq!(IndexSelectionWave::device_bytes_with(2752, modes)?,
+                planned[0] as usize - (8256 - 2752) * (2048 + 8192));
+            per_row = index_selection_unit_row_bytes(modes) as usize;
+        }
+        assert_eq!(index_selection_unit_row_bytes(IndexSelectionModes::default()), 415_808);
+        assert_eq!(per_row, 96_320, "radix+fused+implicit scratch per row");
+        assert!(per_row * 1536 * 3 < 450 << 20, "1536 rows x 3 waves fits well under 450 MiB");
         Ok(())
     }
 
@@ -1144,15 +1411,18 @@ mod graph_tests {
             for rows in [count, count * 7] {
                 let metadata: Vec<_> = (0..rows).map(|row|
                     [row as u64 % count as u64, 1000 + row as u64, 2, 3, 4, 5]).collect();
+                let max_length = 1000 + rows as u64;
                 let capacity = metadata_staging_bytes(4096);
                 let mut bytes = vec![0xa5; capacity + 16];
-                stage_metadata(&mut bytes[..capacity], &metadata)?;
+                stage_metadata(&mut bytes[..capacity], &metadata, max_length)?;
                 let expected: Vec<_> = metadata.iter().flat_map(|m| m.iter().copied())
-                    .chain(metadata.iter().map(|m| m[1])).flat_map(u64::to_ne_bytes).collect();
+                    .chain(metadata.iter().map(|m| m[1]))
+                    .chain(std::iter::once(max_length))
+                    .flat_map(u64::to_ne_bytes).collect();
                 assert_eq!(&bytes[..expected.len()], &expected);
                 assert!(bytes[expected.len()..].iter().all(|&b| b == 0xa5));
                 let mut short = vec![0xa5; expected.len() - 1];
-                assert!(stage_metadata(&mut short, &metadata).is_err());
+                assert!(stage_metadata(&mut short, &metadata, max_length).is_err());
                 assert!(short.iter().all(|&b| b == 0xa5));
             }
         }
@@ -1163,10 +1433,12 @@ mod graph_tests {
         let binding = [17; 10];
         for partition in [vec![1; 16], vec![8, 8], vec![1, 15], vec![15, 1], vec![16]] {
             let mut groups = Vec::new();
+            let requests = partition.len();
             for (request, rows) in partition.into_iter().enumerate() {
                 extend_score_groups(&mut groups, request, rows, binding);
             }
-            assert_eq!(groups, vec![ScoreGroup { request: 0, offset: 0, rows: 16, binding }]);
+            assert_eq!(groups, vec![ScoreGroup { request: 0, offset: 0, rows: 16, binding,
+                single_request: requests == 1 }]);
         }
         for field in 0..binding.len() {
             let mut other = binding;
@@ -1220,7 +1492,8 @@ mod graph_tests {
         let buffer = |address, bytes| CuteafdDeviceBuffer {
             ptr: address as *mut c_void, bytes, device_id: 0, flags: 0 };
         let query = IndexQueryGeometry { layer: 2, packed: buffer(0x1000, 2048),
-            scales: buffer(0x2000, 128), head_weights: buffer(0x3000, 64) };
+            scales: buffer(0x2000, 128), head_weights: buffer(0x3000, 64),
+            q_bf16: buffer(0x3800, 8192) };
         let mut bank = GraphBank::<Vec<usize>, ()>::new();
         bank.attach_device_for_test(-164_404, 64 << 20, Site { name: "index_selection", cycle: Cycle::Decode,
             preference: Preference::Capture, bootstrap: 16, basis: Basis::Bytes, spans_devices: false })?;

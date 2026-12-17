@@ -88,6 +88,7 @@
 use crate::shared::experts::staging::RouteStaging;
 use crate::shared::wave_geometry::SlotGeometry;
 use crate::shared::memory::HostAllocation;
+use crate::shared::serve::lane_phase::{LanePhasePermit, PhaseHandle, WaitRegistration};
 use crate::shared::spark_intake::{upload_offset, MAX_INTAKE_RANKS};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::peer_exchange::{PullEntry, PullFrames, PULL_MAX_FRAMES};
@@ -346,6 +347,8 @@ pub(crate) struct Job {
     rows: usize,
     payload_bytes: usize,
     source: Source,
+    /// Decode staged wave subject to the shared phase gate (never built/warm-up).
+    gated: bool,
     /// The use counts the worker waits for before posting (planes free): the
     /// slot's own last use.
     consumed: Vec<(usize, u32)>,
@@ -435,7 +438,7 @@ fn answer_census<B: Backend>(backend: &B, idle: bool,
 /// worker's queue-observation instants (up to three new clock reads per staged wave) and
 /// the first-reply frame instant.
 pub(crate) mod exchange_stats {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     const RANKS: usize = cuteafd_core::MAX_SPARK_WORLD;
 
@@ -480,6 +483,12 @@ pub(crate) mod exchange_stats {
         unit_busy_ns: [AtomicU64; RANKS],
         unit_idle_ns: [AtomicU64; RANKS],
         units: [AtomicU64; RANKS],
+        /// Phase-gate stats are enabled only when a decode link was given a
+        /// gate; the default-off path never touches these counters or clocks.
+        phase_active: AtomicBool,
+        phase_wait_ns: AtomicU64,
+        phase_acq: AtomicU64,
+        phase_bypass: AtomicU64,
     }
 
     pub(crate) static GLOBAL: ExchangeStats = ExchangeStats::new();
@@ -490,7 +499,8 @@ pub(crate) mod exchange_stats {
             Self { staging_ns: ZERO, staging_gate_ns: ZERO, staging_copy_ns: ZERO, staging_observe_ns: ZERO,
                 post_ns: ZERO, build_ns: ZERO, dispatch_ns: ZERO, wait_ns: ZERO, wait_first_ns: ZERO, wait_land_ns: ZERO,
                 reduce_ns: ZERO, reduced_waves: ZERO, reply_plane_bytes: ZERO, rows: ZERO, waves: ZERO,
-                unit_busy_ns: [ZERO; RANKS], unit_idle_ns: [ZERO; RANKS], units: [ZERO; RANKS] }
+                unit_busy_ns: [ZERO; RANKS], unit_idle_ns: [ZERO; RANKS], units: [ZERO; RANKS],
+                phase_active: AtomicBool::new(false), phase_wait_ns: ZERO, phase_acq: ZERO, phase_bypass: ZERO }
         }
 
         /// One landed wave: its host times and their components, its rows, one rank's reply
@@ -524,10 +534,25 @@ pub(crate) mod exchange_stats {
             self.reduced_waves.fetch_add(waves, Ordering::Relaxed);
         }
 
+        pub(crate) fn enable_phase(&self) {
+            self.phase_active.store(true, Ordering::Relaxed);
+        }
+
+        /// One decode wave acquired the phase gate after `wait_ns` waiting.
+        pub(crate) fn record_phase_acquire(&self, wait_ns: u64) {
+            self.phase_acq.fetch_add(1, Ordering::Relaxed);
+            self.phase_wait_ns.fetch_add(wait_ns, Ordering::Relaxed);
+        }
+
+        /// One gated decode wave posted with the gate disabled (bypassed).
+        pub(crate) fn record_phase_bypass(&self) {
+            self.phase_bypass.fetch_add(1, Ordering::Relaxed);
+        }
+
         pub(crate) fn snapshot(&self) -> serde_json::Value {
             let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
             let ranks = |c: &[AtomicU64; RANKS]| c.iter().map(get).collect::<Vec<_>>();
-            serde_json::json!({
+            let mut snapshot = serde_json::json!({
                 "wave_ns_total": {
                     "staging": get(&self.staging_ns), "post": get(&self.post_ns), "wait": get(&self.wait_ns),
                     "staging_gate": get(&self.staging_gate_ns), "staging_copy": get(&self.staging_copy_ns),
@@ -546,7 +571,13 @@ pub(crate) mod exchange_stats {
                     "idle_ns_total": ranks(&self.unit_idle_ns),
                     "units_total": ranks(&self.units),
                 },
-            })
+            });
+            if self.phase_active.load(Ordering::Relaxed) {
+                snapshot["phase_wait_ns"] = serde_json::json!(get(&self.phase_wait_ns));
+                snapshot["phase_acq"] = serde_json::json!(get(&self.phase_acq));
+                snapshot["phase_bypass"] = serde_json::json!(get(&self.phase_bypass));
+            }
+            snapshot
         }
     }
 }
@@ -636,6 +667,9 @@ struct Inflight<W> {
     /// When this wave's first reply frame arrived (any rank).
     first: Option<Instant>,
     times: WaveTimes,
+    /// The decode phase-gate permit held until this wave landed and its
+    /// sequence was published (released before the engine's reduce).
+    permit: Option<LanePhasePermit>,
 }
 
 /// Idle passes the worker spins after progress before it may sleep (each
@@ -692,6 +726,12 @@ pub(crate) enum Stop {
 
 pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
     timing: bool) -> (Result<Stop>, Option<u32>) {
+    run_worker_with_phase(backend, inbox, timeout, timing, None, 0)
+}
+
+fn run_worker_with_phase<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
+    timing: bool, phase: Option<&PhaseHandle>, lane: u8) -> (Result<Stop>, Option<u32>) {
+    if phase.is_some() { backend.stats().enable_phase(); }
     let mut queued = VecDeque::<Job>::new();
     let mut inflight = VecDeque::<Inflight<B::Wave>>::new();
     let mut highest: Option<u32> = None;
@@ -713,6 +753,11 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
     let mut last_landed = Instant::now();
     // Sleeps taken and seconds slept (the CPU the pacing saved).
     let mut sleeps = (0u64, 0.0f64);
+    // While the phase gate refuses a post, wait until the owning peer lands
+    // (its next try_acquire succeeds once both permits/events order it), then
+    // drop the registration. Cancellation and errors drop both as well.
+    let mut waiting: Option<WaitRegistration> = None;
+    let mut phase_wait_started: Option<Instant> = None;
     let result = (|| -> Result<Stop> {
         loop {
             let mut progressed = false;
@@ -774,6 +819,31 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
                 // reduce that check saw consumed go back first, so the
                 // post finds their receives (counters only grow).
                 backend.release_consumed();
+            }
+            let mut phase_permit: Option<LanePhasePermit> = None;
+            if post && phase.is_some() && queued.front().is_some_and(|job| job.gated) {
+                let gate = phase.expect("phase checked");
+                match gate.try_acquire(lane) {
+                    Some(permit) => {
+                        waiting = None;
+                        if permit.is_bypass() {
+                            phase_wait_started = None;
+                            backend.stats().record_phase_bypass();
+                        } else {
+                            let wait_ns = phase_wait_started.take()
+                                .map_or(0, |started| (started.elapsed().as_secs_f64() * 1e9) as u64);
+                            backend.stats().record_phase_acquire(wait_ns);
+                            phase_permit = Some(permit);
+                        }
+                    }
+                    None => {
+                        if waiting.is_none() { waiting = Some(WaitRegistration::new(gate, lane)); }
+                        phase_wait_started.get_or_insert_with(Instant::now);
+                        post = false;
+                    }
+                }
+            }
+            if post {
                 let job = queued.pop_front().expect("front job");
                 let mut info = WaveInfo { sequence: job.sequence, slot: job.slot, rows: job.rows, payload_bytes: job.payload_bytes, slice: job.slice,
                     release: job.release };
@@ -800,7 +870,8 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
                 times.build = build;
                 times.dispatch = dispatch + (posted - build - dispatch);
                 times.posted = posted;
-                inflight.push_back(Inflight { info, wave, posted: Instant::now(), first: None, times });
+                inflight.push_back(Inflight { info, wave, posted: Instant::now(), first: None, times,
+                    permit: phase_permit });
                 progressed = true;
             }
             // Progress the oldest wave.
@@ -818,6 +889,9 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
                     Pace::add(&mut pace.round_trip, received);
                     last_landed = now;
                     backend.publish(done.info.sequence);
+                    // The permit goes back only after the wave landed and its
+                    // sequence was published, before the engine's reduce runs.
+                    drop(done.permit.take());
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,
@@ -1473,6 +1547,10 @@ pub(crate) struct Waves<'a> {
     outstanding: VecDeque<(u32, usize, u8)>,
     /// The workers' installed grouping, fixed at bootstrap.
     grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
+    /// Optional decode phase gate shared by two lanes (default off).
+    phase: Option<PhaseHandle>,
+    /// This link's lane id in `phase` (0 or 1).
+    lane: u8,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -1519,8 +1597,13 @@ impl<'a> Waves<'a> {
     /// `intake`'s slots, staging each wave's request in `arenas` (one per slot).
     pub(crate) fn start<T: Transport>(library: &'a NativeLibrary, intake: Intake, transport: T,
         grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
-        arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>) -> Result<Self> {
+        arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>,
+        phase: Option<(PhaseHandle, u8)>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
+        let (phase_handle, lane) = match phase {
+            Some((gate, lane)) => { ensure!(lane < 2, "Spark phase gate lane must be 0 or 1, got {lane}"); (Some(gate), lane) }
+            None => (None, 0),
+        };
         let slots = intake.geometry.slots();
         let range_bytes = intake.geometry.reserve_rows() * intake.row_bytes;
         ensure!(arenas.len() == slots, "one staging arena per admitted slot");
@@ -1556,15 +1639,17 @@ impl<'a> Waves<'a> {
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
-            staging_bytes = arenas.first().map_or(0, StagingArena::bytes), "Spark exchange worker started");
+            staging_bytes = arenas.first().map_or(0, StagingArena::bytes),
+            phase_lane = phase_handle.as_ref().map_or(-1, |_| i64::from(lane)), "Spark exchange worker started");
         let (jobs, inbox) = mpsc::channel();
+        let worker_phase = phase_handle.clone();
         let worker = std::thread::Builder::new().name("spark-exchange".into()).spawn(move || {
             // Short sleeps between a wave's post and its expected completion
             // must wake on time (see `SLEEP`).
             if let Err(error) = cuteafd_ffi::set_thread_timer_slack_ns(1_000) {
                 tracing::warn!("Spark exchange worker keeps the default timer slack: {error:#}");
             }
-            let (result, highest) = run_worker(&mut native, &inbox, timeout, timing);
+            let (result, highest) = run_worker_with_phase(&mut native, &inbox, timeout, timing, worker_phase.as_ref(), lane);
             let result = finish_worker(&mut native, &inbox, result, highest);
             // Frames still held (a failure, or waves never consumed) go back
             // with the transport: the link keeps them until its streams drained.
@@ -1576,7 +1661,7 @@ impl<'a> Waves<'a> {
             bf16_reply: vec![true; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping })
+            outstanding: VecDeque::new(), grouping, phase: phase_handle, lane })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1656,7 +1741,8 @@ impl<'a> Waves<'a> {
         let consumed = vec![(slot, self.uses[slot])];
         let slice = self.geometry.slice(slot, self.row_bytes);
         let release = self.uses[slot].wrapping_add(1);
-        let job = Job { sequence, slot, rows, payload_bytes, source, consumed, slice, release, sent: Instant::now(),
+        let gated = self.phase.is_some() && self.lane < 2 && matches!(&source, Source::Staged { .. });
+        let job = Job { sequence, slot, rows, payload_bytes, source, gated, consumed, slice, release, sent: Instant::now(),
             reuse_seen: None, staged_seen: None };
         self.jobs.as_ref().context("Spark exchange stopped")?.send(Command::Wave(job))
             .map_err(|_| WaveError::Lost(sequence))?;

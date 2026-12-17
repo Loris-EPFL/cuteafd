@@ -62,6 +62,7 @@ list(APPEND CUTEAFD_NATIVE_SOURCES ${CUTEAFD_V41_FP8_OBJECTS} families/deepseek_
 set(CUTEAFD_V41_INDEX_DIR "${CMAKE_CURRENT_BINARY_DIR}/v41_index")
 add_custom_command(
   OUTPUT "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.json" "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.h" "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o"
+    "${CUTEAFD_V41_INDEX_DIR}/v41_index_scorer.h" "${CUTEAFD_V41_INDEX_DIR}/v41_index_scorer.o"
   COMMAND ${CUTEAFD_SPARKINFER_VERIFY_COMMAND}
   COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
     ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_v41_index_aot.py"
@@ -71,5 +72,5 @@ add_custom_command(
   VERBATIM)
 add_custom_target(cuteafd_v41_index_export DEPENDS "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.json")
 add_dependencies(cuteafd_v41_index_export cuteafd_verify_sparkinfer_source)
-set_source_files_properties("${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-list(APPEND CUTEAFD_NATIVE_SOURCES "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o" families/deepseek_v41/src/v41_index_score.cc)
+set_source_files_properties("${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o" "${CUTEAFD_V41_INDEX_DIR}/v41_index_scorer.o" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+list(APPEND CUTEAFD_NATIVE_SOURCES "${CUTEAFD_V41_INDEX_DIR}/v41_index_score.o" "${CUTEAFD_V41_INDEX_DIR}/v41_index_scorer.o" families/deepseek_v41/src/v41_index_score.cc)

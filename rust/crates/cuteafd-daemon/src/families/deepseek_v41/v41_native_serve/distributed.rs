@@ -13,7 +13,10 @@ use crate::families::deepseek_v41::v41_projection_tp2::Kind;
 
 pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
-    stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
+    stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
+    stagger: super::lane_stagger::StaggerConfig) -> Result<()> {
+    ensure!(!stagger.enabled,
+        "V41_LANE_STAGGER=on requires one coordinator RTX and DECODE_LANES=2; the dual-RTX distributed path is unsupported");
     // `all` becomes the expert inventory's exact count inside admission; this
     // load-time floor only asserts that one routed layer stays resident.
     match args.rtx_expert_layers {
@@ -643,7 +646,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     crate::shared::memory_report::reconcile::capture("ready");
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(), &mut requests,
-        &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut().map(|d| d.get_mut()), &mut vision, stats, prefixes, || {
+        &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut().map(|d| d.get_mut()), &mut vision, stats, prefixes, None, || {
             ready.take().context("startup readiness missing")?
                 .send(Ok((health, args.max_context_tokens)))
                 .map_err(|_| anyhow::anyhow!("API startup cancelled"))

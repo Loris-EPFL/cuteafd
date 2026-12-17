@@ -83,6 +83,19 @@ fn large_shape_captured(rows: u32, max_decode: u32, prefill: Option<u32>) -> boo
         || prefill.is_none_or(|chunk| rows == chunk)
 }
 
+/// `V41_INDEX_FORK=on|off` (default off): split the 8 index-producer query
+/// stages after `q_a + norm1280`, record the rank fork there and let the index
+/// query/selection chain overlap `q_b`/rope. Parsed once per process.
+pub(crate) fn index_fork_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| parse_index_fork(std::env::var("V41_INDEX_FORK").ok().as_deref()));
+    *ENABLED
+}
+
+fn parse_index_fork(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "on" | "1" | "true"))
+}
+
 fn site_name(name: &'static str) -> &'static str {
     match name {
         "window" => "deepseek_v41.window", "compressor" => "deepseek_v41.compressor",
@@ -92,6 +105,7 @@ fn site_name(name: &'static str) -> &'static str {
         "vocabulary_logits" => "deepseek_v41.vocabulary_logits", "vocabulary_greedy" => "deepseek_v41.vocabulary_greedy",
         "sparse_attention" => "deepseek_v41.sparse_attention", "dual_attention_tail" => "deepseek_v41.dual_attention_tail",
         "v41.attention.query" => "deepseek_v41.attention.query",
+        "v41.attention.query.fork" => "deepseek_v41.attention.query.fork",
         "v41.attention.query.tp2_prefix" => "deepseek_v41.attention.query.tp2_prefix",
         "v41.attention.output" => "deepseek_v41.attention.output",
         "v41.backbone.shared" => "deepseek_v41.backbone.shared",
@@ -139,6 +153,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn index_fork_defaults_off_and_classifies_the_split_query_bank() {
+        assert!(!parse_index_fork(None));
+        assert!(!parse_index_fork(Some("off")));
+        assert!(!parse_index_fork(Some("")));
+        assert!(parse_index_fork(Some("on")));
+        assert!(parse_index_fork(Some("ON")));
+        assert_eq!(site_name("v41.attention.query.fork"), "deepseek_v41.attention.query.fork");
+    }
+
+    #[test]
     fn layout_state_is_local_to_the_engine_thread_and_refreshes_on_restart() {
         std::thread::spawn(|| {
             assert_eq!(ranks(), 0);
@@ -157,7 +181,9 @@ mod tests {
         let end = start + source[start..].find("crate::shared::memory::chain::settle").unwrap();
         let chain = &source[start..end];
         // Liveness validation must not count a hit or keep an evicted pointer.
-        assert_eq!(chain.matches("self.selected_graph()").count(), 1);
+        assert_eq!(chain.matches("self.retained_graphs.get(&(prepared.rows, state.owner))").count(), 1);
+        assert!(chain.contains("self.retained_graphs.get(&(prepared.rows, state.owner)).is_some()"));
+        assert_eq!(chain.matches("self.selected_graph()").count(), 0);
         assert_eq!(chain.matches("self.retained_graphs.cached_launch(&(prepared.rows, state.owner))").count(), 1);
         assert!(chain.find("cached_launch").unwrap() < chain.find("census::dispatch").unwrap());
         let select = &source[source.find("fn select_graph(").unwrap()..source.find("fn selected_graph(").unwrap()];

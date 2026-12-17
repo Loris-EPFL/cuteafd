@@ -222,6 +222,7 @@ done
 # the online round-cost ratio) or off (verify no drafts). DRAFT_LENGTH is the fixed-width
 # measurement override. Sets draft_policy_args for the serve command.
 shared_draft_policy_args() {
+local draft_pricing draft_row_ms draft_row_share draft_conf_gate draft_union_pricing draft_row_fixed_ms draft_copy_suffix draft_copy_max
 draft_policy_args=()
 case "$(get DRAFT_POLICY history)" in
   history) ;;
@@ -229,7 +230,77 @@ case "$(get DRAFT_POLICY history)" in
   off) draft_policy_args=(--draft-policy off) ;;
   *) echo "DRAFT_POLICY must be history, clamped or off" >&2; exit 2 ;;
 esac
+# DRAFT_VERIFY_PRICING (default off): confidence-head verify-row pricing.
+draft_pricing="$(get DRAFT_VERIFY_PRICING off)"
+case "$draft_pricing" in
+  off) ;;
+  on) draft_policy_args+=(--draft-verify-pricing on) ;;
+  *) echo "DRAFT_VERIFY_PRICING must be on or off" >&2; exit 2 ;;
+esac
+# DRAFT_ROW_MS: marginal verify-row round ms at the C1 reference batch (default 2.0).
+draft_row_ms="$(get DRAFT_ROW_MS)"
+if [[ -n "$draft_row_ms" ]]; then
+  [[ "$draft_row_ms" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] &&
+    awk -v v="$draft_row_ms" 'BEGIN { exit !(v + 0 > 0) }' ||
+    { echo "DRAFT_ROW_MS must be a positive number" >&2; exit 2; }
+  draft_policy_args+=(--draft-row-ms "$draft_row_ms")
+fi
+# DRAFT_ROW_SHARE: batch-sharing exponent in [0, 1] (default 0.5).
+draft_row_share="$(get DRAFT_ROW_SHARE)"
+if [[ -n "$draft_row_share" ]]; then
+  [[ "$draft_row_share" =~ ^(0([.][0-9]+)?|1([.]0+)?|[.][0-9]+)$ ]] ||
+    { echo "DRAFT_ROW_SHARE must be in [0, 1]" >&2; exit 2; }
+  draft_policy_args+=(--draft-row-share "$draft_row_share")
+fi
+# DRAFT_CONF_GATE: calibrated per-position confidence floor in [0, 1] (default 0.1).
+draft_conf_gate="$(get DRAFT_CONF_GATE)"
+if [[ -n "$draft_conf_gate" ]]; then
+  [[ "$draft_conf_gate" =~ ^(0([.][0-9]+)?|1([.]0+)?|[.][0-9]+)$ ]] ||
+    { echo "DRAFT_CONF_GATE must be in [0, 1]" >&2; exit 2; }
+  draft_policy_args+=(--draft-conf-gate "$draft_conf_gate")
+fi
+# DRAFT_UNION_PRICING (off|on; default off): fixed + expert-union row price
+# under DRAFT_VERIFY_PRICING=on; requires that pricing to be enabled.
+draft_union_pricing="$(get DRAFT_UNION_PRICING off)"
+case "$draft_union_pricing" in
+  off) ;;
+  on)
+    [[ "$draft_pricing" == on ]] ||
+      { echo "DRAFT_UNION_PRICING=on requires DRAFT_VERIFY_PRICING=on" >&2; exit 2; }
+    draft_policy_args+=(--draft-union-pricing on) ;;
+  *) echo "DRAFT_UNION_PRICING must be off or on" >&2; exit 2 ;;
+esac
+# DRAFT_ROW_FIXED_MS: non-MoE verify-row cost in [0, 10] ms (default 0.5),
+# below DRAFT_ROW_MS when union pricing is on.
+draft_row_fixed_ms="$(get DRAFT_ROW_FIXED_MS)"
+if [[ -n "$draft_row_fixed_ms" ]]; then
+  [[ "$draft_row_fixed_ms" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] &&
+    awk -v v="$draft_row_fixed_ms" 'BEGIN { exit !(v + 0 >= 0 && v + 0 <= 10) }' ||
+    { echo "DRAFT_ROW_FIXED_MS must be a number in [0, 10]" >&2; exit 2; }
+  draft_policy_args+=(--draft-row-fixed-ms "$draft_row_fixed_ms")
+fi
+if [[ "$draft_union_pricing" == on ]]; then
+  awk -v f="${draft_row_fixed_ms:-0.5}" -v r="${draft_row_ms:-2.0}" \
+    'BEGIN { exit !(f + 0 < r + 0) }' ||
+    { echo "DRAFT_ROW_FIXED_MS must be below DRAFT_ROW_MS when DRAFT_UNION_PRICING=on" >&2; exit 2; }
+fi
+# DRAFT_COPY_SUFFIX (off|on; default off): state-gated internal suffix-copy.
+draft_copy_suffix="$(get DRAFT_COPY_SUFFIX)"
+if [[ -n "$draft_copy_suffix" ]]; then
+  case "$draft_copy_suffix" in
+    off|on) draft_policy_args+=(--draft-copy-suffix "$draft_copy_suffix") ;;
+    *) echo "DRAFT_COPY_SUFFIX must be off or on" >&2; exit 2 ;;
+  esac
+fi
+# DRAFT_COPY_MAX (1..64; default 12): maximum suffix-copy proposal tokens.
+draft_copy_max="$(get DRAFT_COPY_MAX)"
+if [[ -n "$draft_copy_max" ]]; then
+  [[ "$draft_copy_max" =~ ^[1-9][0-9]*$ && "$draft_copy_max" -le 64 ]] ||
+    { echo "DRAFT_COPY_MAX must be an integer in 1..64" >&2; exit 2; }
+  draft_policy_args+=(--draft-copy-max "$draft_copy_max")
+fi
 }
+
 # SPECULATION_TRACE=/abs/host/file.jsonl: the per-cycle speculation trace
 # (CUTEAFD_SPECULATION_TRACE; read by scripts/bench/speculation-replay.py).
 shared_trace_args() {
@@ -636,6 +707,45 @@ release_validate_verbs_device_map
 # Forward the same unresolved setting to planner and server; do not duplicate
 # their representation policy in the launcher.
 v41_fp8_head_args=()
+# V41_INDEX_Q_BF16 / V41_INDEX_SCORE_ROWS: indexer score-kernel levers (default off).
+v41_index_args=()
+v41_index_q_bf16="${V41_INDEX_Q_BF16:-${CUTEAFD_V41_INDEX_Q_BF16:-}}"
+case "$v41_index_q_bf16" in
+  "") ;;
+  off|on) v41_index_args+=(-e "V41_INDEX_Q_BF16=$v41_index_q_bf16") ;;
+  *) release_die "V41_INDEX_Q_BF16 must be off or on" ;;
+esac
+v41_index_score_rows="${V41_INDEX_SCORE_ROWS:-${CUTEAFD_V41_INDEX_SCORE_ROWS:-}}"
+case "$v41_index_score_rows" in
+  "") ;;
+  auto|1|2|4|8|off) v41_index_args+=(-e "V41_INDEX_SCORE_ROWS=$v41_index_score_rows") ;;
+  *) release_die "V41_INDEX_SCORE_ROWS must be auto, 1, 2, 4, 8 or off" ;;
+esac
+case "${V41_INDEX_TOPK:-}" in
+  "") ;;
+  cub|radix) v41_index_args+=(-e "V41_INDEX_TOPK=$V41_INDEX_TOPK") ;;
+  *) release_die "V41_INDEX_TOPK must be cub or radix" ;;
+esac
+case "${V41_INDEX_BLOCKS:-}" in
+  "") ;;
+  cub|fused) v41_index_args+=(-e "V41_INDEX_BLOCKS=$V41_INDEX_BLOCKS") ;;
+  *) release_die "V41_INDEX_BLOCKS must be cub or fused" ;;
+esac
+case "${V41_INDEX_IMPLICIT_POS:-}" in
+  "") ;;
+  off|on) v41_index_args+=(-e "V41_INDEX_IMPLICIT_POS=$V41_INDEX_IMPLICIT_POS") ;;
+  *) release_die "V41_INDEX_IMPLICIT_POS must be off or on" ;;
+esac
+case "${V41_INDEX_PARTIAL_TILE:-}" in
+  "") ;;
+  off|on) v41_index_args+=(-e "V41_INDEX_PARTIAL_TILE=$V41_INDEX_PARTIAL_TILE") ;;
+  *) release_die "V41_INDEX_PARTIAL_TILE must be off or on" ;;
+esac
+case "${V41_INDEX_ROW_BOUND:-}" in
+  "") ;;
+  off|on) v41_index_args+=(-e "V41_INDEX_ROW_BOUND=$V41_INDEX_ROW_BOUND") ;;
+  *) release_die "V41_INDEX_ROW_BOUND must be off or on" ;;
+esac
 case "${V41_FP8_HEAD:-}" in
   "") ;;
   auto|off|draft|all|packed)
@@ -643,6 +753,47 @@ case "${V41_FP8_HEAD:-}" in
       release_die "V41_FP8_HEAD=$V41_FP8_HEAD conflicts with CUTEAFD_V41_FP8_HEAD=$CUTEAFD_V41_FP8_HEAD in the environment; set one"
     v41_fp8_head_args=(-e "CUTEAFD_V41_FP8_HEAD=$V41_FP8_HEAD") ;;
   *) release_die "V41_FP8_HEAD must be auto, off, draft, all or packed" ;;
+esac
+# V41_INDEX_FORK (on|off; default off): split the 8 index-producer attention
+# queries after q_a + norm1280 so the learned index query and selection overlap
+# q_b/rope and window KV. Forward the raw engine env only to the coordinator.
+v41_index_fork_args=()
+case "${V41_INDEX_FORK:-}" in
+  "") ;;
+  on|off) v41_index_fork_args=(-e "V41_INDEX_FORK=$V41_INDEX_FORK") ;;
+  *) release_die "V41_INDEX_FORK must be on or off" ;;
+esac
+# V41_PAD_ROWS (on|off; default off): pad a decode/verify lane's total rows to
+# the next captured graph row bucket with trailing ignored rows (masked Spark
+# routes). Forward the raw engine env only to the coordinator.
+v41_pad_rows_args=()
+case "${V41_PAD_ROWS:-}" in
+  "") ;;
+  on|off) v41_pad_rows_args=(-e "V41_PAD_ROWS=$V41_PAD_ROWS") ;;
+  *) release_die "V41_PAD_ROWS must be on or off" ;;
+esac
+# V41_LANE_STAGGER (on|off|force; default off): opt into per-decode-call layout
+# selection for two decode lanes (single/merged/stagger/lockstep); force is the
+# diagnostic that always selects stagger when both lanes are populated. Requires
+# one coordinator RTX, DECODE_LANES=2, remote Spark decode links and no TP2
+# decode layer; the engine rejects unsupported layouts at boot. Forward to the
+# coordinator only.
+v41_lane_stagger_args=()
+v41_lane_stagger="${V41_LANE_STAGGER:-}"
+case "$v41_lane_stagger" in
+  "") ;;
+  on|off|force) v41_lane_stagger_args+=(-e "V41_LANE_STAGGER=$v41_lane_stagger") ;;
+  *) release_die "V41_LANE_STAGGER must be on, off or force" ;;
+esac
+# V41_LANE_STAGGER_MIN_ACTIVE (integer 1..4096; default 4): minimum active
+# requests before the stagger layout is considered (set 2 for a C2 A/B).
+v41_lane_stagger_min_active="${V41_LANE_STAGGER_MIN_ACTIVE:-}"
+case "$v41_lane_stagger_min_active" in
+  "") ;;
+  *)
+    [[ "$v41_lane_stagger_min_active" =~ ^[1-9][0-9]*$ && "$v41_lane_stagger_min_active" -le 4096 ]] ||
+      release_die "V41_LANE_STAGGER_MIN_ACTIVE must be an integer in 1..4096"
+    v41_lane_stagger_args+=(-e "V41_LANE_STAGGER_MIN_ACTIVE=$v41_lane_stagger_min_active") ;;
 esac
 # CUDA_MODULE_LOADING (LAZY or EAGER; unset: the CUDA default, LAZY), coordinator
 # only (V4.1 here; GLM Flash at its coordinator launch below). A lazily loaded kernel's first launch waits for the device to idle, which
@@ -1101,7 +1252,7 @@ release_preflight_spark_packages "$count_plan" deepseek_v41 "$SPARK_EXPERT_DOCKE
   "${spark_expert_ranks[@]}"
 
 peers="$(jq -er '.peers | join(",")' <<<"$count_plan")"
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "$RTX_EXPERT_LAYERS" "hot-experts=${v41_hot_experts:-}" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "$RTX_EXPERT_LAYERS" "hot-experts=${v41_hot_experts:-}" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "lane-stagger=${v41_lane_stagger}:${v41_lane_stagger_min_active}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "draft-pricing=$(get DRAFT_VERIFY_PRICING off):$(get DRAFT_ROW_MS):$(get DRAFT_ROW_SHARE):$(get DRAFT_CONF_GATE):$(get DRAFT_UNION_PRICING off):$(get DRAFT_ROW_FIXED_MS)" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 # Launch features shared with every family, validated before a dry run returns
 # and before any service is stopped.
@@ -1179,7 +1330,8 @@ for switch_name in CUTEAFD_STAGE_CHAIN CUTEAFD_WINDOW_BATCH CUTEAFD_V41_FP8_HEAD
   [[ "$switch_name" != CUTEAFD_V41_FP8_HEAD || ${#v41_fp8_head_args[@]} == 0 ]] || continue
   [[ -z "${!switch_name:-}" ]] || rdma_env_args+=(-e "$switch_name=${!switch_name}")
 done
-rdma_env_args+=(${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} ${v41_module_loading_args[@]+"${v41_module_loading_args[@]}"} ${v41_hot_experts_args[@]+"${v41_hot_experts_args[@]}"})
+rdma_env_args+=(${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} ${v41_index_args[@]+"${v41_index_args[@]}"} ${v41_index_fork_args[@]+"${v41_index_fork_args[@]}"} ${v41_pad_rows_args[@]+"${v41_pad_rows_args[@]}"} ${v41_lane_stagger_args[@]+"${v41_lane_stagger_args[@]}"} ${v41_module_loading_args[@]+"${v41_module_loading_args[@]}"} ${v41_hot_experts_args[@]+"${v41_hot_experts_args[@]}"})
+
 # RDMA_BOND_BALANCE (off, labels or probe): the coordinator's RoCE flow labels on a
 # bonded port; see the generic launch below.
 case "${RDMA_BOND_BALANCE:-off}" in
@@ -1737,6 +1889,7 @@ snapshot_of() {
   readlink -f "$dir/snapshots/$rev"
 }
 spark_worker_args+=" ${serve_core_view_args[*]}"
+
 exlr8_manifest="$(get EXLR8_MANIFEST)"
 exlr8_prefill_activations="$(get EXLR8_PREFILL_ACTIVATIONS)"
 if [[ -n "$exlr8_prefill_activations" ]]; then

@@ -27,6 +27,11 @@ set(CUTEAFD_EXL3_TILES "" CACHE STRING "Per-profile EXL3 tiles, for example tp3-
 # a smaller card). They are recorded on the config stamp AND passed on the export
 # command line, so a warm tree can never re-export a different recipe than the one
 # it recorded:
+# The V4.1 Spark TP2 K2/K3 and K2.5/K3 package bakes the measured decode recipe
+# into its default m1/m16/m80 exports (pure evict-first hint; m1/m80 two CTAs/SM),
+# so leaving these variables unset reproduces the old package. They remain
+# optional operator overrides for experiments; changing them changes the recipe
+# stamp, and a stale native cache must be cleared.
 #   CUTEAFD_EXL3_DECODE_SCHEDULE=evict-first   every decode capacity stages its
 #     weight words L2 evict-first (GB10 measured 1.6-7.3% shorter calls at
 #     1-80 rows); a preset name or l2/pf1/pf2/pdl list also works, and

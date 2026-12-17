@@ -444,6 +444,10 @@ constexpr auto kRdmaRcEndpointBusyPollBudget = std::chrono::milliseconds(1);
 // decode. Keep that active lane rotation polling; callers use a short explicit
 // timeout when they are truly idle.
 constexpr auto kRdmaRcEndpointRecentActivityBusyPollWindow = std::chrono::seconds(5);
+// Idle waits shorter than this are rotating windows over several connections:
+// one CQ check then the completion-channel event wait, without the active
+// busy-poll budget, so an idle owner sleeps between completions.
+constexpr int kRdmaRcEndpointIdleWaitBusyPollFloorMs = 10;
 
 void drain_rdma_rc_cq_events(ibv_comp_channel* channel) {
   if (channel == nullptr) {
@@ -5264,15 +5268,17 @@ extern "C" cuteafd_status_t cuteafd_rdma_rc_endpoint_poll_with_timeout(
     }
     return ok();
   };
-  const auto initial_busy_deadline =
-      std::chrono::steady_clock::now() + kRdmaRcEndpointBusyPollBudget;
+  const auto busy_started = std::chrono::steady_clock::now();
   // The recent-activity busy window never outlasts the caller's wait budget:
   // a worker sweeping several connections waits on one with a short budget
-  // and must not spin on it for the whole 5 s window while others queue.
-  const auto busy_deadline = std::max(
-      initial_busy_deadline,
-      std::min(endpoint->busy_poll_until,
-               std::chrono::steady_clock::now() + std::chrono::milliseconds(event_poll_timeout_ms)));
+  // and must not spin on it for the whole 5 s window while others queue. A
+  // short idle window skips the active busy-poll phase entirely (the do/while
+  // below still polls the CQs once) and sleeps in the completion-channel wait.
+  const auto busy_deadline = event_poll_timeout_ms < kRdmaRcEndpointIdleWaitBusyPollFloorMs
+      ? busy_started
+      : std::max(busy_started + kRdmaRcEndpointBusyPollBudget,
+          std::min(endpoint->busy_poll_until,
+                   busy_started + std::chrono::milliseconds(event_poll_timeout_ms)));
   do {
     const cuteafd_status_t status = poll_incomplete_cqs_once();
     if (status != CUTEAFD_STATUS_OK) {

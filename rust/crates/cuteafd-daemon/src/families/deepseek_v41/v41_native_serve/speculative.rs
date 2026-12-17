@@ -6,6 +6,7 @@ pub(crate) const DRAFT_MARK_BYTES: usize = 3 * cuteafd_ffi::V41DsparkCache::SLOT
 use crate::families::deepseek_v41::v41_experts::dspark::{DsparkChain, DsparkMainContext, DsparkWeights};
 use crate::families::deepseek_v41::v41_requests::RequestBatch;
 use crate::families::deepseek_v41::v41_backbone_lane::Capture;
+use crate::shared::draft::copy::{CopyProposal, CopySuffixConfig, SuffixCopyState};
 use crate::shared::draft::history::{self, Policy, Proposal};
 mod chain;
 
@@ -33,6 +34,15 @@ pub(crate) struct LaneDraft {
     /// Every lane member has a non-empty grammar-forced run: the proposal is
     /// fully determined by the grammar and the dSpark pass is skipped.
     forced_only: bool,
+    /// Per lane member: grammar-forced this round.
+    forced_members: Vec<bool>,
+    /// Per lane member: priced external prediction planned this round.
+    predicted_members: Vec<bool>,
+    /// Per lane member: suffix-copy proposal selected for COPY_FIRST.
+    copy_selected: Vec<bool>,
+    /// Every lane member has a forced, prediction, or copy proposal covered:
+    /// the dSpark pass may be skipped for the whole lane.
+    copy_only: bool,
 }
 
 /// Layers whose experts run on the coordinator, for the console's layer classes.
@@ -121,6 +131,80 @@ pub(crate) fn require_peer_live() -> Result<()> {
     Ok(())
 }
 
+/// Per-request runtime state for the state-gated internal suffix-copy proposer.
+struct CopyEntry {
+    state: SuffixCopyState,
+    /// Independent streaming decoder over committed generated tokens.
+    decoder: Option<cuteafd_loader::StreamingTokenDecoder>,
+    /// History length already fed to `state` (prompt included; index trims internally).
+    fed: usize,
+    /// This round's proposal selected before the draft pass.
+    proposed: Option<CopyProposal>,
+    /// `prepare_copy` ran for this round (so `shape` consumes, not re-proposes).
+    proposal_ready: bool,
+    /// Verified copy rows from `shape`, consumed by `observe_round`.
+    pending: Option<CopyPending>,
+}
+
+struct CopyPending {
+    proposal: CopyProposal,
+    /// Drafter rows kept ahead of the copy rows in the shaped proposal.
+    neural: usize,
+    /// Copy rows actually appended by the shaping policy.
+    copy_len: usize,
+}
+
+#[derive(Default)]
+struct CopyRuntime {
+    entries: std::collections::BTreeMap<u64, CopyEntry>,
+}
+
+fn feed_copy_history(entry: &mut CopyEntry, history: &[u32],
+    text_of: &mut impl FnMut(u32) -> String) -> bool {
+    let start = entry.fed;
+    if start > history.len() { return false; }
+    for &token in &history[start..] {
+        let text = text_of(token);
+        entry.state.append_generated_token(token, &text);
+    }
+    entry.fed = history.len();
+    true
+}
+
+/// Feed committed history into a request's suffix-copy state, decoding each
+/// generated token with its own streaming decoder. Returns false if history
+/// was rewound behind the tracked cursor (state left for next propose reset).
+fn sync_copy_entry(entry: &mut CopyEntry, history: &[u32]) -> bool {
+    let CopyEntry { state, decoder, fed, .. } = entry;
+    let start = *fed;
+    if start > history.len() { return false; }
+    if start == history.len() { return true; }
+    let mut text_of = |token: u32| match decoder.as_mut() {
+        Some(decoder) => decoder.step(token).ok().flatten().unwrap_or_default(),
+        None => String::new(),
+    };
+    for &token in &history[start..] {
+        let text = text_of(token);
+        state.append_generated_token(token, &text);
+    }
+    *fed = history.len();
+    true
+}
+
+/// Whether the existing history-copy extension will configure this proposal in
+/// the union-priced path; suffix copy defers to it on agreeing greedy drafts.
+fn history_copy_plan_available(history: &[u32], drafted: &[u32], greedy: bool) -> bool {
+    if !greedy || drafted.len() < crate::shared::draft::copy::MIN_DRAFT_AGREEMENT { return false; }
+    let (start, suffix, copy_tokens) = crate::shared::draft::copy::trace_window(
+        history, drafted.len().saturating_add(crate::shared::draft::copy::COPY_EXTENSION));
+    if start.is_none() || copy_tokens.is_empty() { return false; }
+    let agreement = drafted.iter().zip(copy_tokens.iter()).take_while(|(a, b)| a == b).count();
+    let min_neural = crate::shared::draft::copy::MIN_DRAFT_AGREEMENT
+        .max(crate::shared::draft::copy::MIN_ANCHORED_MATCH.saturating_sub(suffix));
+    let max_neural = agreement.min(drafted.len()).min(copy_tokens.len().saturating_sub(1));
+    min_neural <= max_neural
+}
+
 /// Execution workspaces share a request-indexed bank of persistent draft state.
 pub(crate) struct DraftRuntime<'w, 'a, C = DsparkChain<'w, 'a>> {
     mains: Vec<DsparkMainContext<'w, 'a>>,
@@ -144,6 +228,8 @@ pub(crate) struct DraftRuntime<'w, 'a, C = DsparkChain<'w, 'a>> {
     policy: Option<Policy>,
     /// Per lane: the round's plan.
     lanes: Vec<LaneDraft>,
+    /// State-gated suffix-copy proposer state (`DRAFT_COPY_SUFFIX`).
+    copy: CopyRuntime,
 }
 struct DraftRequest {
     leases: [WindowLease; 3],
@@ -195,6 +281,7 @@ impl<'w, 'a> DraftRuntime<'w, 'a> {
             length: Default::default(),
             policy: None,
             lanes: vec![LaneDraft::default(); lane_count],
+            copy: CopyRuntime::default(),
         })
     }
 }
@@ -234,11 +321,43 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         self.length = length;
         Ok(())
     }
+    fn copy_enabled(&self) -> bool {
+        self.length.draft_copy_suffix_enabled()
+    }
+    /// Suffix copy competes through the union-priced preplanned-copy contract;
+    /// without active union pricing WP-A consumes and ignores preplanned rows.
+    fn copy_pricing_active(&self) -> bool {
+        self.copy_enabled()
+            && self.length.verify_pricing_active(cuteafd_core::HeadScore::Logit)
+            && self.length.verify_union_pricing_enabled()
+    }
+    /// Create this request's suffix-copy state when decode starts. Prompt
+    /// tokens are indexed as context; the independent streaming decoder feeds
+    /// committed generated tokens on later rounds. No-op unless copy is active.
+    pub fn begin_copy_tracking(&mut self, id: u64, snapshot: &std::path::Path,
+        prompt: &[u32], cached: usize) -> Result<()> {
+        if !self.copy_pricing_active() { return Ok(()); }
+        ensure!(cached <= prompt.len(), "cached prompt tokens exceed prompt");
+        let mut state = SuffixCopyState::new(CopySuffixConfig::new(true, self.length.draft_copy_max()));
+        // Context tokens are region 0; prompt newline metadata is not decoded
+        // here (generated tokens carry decoded line breaks for line caps).
+        for &token in &prompt[..cached] { state.append_context_plain(token, false); }
+        for &token in &prompt[cached..] { state.append_context_plain(token, false); }
+        let decoder = cuteafd_loader::streaming_token_decoder(snapshot, false)?;
+        self.copy.entries.insert(id, CopyEntry {
+            state, decoder: Some(decoder), fed: prompt.len(),
+            proposed: None, proposal_ready: false, pending: None,
+        });
+        Ok(())
+    }
     /// Bind the shared history draft policy before serving. The drafter declares
     /// its native block and its confidence head's raw logits; `local_layers` is
     /// the installed placement's RTX layer count, for the console.
     pub(crate) fn bind_policy(&mut self, local_layers: usize) {
         LOCAL_LAYERS.store(local_layers as u64, std::sync::atomic::Ordering::Relaxed);
+        if self.copy_enabled() && !self.copy_pricing_active() {
+            tracing::warn!("DRAFT_COPY_SUFFIX=on requires DRAFT_VERIFY_PRICING=on and DRAFT_UNION_PRICING=on; suffix copy is inactive");
+        }
         self.policy = Some(Policy::new(self.length, self.draft_width, cuteafd_core::HeadScore::Logit));
     }
     /// What a verification round records besides its outputs: routes for the
@@ -254,12 +373,21 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
     fn plan(&mut self, lane: usize, seeds: &[DraftSeed]) -> Vec<usize> {
         let requests: Vec<_> = seeds.iter().map(|&(id, _, end, remaining)|
             (id, if end >= 2 { remaining.saturating_sub(1) } else { 0 })).collect();
-        let depths = match &mut self.policy {
+        let mut depths = match &mut self.policy {
             Some(policy) => policy.plan(&requests, self.verify_rows),
             None => requests.iter().map(|&(_, room)| room.min(self.draft_limit)).collect(),
         };
-        let selected = select_draft_members(seeds, &depths, self.draft_width, self.verify_rows,
+        let copy_selected = self.lanes.get(lane).map(|round| round.copy_selected.clone()).unwrap_or_default();
+        if !copy_selected.is_empty() {
+            for (index, depth) in depths.iter_mut().enumerate() {
+                if copy_selected.get(index).copied().unwrap_or(false) { *depth = 0; }
+            }
+        }
+        let mut selected = select_draft_members(seeds, &depths, self.draft_width, self.verify_rows,
             |id| self.policy.as_ref().map_or(0., |policy| policy.probability(id, 0)));
+        if !copy_selected.is_empty() {
+            selected.retain(|&index| !copy_selected.get(index).copied().unwrap_or(false));
+        }
         self.lanes[lane].depths = depths.clone();
         self.lanes[lane].selected = selected;
         depths
@@ -270,14 +398,59 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
     /// request's tokens with its anchor last, copies allowed) in lane order;
     /// `inputs` are each member's anchor followed by its drafts.
     pub fn shape(&mut self, members: &[(u64, &[u32], bool)], inputs: &mut [Vec<u32>]) {
+        if self.policy.is_none() { return; }
+        let copy_active = self.copy_pricing_active();
+        let mut planned: Vec<Option<CopyProposal>> = vec![None; members.len()];
+        if copy_active {
+            let max_available = self.max_verify_rows().saturating_sub(1);
+            for (index, &(id, history, greedy)) in members.iter().enumerate() {
+                let Some(entry) = self.copy.entries.get_mut(&id) else { continue; };
+                entry.pending = None;
+                let proposal = if entry.proposal_ready {
+                    entry.proposal_ready = false;
+                    entry.proposed.take()
+                } else if sync_copy_entry(entry, history) {
+                    entry.state.propose(max_available)
+                } else { None };
+                let Some(proposal) = proposal else { continue; };
+                let drafted = inputs.get(index).and_then(|input| input.get(1..)).unwrap_or(&[]);
+                if history_copy_plan_available(history, drafted, greedy) { continue; }
+                planned[index] = Some(proposal);
+            }
+        }
         let Some(policy) = self.policy.as_mut() else { return };
+        if copy_active {
+            for (index, &(id, _, _)) in members.iter().enumerate() {
+                match planned.get(index).and_then(Option::as_ref) {
+                    Some(proposal) => policy.plan_copy(id, history::PreplannedCopy {
+                        tokens: proposal.tokens.clone(), probability: proposal.probability,
+                    }),
+                    None => policy.clear_planned_copy(id),
+                }
+            }
+        }
         let mut drafts: Vec<Vec<u32>> = inputs.iter().map(|input| input[1..].to_vec()).collect();
         let mut proposals: Vec<_> = members.iter().zip(drafts.iter_mut()).map(|(&(id, history, greedy), tokens)|
             Proposal { id, tokens, head: self.confidence_trace.get(&id).map(Vec::as_slice), history, greedy }).collect();
-        let neural = policy.shape(&mut proposals, self.verify_rows);
+        let neural = policy.shape_with_padding(&mut proposals, self.verify_rows, None, |_| None);
         drop(proposals);
-        for (((input, draft), neural), &(id, _, _)) in inputs.iter_mut().zip(drafts).zip(neural).zip(members) {
+        for (index, (((input, draft), neural), &(id, _, _))) in
+            inputs.iter_mut().zip(drafts).zip(neural).zip(members).enumerate() {
             if draft.len() > neural { self.neural_lengths.insert(id, neural); }
+            if let Some(proposal) = planned.get(index).and_then(Option::as_ref) {
+                if let Some(entry) = self.copy.entries.get_mut(&id) {
+                    if neural <= draft.len() {
+                        let copy_len = draft.len() - neural;
+                        if copy_len > 0 && copy_len <= proposal.tokens.len()
+                            && draft[neural..].iter().zip(proposal.tokens.iter()).all(|(a, b)| a == b)
+                        {
+                            entry.pending = Some(CopyPending {
+                                proposal: proposal.clone(), neural, copy_len,
+                            });
+                        }
+                    }
+                }
+            }
             input.truncate(1);
             input.extend(draft);
         }
@@ -294,11 +467,14 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
     pub fn prepare_forced(&mut self, lane: usize, forced: &[(u64, &[u32])]) -> bool {
         if let Some(round) = self.lanes.get_mut(lane) { round.forced_only = false; }
         let Some(policy) = self.policy.as_mut() else { return false; };
-        let mut all = !forced.is_empty();
-        for &(id, tokens) in forced {
-            if !policy.plan_forced(id, tokens) { all = false; }
+        let flags: Vec<bool> = forced.iter().map(|&(id, tokens)| policy.plan_forced(id, tokens)).collect();
+        let all = !forced.is_empty() && flags.iter().all(|&planned| planned);
+        if let Some(round) = self.lanes.get_mut(lane) {
+            round.forced_only = all;
+            round.forced_members = flags;
+            round.copy_selected.clear();
+            round.copy_only = false;
         }
-        if let Some(round) = self.lanes.get_mut(lane) { round.forced_only = all; }
         all
     }
 
@@ -310,13 +486,65 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         let max_drafts = self.max_verify_rows().saturating_sub(1)
             .min(self.policy.as_ref().map_or(0, |policy| policy.max_positions()));
         let Some(policy) = self.policy.as_mut() else { return false; };
-        let mut all = !members.is_empty();
-        for &(id, history, remaining) in members {
+        let flags: Vec<bool> = members.iter().map(|&(id, history, remaining)| {
             let room = remaining.saturating_sub(1);
-            if !policy.plan_prediction(id, history, room, max_drafts) { all = false; }
+            policy.plan_prediction(id, history, room, max_drafts)
+        }).collect();
+        let all = !members.is_empty() && flags.iter().all(|&planned| planned);
+        if let Some(round) = self.lanes.get_mut(lane) {
+            round.prediction_only = all;
+            round.predicted_members = flags;
         }
-        if let Some(round) = self.lanes.get_mut(lane) { round.prediction_only = all; }
         all
+    }
+
+    /// Query the state-gated suffix-copy proposer for every lane member before
+    /// the dSpark pass. Members already covered by grammar-forced or priced
+    /// prediction rows keep those (precedence). A copy proposal wins
+    /// COPY_FIRST when its expected accepted rows clear 1.0 and its per-token
+    /// estimate beats the neural prior (floor 0.5). Returns whether every
+    /// member is covered by forced, prediction, or copy selection (skip dSpark).
+    pub fn prepare_copy(&mut self, lane: usize, members: &[(u64, &[u32], usize)]) -> bool {
+        if !self.copy_pricing_active() {
+            if let Some(round) = self.lanes.get_mut(lane) {
+                round.copy_selected.clear();
+                round.copy_only = false;
+            }
+            return false;
+        }
+        let forced = self.lanes.get(lane).map(|round| round.forced_members.clone()).unwrap_or_default();
+        let predicted = self.lanes.get(lane).map(|round| round.predicted_members.clone()).unwrap_or_default();
+        let max_available = self.max_verify_rows().saturating_sub(1);
+        let mut selected = vec![false; members.len()];
+        let policy = self.policy.as_ref();
+        for (index, &(id, history, remaining)) in members.iter().enumerate() {
+            let Some(entry) = self.copy.entries.get_mut(&id) else { continue; };
+            entry.pending = None;
+            entry.proposed = None;
+            entry.proposal_ready = true;
+            if forced.get(index).copied().unwrap_or(false)
+                || predicted.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if !sync_copy_entry(entry, history) { continue; }
+            let available = max_available.min(remaining.saturating_sub(1));
+            if available == 0 { continue; }
+            let Some(proposal) = entry.state.propose(available) else { continue; };
+            let neural = policy.map_or(0.0, |policy| policy.probability(id, 0));
+            selected[index] = proposal.expected_accepted() >= 1.0
+                && proposal.probability >= neural.max(0.5);
+            entry.proposed = Some(proposal);
+        }
+        let covered = !members.is_empty() && members.iter().enumerate().all(|(index, _)| {
+            forced.get(index).copied().unwrap_or(false)
+                || predicted.get(index).copied().unwrap_or(false)
+                || selected[index]
+        });
+        if let Some(round) = self.lanes.get_mut(lane) {
+            round.copy_selected = selected;
+            round.copy_only = covered;
+        }
+        covered
     }
 
     /// Prediction usage for a completed round, read before `observe_round`
@@ -346,6 +574,27 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
                 TAIL_ACCEPTED.fetch_add(accepted as u64, Relaxed);
             }
         }
+        if self.copy_pricing_active() {
+            for request in requests {
+                let Some(entry) = self.copy.entries.get_mut(&request.id) else { continue; };
+                let Some(pending) = entry.pending.take() else { continue; };
+                let accepted_draft = (request.accepted as usize).saturating_sub(1);
+                // A mismatch inside the neural prefix never judged the copy rows.
+                if accepted_draft < pending.neural { continue; }
+                let verified_copy = request.rows.saturating_sub(1)
+                    .saturating_sub(pending.neural).min(pending.copy_len);
+                if verified_copy == 0 { continue; }
+                let accepted_copy = accepted_draft.saturating_sub(pending.neural).min(verified_copy);
+                let mut proposal = pending.proposal;
+                let truncate = if request.censored && accepted_copy < verified_copy {
+                    accepted_copy
+                } else {
+                    verified_copy
+                };
+                proposal.tokens.truncate(truncate);
+                entry.state.observe(&proposal, accepted_copy.min(truncate));
+            }
+        }
         let Some(policy) = &mut self.policy else { return Vec::new() };
         let outcomes: Vec<_> = requests.iter().map(|request|
             history::outcome(request.id, request.rows, request.accepted as usize, request.censored)).collect();
@@ -362,6 +611,7 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         if let Some(policy) = &mut self.policy { policy.release(id); }
         self.confidence_trace.remove(&id);
         self.neural_lengths.remove(&id);
+        self.copy.entries.remove(&id);
         let mut failure = None;
         if let Some(request) = self.requests.remove(&id) {
             for (window, lease) in self.windows.iter_mut().zip(request.leases) {
@@ -680,9 +930,12 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         let outputs = anchor_inputs(inputs);
         // No planned draft: fully forced (or predicted) proposals verify without
         // a dSpark draft pass.
-        if (self.lanes[lane].prediction_only || self.lanes[lane].forced_only)
+        if (self.lanes[lane].prediction_only || self.lanes[lane].forced_only || self.lanes[lane].copy_only)
             && self.pending[lane].is_none() {
             if self.lanes[lane].forced_only { crate::shared::draft::forced::record_skip(); }
+            if self.lanes[lane].copy_selected.iter().any(|&selected| selected) {
+                let _ = self.plan(lane, inputs);
+            }
             self.lanes[lane].depths = vec![0; inputs.len()];
             self.lanes[lane].selected.clear();
             return Ok(Some((outputs, started.elapsed().as_micros() as u64)));
@@ -776,8 +1029,11 @@ impl<'w, 'a, C: ProposeChain<'a>> DraftRuntime<'w, 'a, C> {
         let mut outputs = anchor_inputs(inputs);
         // No planned draft: fully forced (or predicted) proposals verify without
         // a dSpark draft pass.
-        if self.lanes[lane].prediction_only || self.lanes[lane].forced_only {
+        if self.lanes[lane].prediction_only || self.lanes[lane].forced_only || self.lanes[lane].copy_only {
             if self.lanes[lane].forced_only { crate::shared::draft::forced::record_skip(); }
+            if self.lanes[lane].copy_selected.iter().any(|&selected| selected) {
+                let _ = self.plan(lane, inputs);
+            }
             self.lanes[lane].depths = vec![0; inputs.len()];
             self.lanes[lane].selected.clear();
             return Ok(outputs);
@@ -978,7 +1234,7 @@ mod anchor_fallback_tests {
             pending_prefix_ids: [None, None], requests: Default::default(), pending: vec![None; 2],
             request_limit: 4, verify_rows: cuteafd_core::V41_VERIFY_ROWS, draft_limit: 5, draft_width: 5, confidence_trace: Default::default(),
             neural_lengths: Default::default(), length: Default::default(), policy: None,
-            lanes: vec![LaneDraft::default(); 2],
+            lanes: vec![LaneDraft::default(); 2], copy: CopyRuntime::default(),
         };
         for id in 1..=4 { runtime.admit(id)?; }
         runtime.bind_policy(0);
@@ -1178,4 +1434,117 @@ mod anchor_fallback_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn suffix_copy_feed_classifies_dsml_and_proposes_path_rows() {
+        let prompt = vec![1u32, 2, 3, 4, 70, 71, 72, 73];
+        let mut state = SuffixCopyState::new(CopySuffixConfig::new(true, 12));
+        for &token in &prompt { state.append_context_plain(token, false); }
+        let mut entry = CopyEntry { state, decoder: None, fed: prompt.len(),
+            proposed: None, proposal_ready: false, pending: None };
+        let open = format!("<\u{FF5C}DSML\u{FF5C} invoke name=\"edit\">\n<\u{FF5C}DSML\u{FF5C} parameter name=\"path\" string=\"true\">");
+        let recorded: Vec<(u32, String)> = vec![
+            (900, open), (1, "a".into()), (2, "b".into()), (3, "c".into()), (4, "d".into()),
+        ];
+        let mut history = prompt;
+        for &(token, _) in &recorded { history.push(token); }
+        let mut text_of = |token: u32| recorded.iter()
+            .find(|&&(id, _)| id == token).map(|(_, text)| text.clone()).unwrap_or_default();
+        assert!(feed_copy_history(&mut entry, &history, &mut text_of));
+        assert_eq!(entry.fed, history.len());
+        let proposal = entry.state.propose(12).expect("path copy proposal");
+        assert_eq!(proposal.tokens, vec![70, 71, 72, 73]);
+        assert_eq!(proposal.state, crate::shared::draft::copy::CopyState::Path);
+    }
+
+    fn copy_runtime<'a>(lib: &'a NativeLibrary) -> Result<DraftRuntime<'a, 'a, FailingChain>> {
+        use crate::shared::draft::length::{CopySuffixChoice, DraftLength, UnionPricingChoice,
+            VerifyPricingArgs, VerifyPricingChoice};
+        let mut runtime = runtime(lib, At::Never, false)?;
+        let mut length = DraftLength::default();
+        length.pricing = VerifyPricingArgs {
+            pricing: VerifyPricingChoice::On, union_pricing: UnionPricingChoice::On,
+            ..Default::default()
+        };
+        length.copy_suffix = CopySuffixChoice::On;
+        runtime.set_length(length)?;
+        runtime.bind_policy(0);
+        // Warm the priced cost line as WP-A's preplanned-copy test does.
+        let _ = runtime.observe_round(&[LaneRequest { id: 99, rows: 1, accepted: 1, censored: false }],
+            Some(history::RoundTiming { lane: 0, round_us: 1000, draft_us: 0,
+                verify_us: 0, context: vec![0] }));
+        Ok(runtime)
+    }
+
+    fn seed_edit_copy(runtime: &mut DraftRuntime<'_, '_, FailingChain>, id: u64) -> Vec<u32> {
+        let prompt = vec![1u32, 2, 3, 4, 70, 71, 72, 73];
+        let open = format!("<\u{FF5C}DSML\u{FF5C} invoke name=\"edit\">\n<\u{FF5C}DSML\u{FF5C} parameter name=\"path\" string=\"true\">");
+        let recorded: Vec<(u32, String)> = vec![
+            (900, open), (1, "a".into()), (2, "b".into()), (3, "c".into()), (4, "d".into()),
+        ];
+        let mut history = prompt.clone();
+        for &(token, _) in &recorded { history.push(token); }
+        let mut state = SuffixCopyState::new(CopySuffixConfig::new(true, 12));
+        for &token in &prompt { state.append_context_plain(token, false); }
+        let mut entry = CopyEntry { state, decoder: None, fed: prompt.len(),
+            proposed: None, proposal_ready: false, pending: None };
+        let mut text_of = |token: u32| recorded.iter()
+            .find(|&&(id, _)| id == token).map(|(_, text)| text.clone()).unwrap_or_default();
+        assert!(feed_copy_history(&mut entry, &history, &mut text_of));
+        runtime.copy.entries.insert(id, entry);
+        history
+    }
+
+    #[test]
+    fn copy_first_skips_dspark_plans_copy_rows_and_observes_feedback() -> Result<()> {
+        let fixture = fixture()?;
+        let lib = fixture.load()?;
+        fixture.immediate_copies(&lib)?;
+        fixture.configure_memory(&lib, 0, 1 << 30)?;
+        let mut runtime = copy_runtime(&lib)?;
+        let history = seed_edit_copy(&mut runtime, 1);
+        let contexts = vec![(1u64, history.as_slice(), 9usize)];
+        assert!(runtime.prepare_copy(0, &contexts));
+        assert!(runtime.lanes[0].copy_only);
+        let proposed = runtime.copy.entries.get(&1u64).unwrap().proposed.clone().expect("copy proposal");
+        assert_eq!(proposed.tokens, vec![70, 71, 72, 73]);
+        let seeds = vec![(1u64, 4u32, 20u64, 9usize)];
+        let mut inputs = runtime.propose(0, &seeds)?;
+        assert_eq!(inputs, vec![vec![4]], "COPY_FIRST skipped the dSpark pass");
+        runtime.shape(&[(1, history.as_slice(), true)], &mut inputs);
+        assert_eq!(inputs[0][0], 4);
+        assert!(inputs[0].len() > 1, "union pricing appended copy rows");
+        assert_eq!(&inputs[0][1..], &proposed.tokens[..inputs[0].len() - 1]);
+        let _ = runtime.observe_round(&[LaneRequest { id: 1, rows: inputs[0].len(),
+            accepted: inputs[0].len() as u32, censored: false }], None);
+        let next = runtime.copy.entries.get_mut(&1u64).unwrap()
+            .state.propose(12).expect("repeat copy proposal");
+        assert!(next.probability > proposed.probability, "accepted copy rows raised the estimate");
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_lane_copy_first_omits_copy_member_and_keeps_draft_pass() -> Result<()> {
+        let fixture = fixture()?;
+        let lib = fixture.load()?;
+        fixture.immediate_copies(&lib)?;
+        fixture.configure_memory(&lib, 0, 1 << 30)?;
+        let mut runtime = copy_runtime(&lib)?;
+        let history = seed_edit_copy(&mut runtime, 1);
+        let prose = vec![201u32, 202, 203, 204];
+        let contexts = vec![(1u64, history.as_slice(), 9usize), (2u64, prose.as_slice(), 9usize)];
+        assert!(!runtime.prepare_copy(0, &contexts));
+        assert_eq!(runtime.lanes[0].copy_selected, vec![true, false]);
+        assert!(!runtime.lanes[0].copy_only);
+        let seeds = vec![(1u64, 4u32, 20u64, 9usize), (2u64, 204u32, 20u64, 9usize)];
+        let mut inputs = runtime.propose(0, &seeds)?;
+        assert_eq!(inputs[0], vec![4], "copy-selected member was omitted from dSpark");
+        assert!(inputs[1].len() > 1, "mixed lane still drafted the neural member");
+        assert_eq!(runtime.lanes[0].selected, vec![1]);
+        runtime.shape(&[(1, history.as_slice(), true), (2, prose.as_slice(), true)], &mut inputs);
+        assert!(inputs[0].len() > 1, "copy rows applied in the mixed lane");
+        assert_eq!(&inputs[0][1..], &[70u32, 71, 72, 73][..inputs[0].len() - 1]);
+        Ok(())
+    }
 }
+

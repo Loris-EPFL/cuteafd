@@ -652,6 +652,97 @@ impl<'a> Requests<'a> {
             finished: false,
         })
     }
+    /// Like [`Self::prepare`] for decode/verify batches whose last member carries
+    /// trailing padding rows (`padding[i]` extra tokens for request `i`) to reach
+    /// a captured graph row bucket. Padding rows duplicate that request's last
+    /// real token for embedding/Engram and are marked in the cache batch so the
+    /// Spark request masks their routes; sampling and commit consume only the
+    /// real prefix.
+    pub fn prepare_padded(&self, requests: &[RequestTokens<'_>], padding: &[usize]) -> Result<RequestBatch> {
+        ensure!(
+            padding.len() == requests.len() && padding.iter().any(|&extra| extra > 0),
+            "invalid padded request batch"
+        );
+        ensure!(
+            padding[..padding.len().saturating_sub(1)].iter().all(|&extra| extra == 0),
+            "padded request batch is only supported on the last member"
+        );
+        let masks = self.resolved_masks(requests, false)?;
+        let mut work = Vec::with_capacity(requests.len());
+        let mut padded_tokens = Vec::with_capacity(requests.len());
+        let mut masks_owned: Vec<Option<Vec<bool>>> = Vec::with_capacity(requests.len());
+        for (i, r) in requests.iter().enumerate() {
+            let extra = padding[i];
+            ensure!(
+                extra == 0 || matches!(r.kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify),
+                "padded request batch requires decode or verify rows"
+            );
+            let real = r.tokens.len();
+            let total = real.checked_add(extra).context("padded request row count overflow")?;
+            let image_mask = masks.as_ref().map_or(r.image_mask, |m| m[i].as_deref());
+            ensure!(image_mask.is_none_or(|m| m.len() == real), "image mask length differs");
+            let mut tokens = Vec::with_capacity(total);
+            tokens.extend_from_slice(r.tokens);
+            if extra > 0 {
+                let token = *r.tokens.last().context("padded request has no real token")?;
+                tokens.resize(total, token);
+            }
+            if let Some(mask) = image_mask {
+                let mut extended = Vec::with_capacity(total);
+                extended.extend_from_slice(mask);
+                extended.resize(total, false);
+                masks_owned.push(Some(extended));
+            } else {
+                masks_owned.push(None);
+            }
+            padded_tokens.push(tokens);
+            work.push(CacheWork {
+                lease: r.lease,
+                tokens: u32::try_from(total).context("padded request row count exceeds protocol")?,
+                kind: r.kind,
+            });
+        }
+        let padding_u32 = padding.iter().map(|&extra|
+            u32::try_from(extra).context("padded request row count exceeds protocol")).collect::<Result<Vec<_>>>()?;
+        let cache = self.cache.plan_padded(&work, &padding_u32)?;
+        let mut inputs = Vec::with_capacity(requests.len());
+        for (i, r) in requests.iter().enumerate() {
+            let request = self.request(r.lease)?;
+            ensure!(request.prefill.is_none(), "reserved encoder requires reservation preparation");
+            ensure!(
+                request.history.position() == self.cache.history_end(r.lease)?,
+                "request histories differ"
+            );
+            inputs.push(EngramRequestTokens {
+                history: &request.history,
+                token_ids: &padded_tokens[i],
+                image_mask: masks_owned[i].as_deref(),
+                l14_gate: (r.kind == ExpertV2SourceKind::Prefill)
+                    .then(|| request.lookahead.as_ref().map(|a| a.last_table_gate())).flatten(),
+            });
+        }
+        ensure!(
+            requests.iter().any(|r| r.kind != ExpertV2SourceKind::Prefill),
+            "padded request batch requires decode rows"
+        );
+        let engram = self.pipeline.prepare_decode(&inputs)?;
+        let mut tokens = Vec::new();
+        let mut mask = Vec::new();
+        for (i, request_tokens) in padded_tokens.iter().enumerate() {
+            tokens.extend_from_slice(request_tokens);
+            let image_mask = masks_owned[i].as_deref();
+            mask.extend((0..request_tokens.len()).map(|i| u8::from(image_mask.is_some_and(|m| m[i]))));
+        }
+        Ok(RequestBatch {
+            cache,
+            prepared: Vec::new(),
+            engram: Some(engram),
+            leases: requests.iter().map(|r| r.lease).collect(),
+            tokens,
+            image_mask: mask,
+            finished: false,
+        })
+    }
     fn embedding_features(&self, batch: &RequestBatch) -> Result<Vec<(usize, &[u8])>> {
         self.validate(batch)?;
         let mut features = Vec::new();
